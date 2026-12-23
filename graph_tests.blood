@@ -52,12 +52,14 @@ test "variant-aware dependency resolution" {
     let bin: Module = with_prop(mod1("cc_binary", "tool", "pkg"), "shared_libs", strs_value(["libfoo"]))
     let bin2: Module = with_prop(bin, "srcs", strs_value(["main.c"]))
     let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib, bin2], test_config(), [], true)? }
-    // libfoo: device+host variants; tool: device only. One dep edge.
+    // libfoo + tool: device+host variants (cc_binary is
+    // HostAndDeviceSupported in Soong's factory table). One dep
+    // edge per matching variant pair.
     let dep_edges: u64 = 0u64
     for e in g.deps {
         dep_edges += e.len()
     }
-    assert dep_edges == 1u64
+    assert dep_edges == 2u64
 }
 
 test "conditional arch properties apply per variant" {
@@ -454,11 +456,12 @@ test "variant expansion respects host and device flags" {
     let jav: Module = gt_depmod("java_library", "javlib", [])
     let rust: Module = gt_depmod("rust_library", "rlibx", [])
     let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [bin, host_lib, host_only, no_device, gen, jav, rust], test_config(), [], true)? }
-    // tool: device only; hostlib/onlyhost/nodév: host only; gen/jav:
-    // common; rlibx: device + host.
-    assert g.instances.len() == 8u64
+    // tool: device + host (cc_binary HostAndDeviceSupported);
+    // hostlib/onlyhost/nodév: host only; gen/jav: common; rlibx:
+    // device + host.
+    assert g.instances.len() == 9u64
     assert gt_find_variant(g.clone(), "tool", "android", "arm64") > 0u64
-    assert gt_find_variant(g.clone(), "tool", "linux", "x86_64") == 0u64
+    assert gt_find_variant(g.clone(), "tool", "linux", "x86_64") > 0u64
     assert gt_find_variant(g.clone(), "hostlib", "linux", "x86_64") > 0u64
     assert gt_find_variant(g.clone(), "onlyhost", "linux", "x86_64") > 0u64
     assert gt_find_variant(g.clone(), "nodev", "linux", "x86_64") > 0u64
@@ -752,7 +755,8 @@ test "repeated and self dependencies collapse to one edge" {
     let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib, tool], test_config(), [], true)? }
     let itool: u64 = gt_find_variant(g.clone(), "tool", "android", "arm64") - 1u64
     assert g.deps[itool].len() == 1u64
-    assert gt_edges_total(g.clone()) == 1u64
+    // One deduped edge per tool variant (device + host).
+    assert gt_edges_total(g.clone()) == 2u64
 }
 
 test "system libraries become externs, not edges or errors" {
@@ -762,7 +766,8 @@ test "system libraries become externs, not edges or errors" {
     assert g.extern_libs.contains("libc")
     assert g.extern_libs.contains("libm")
     assert g.extern_libs.contains("liblog")
-    assert gt_edges_total(g.clone()) == 1u64
+    // One libfoo edge per tool variant (device + host).
+    assert gt_edges_total(g.clone()) == 2u64
     assert is_system_lib("libc")
     assert is_system_lib("libstdc++")
     assert !is_system_lib("libfoo")
@@ -1436,13 +1441,15 @@ priv fn gt_cm_mod(kind: str, name: str, cm: str) -> Module {
     with_prop(m, "compile_multilib", .Str(cm.clone()))
 }
 
-test "compile_multilib first cc_binary keeps only the primary arch instance" {
+test "compile_multilib first cc_binary keeps only the primary device arch instance" {
     let bin: Module = gt_cm_mod("cc_binary", "binfirst", "first")
     let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [bin], gt_two_arch_cfg(), [], true)? }
-    assert gt_count_name(g.clone(), "binfirst") == 1u64
+    // Device side: primary arch only. The host variant (cc_binary
+    // is HostAndDeviceSupported) is a separate axis and remains.
+    assert gt_count_os(g.clone(), "binfirst", "android") == 1u64
     assert gt_find_variant(g.clone(), "binfirst", "android", "arm64") > 0u64
     assert gt_find_variant(g.clone(), "binfirst", "android", "arm") == 0u64
-    assert gt_find_variant(g.clone(), "binfirst", "linux", "x86_64") == 0u64
+    assert gt_find_variant(g.clone(), "binfirst", "linux", "x86_64") > 0u64
 }
 
 test "compile_multilib 32 cc_library keeps only the 32-bit device instance" {
@@ -1518,5 +1525,207 @@ test "arch lib32 and lib64 conditionals apply only to matching variants" {
     assert !f32.contains("-DARCH64")
     assert f64.contains("-DARCH64")
     assert !f64.contains("-DARCH32")
+}
+
+// ---------------------------------------------------------------------
+// Variant-axis coverage (image/sdk axes + prefer32 multilibs), written
+// for the in-flight graph agent's factory-table rework. Helpers
+// prefixed gt_. A failure names the blocked-on owner in the report.
+// ---------------------------------------------------------------------
+
+/// Instance index + 1 for (name, os, arch, image, sdk), else 0.
+priv fn gt_find_full(g: Graph, name: str, os: str, arch: str, image: str, sdk: bool) -> u64 {
+    let i: u64 = 0u64
+    while i < g.instances.len() {
+        let inst: Instance = g.instances[i]
+        if inst.base == name && inst.variant.os == os && inst.variant.arch == arch && inst.variant.image == image && inst.variant.sdk == sdk {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn gt_count_image(g: Graph, name: str, image: str) -> u64 {
+    let n: u64 = 0u64
+    for inst in g.instances {
+        if inst.base == name && inst.variant.image == image {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn gt_count_sdk(g: Graph, name: str, sdk: bool) -> u64 {
+    let n: u64 = 0u64
+    for inst in g.instances {
+        if inst.base == name && inst.variant.sdk == sdk {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "vendor_available creates a vendor image instance alongside core" {
+    let lib: Module = gt_depmod("cc_library", "libvend", [])
+    lib = with_prop(lib, "host_supported", .Bool(false))
+    lib = with_prop(lib, "vendor_available", .Bool(true))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], test_config(), [], true)? }
+    // Core (image "") plus the vendor image, one arch each.
+    assert gt_count_name(g.clone(), "libvend") == 2u64
+    assert gt_find_full(g.clone(), "libvend", "android", "arm64", "", false) > 0u64
+    assert gt_find_full(g.clone(), "libvend", "android", "arm64", "vendor", false) > 0u64
+    assert gt_count_image(g.clone(), "libvend", "product") == 0u64
+    // instance_key tailors the image axis so keys stay distinct.
+    let kv: str = instance_key(gt_variant_img("android", "arm64", "vendor", false), "libvend")
+    assert kv == "android/arm64:libvend#vendor"
+}
+
+priv fn gt_variant_img(os: str, arch: str, image: str, sdk: bool) -> Variant {
+    Variant { os: os.clone(), arch: arch.clone(), image: image.clone(), sdk: sdk }
+}
+
+test "ramdisk_available is restricted to the primary arch" {
+    let lib: Module = gt_depmod("cc_library", "libram", [])
+    lib = with_prop(lib, "host_supported", .Bool(false))
+    lib = with_prop(lib, "compile_multilib", .Str("both"))
+    lib = with_prop(lib, "ramdisk_available", .Bool(true))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], gt_two_arch_cfg(), [], true)? }
+    // Core image: both device arches. Ramdisk image: primary (arm64)
+    // only — no android/arm ramdisk instance may exist.
+    assert gt_count_image(g.clone(), "libram", "") == 2u64
+    assert gt_count_image(g.clone(), "libram", "ramdisk") == 1u64
+    assert gt_find_full(g.clone(), "libram", "android", "arm64", "ramdisk", false) > 0u64
+    assert gt_find_full(g.clone(), "libram", "android", "arm", "ramdisk", false) == 0u64
+    assert gt_count_name(g.clone(), "libram") == 3u64
+}
+
+test "sdk_version duplicates each device instance into platform and sdk copies" {
+    let lib: Module = gt_depmod("cc_library", "libsdkv", [])
+    lib = with_prop(lib, "host_supported", .Bool(false))
+    lib = with_prop(lib, "sdk_version", .Str("current"))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], test_config(), [], true)? }
+    // One device arch: platform copy + sdk copy.
+    assert gt_count_name(g.clone(), "libsdkv") == 2u64
+    assert gt_count_sdk(g.clone(), "libsdkv", false) == 1u64
+    assert gt_count_sdk(g.clone(), "libsdkv", true) == 1u64
+    let iplat: u64 = gt_find_full(g.clone(), "libsdkv", "android", "arm64", "", false)
+    let isdk: u64 = gt_find_full(g.clone(), "libsdkv", "android", "arm64", "", true)
+    assert iplat > 0u64 && isdk > 0u64
+    // Soong's sdk mutator clears sdk_version on the platform copy;
+    // the sdk copy keeps it. No sdk/host instances leak extra copies.
+    assert !g.instances[iplat - 1u64].module.has_prop("sdk_version")
+    assert g.instances[isdk - 1u64].module.str_prop("sdk_version", "") == "current"
+    let ks: str = instance_key(gt_variant_img("android", "arm64", "", true), "libsdkv")
+    assert ks == "android/arm64:libsdkv#sdk"
+}
+
+test "modules without sdk_version are not sdk-duplicated" {
+    let lib: Module = gt_depmod("cc_library", "libnosdk", [])
+    lib = with_prop(lib, "host_supported", .Bool(false))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], gt_two_arch_cfg(), [], true)? }
+    assert gt_count_name(g.clone(), "libnosdk") == 2u64
+    assert gt_count_sdk(g.clone(), "libnosdk", true) == 0u64
+}
+
+test "compile_multilib prefer32 keeps only 32-bit device arches" {
+    let lib: Module = gt_cm_mod("cc_library", "libprefer32", "prefer32")
+    lib = with_prop(lib, "host_supported", .Bool(false))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], gt_two_arch_cfg(), [], true)? }
+    assert gt_count_os(g.clone(), "libprefer32", "android") == 1u64
+    assert gt_find_variant(g.clone(), "libprefer32", "android", "arm") > 0u64
+    assert gt_find_variant(g.clone(), "libprefer32", "android", "arm64") == 0u64
+    assert gt_find_variant(g.clone(), "libprefer32", "linux", "x86_64") == 0u64
+}
+
+test "compile_multilib prefer32 falls back to primary when no 32-bit arch exists" {
+    let lib: Module = gt_cm_mod("cc_library", "libprefer32fb", "prefer32")
+    lib = with_prop(lib, "host_supported", .Bool(false))
+    // Default config: arm64 only (no 32-bit device arch configured).
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], test_config(), [], true)? }
+    assert gt_count_name(g.clone(), "libprefer32fb") == 1u64
+    assert gt_find_variant(g.clone(), "libprefer32fb", "android", "arm64") > 0u64
+}
+
+test "compile_multilib first_prefer32 keeps 32-bit arches plus the primary" {
+    let lib: Module = gt_cm_mod("cc_library", "libfirst32", "first_prefer32")
+    lib = with_prop(lib, "host_supported", .Bool(false))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], gt_two_arch_cfg(), [], true)? }
+    // Primary (arm64, first) plus every 32-bit arch (arm).
+    assert gt_count_os(g.clone(), "libfirst32", "android") == 2u64
+    assert gt_find_variant(g.clone(), "libfirst32", "android", "arm64") > 0u64
+    assert gt_find_variant(g.clone(), "libfirst32", "android", "arm") > 0u64
+    assert gt_find_variant(g.clone(), "libfirst32", "linux", "x86_64") == 0u64
+}
+
+priv fn gt_ns_module(dir: str, name: str, deps: Vec<str>) -> Module {
+    let m: Module = with_prop(mod1("genrule", name.clone(), dir.clone()), "out", strs_value(["${name}.out"]))
+    if deps.len() > 0u64 {
+        with_prop(m, "deps", strs_value(deps))
+    } else {
+        m
+    }
+}
+
+test "same-name modules in two namespaces coexist and bare deps resolve in-namespace" {
+    // soong_namespace dirs pkgA (imports nothing) and pkgB (imports
+    // pkgA): both define genrule `same`. A consumer in pkgB must get
+    // pkgB's copy for a bare dep, and pkgA's via the fully-qualified
+    // //pkgA:same ref.
+    let nsa: Module = with_prop(mod1("soong_namespace", "pkgA", "pkgA"), "imports", strs_value([]))
+    let nsb: Module = with_prop(mod1("soong_namespace", "pkgB", "pkgB"), "imports", strs_value(["pkgA"]))
+    let same_a: Module = gt_ns_module("pkgA", "same", [])
+    let same_b: Module = gt_ns_module("pkgB", "same", [])
+    let cons_b: Module = gt_ns_module("pkgB", "cons_b", ["same"])
+    let cons_full: Module = gt_ns_module("pkgB", "cons_full", ["//pkgA:same"])
+    let cons_a: Module = gt_ns_module("pkgA", "cons_a", ["same"])
+    let mods: Vec<Module> = [nsa, nsb, same_a, same_b, cons_b, cons_full, cons_a]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    // Both `same` genrules instance (no duplicate-name error), each
+    // tagged with its own namespace.
+    let mut_same: u64 = 0u64
+    let same_a_idx: u64 = 0u64
+    let same_b_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < g.instances.len() {
+        if g.instances[i].base == "same" {
+            mut_same += 1u64
+            if g.instances[i].ns == "pkgA" {
+                same_a_idx = i
+            }
+            if g.instances[i].ns == "pkgB" {
+                same_b_idx = i
+            }
+        }
+        i += 1u64
+    }
+    assert mut_same == 2u64
+    assert same_a_idx != same_b_idx
+    // Bare dep from pkgB resolves to pkgB's `same`; from pkgA to A's.
+    let icb: u64 = gt_find(g.clone(), "cons_b") - 1u64
+    assert g.deps[icb].contains(same_b_idx)
+    assert !g.deps[icb].contains(same_a_idx)
+    let ica: u64 = gt_find(g.clone(), "cons_a") - 1u64
+    assert g.deps[ica].contains(same_a_idx)
+    assert !g.deps[ica].contains(same_b_idx)
+    // Fully-qualified //pkgA:same from pkgB crosses namespaces.
+    let icf: u64 = gt_find(g.clone(), "cons_full") - 1u64
+    assert g.deps[icf].contains(same_a_idx)
+}
+
+test "visibility private dep from another package is an error, same package allowed" {
+    let secret: Module = gt_ns_module("pkgA", "secretlib", [])
+    secret = with_prop(secret, "visibility", strs_value(["//visibility:private"]))
+    // Same-package consumer: private visibility permits it.
+    let local: Module = gt_ns_module("pkgA", "local_cons", [":secretlib"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [secret.clone(), local], test_config(), [], true)? }
+    let ilocal: u64 = gt_find(g.clone(), "local_cons") - 1u64
+    let isecret: u64 = gt_find(g.clone(), "secretlib") - 1u64
+    assert g.deps[ilocal].contains(isecret)
+    // Cross-package consumer: Soong rejects the dep on a
+    // //visibility:private module.
+    let remote: Module = gt_ns_module("pkgB", "remote_cons", [":secretlib"])
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(move [secret, remote], test_config(), [], true) }
+    assert err
 }
 

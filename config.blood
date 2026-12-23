@@ -6,6 +6,13 @@ namespace slice
 pub struct Variant {
     pub os: str,
     pub arch: str,
+    /// Image axis: "" (core/platform, and every host/common variant),
+    /// "vendor", "product", "ramdisk", "vendor_ramdisk" or "recovery".
+    /// Defaults keep pre-image-axis literals compiling unchanged.
+    pub image: str = "",
+    /// SDK axis: false = platform variant, true = the `sdk` split of a
+    /// module that sets `sdk_version` (see graph.blood).
+    pub sdk: bool = false,
 }
 
 @derive(std.Show)
@@ -52,6 +59,23 @@ pub struct Config {
     pub kotlinc: str,
     pub logtags: str,
     pub aconfig: str,
+    pub manifest_fixer: str,
+    pub manifest_merger: str,
+    pub unzip: str,
+    pub zipalign: str,
+    pub jsonmodify: str,
+    pub conv_apex_manifest: str,
+    pub unpack_apex: str,
+    pub default_dev_certificate_dir: str,
+    pub apex_key_dir: str,
+    /// SDK version levels as decimal text ("" when unset). Real
+    /// soong.variables carries these as ints (`PlatformSdkVersion`
+    /// etc.); both the string and int JSON forms are accepted and
+    /// stored as text. The PascalCase forms also seed the matching
+    /// snake_case product variables (legacy graph readers).
+    pub platform_sdk_version: str,
+    pub target_sdk_version: str,
+    pub min_supported_sdk_version: str,
     pub kati_mode: str,
     pub android_sysroot: str,
     pub android_cc: str,
@@ -121,6 +145,18 @@ pub fn Config.defaults(top: str, host_os: str, host_arch: str) -> Config {
         kotlinc: "kotlinc",
         logtags: "logtags",
         aconfig: "aconfig",
+        manifest_fixer: "manifest_fixer",
+        manifest_merger: "manifest_merger",
+        unzip: "unzip",
+        zipalign: "zipalign",
+        jsonmodify: "jsonmodify",
+        conv_apex_manifest: "conv_apex_manifest",
+        unpack_apex: "unpack-prebuilt-apex.sh",
+        default_dev_certificate_dir: "",
+        apex_key_dir: "",
+        platform_sdk_version: "",
+        target_sdk_version: "",
+        min_supported_sdk_version: "",
         kati_mode: "auto",
         android_sysroot: "",
         android_cc: "",
@@ -149,13 +185,81 @@ pub fn Config.target_device(c: Config) -> str {
     out
 }
 
-/// The (OS, arch) variants modules expand to: one per device arch,
-/// plus the host pair.
+/// Text of a snake_case product variable ("true"/"false" for bools,
+/// "" when absent): the PascalCase arch/cross-host fields below land
+/// here via the generic `lower_key` storage in `apply_pascal`.
+priv fn pvar_text(c: Config, name: str) -> str {
+    for p in c.product_variables {
+        if p.name == name {
+            match p.value {
+                .Str(s) => return s.clone(),
+                .Bool(b) => return if b { "true" } else { "false" },
+                .Int(n) => {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                    b.push_i64(n)
+                    return bytes_to_str(b)
+                },
+                _ => return "",
+            }
+        }
+    }
+    ""
+}
+
+/// `HostSecondaryArch` ("" when unset in soong.variables).
+pub fn Config.host_secondary_arch(c: Config) -> str {
+    pvar_text(c, "host_secondary_arch")
+}
+
+/// `CrossHost` OS name ("" when unset; a bare boolean true reads as
+/// "windows", the only cross-host OS Soong builds by default).
+pub fn Config.cross_host(c: Config) -> str {
+    let raw: str = pvar_text(c, "cross_host")
+    if raw == "true" {
+        return "windows"
+    }
+    if raw == "false" {
+        return ""
+    }
+    raw
+}
+
+/// `CrossHostArch` ("" when unset).
+pub fn Config.cross_host_arch(c: Config) -> str {
+    pvar_text(c, "cross_host_arch")
+}
+
+/// `CrossHostSecondaryArch` ("" when unset).
+pub fn Config.cross_host_secondary_arch(c: Config) -> str {
+    pvar_text(c, "cross_host_secondary_arch")
+}
+
+/// `NativeBridgeArch` ("" when unset). Native-bridge targets are NOT
+/// added by `variants()` below: Soong models them as device targets
+/// with NativeBridgeEnabled (only modules opting in build them), and
+/// Slice's `Variant` has no native-bridge axis, so adding a plain
+/// (android, native_bridge_arch) variant would wrongly multiply
+/// every device module. Graph-side SDK checks read this instead.
+pub fn Config.native_bridge_arch(c: Config) -> str {
+    pvar_text(c, "native_bridge_arch")
+}
+
+/// `NativeBridgeSecondaryArch` ("" when unset; see above).
+pub fn Config.native_bridge_secondary_arch(c: Config) -> str {
+    pvar_text(c, "native_bridge_secondary_arch")
+}
+
+/// The (OS, arch) variants modules expand to: the primary and
+/// secondary device arches (`device_arches` already carries
+/// `DeviceArch` + `DeviceSecondaryArch`), the primary host pair,
+/// the secondary host arch when `HostSecondaryArch` is configured,
+/// and the cross-host pair (primary and secondary) only when
+/// `CrossHost` is configured (Soong `targetsForConfig`).
 pub fn Config.variants(c: Config) -> Vec<Variant> {
     let out: Vec<Variant> = []
     for a in c.device_arches {
         if !variant_present(out, c.target_os, a) {
-            out.push(Variant { os: c.target_os.clone(), arch: a.clone() })
+            out.push(Variant { os: c.target_os.clone(), arch: a.clone(), image: "", sdk: false })
         }
     }
     let primary: str = if c.device_arches.len() == 0 {
@@ -164,10 +268,25 @@ pub fn Config.variants(c: Config) -> Vec<Variant> {
         c.device_arches[0].clone()
     }
     if !variant_present(out, c.target_os, primary) {
-        out.push(Variant { os: c.target_os.clone(), arch: primary })
+        out.push(Variant { os: c.target_os.clone(), arch: primary, image: "", sdk: false })
     }
     if !variant_present(out, c.host_os, c.host_arch) {
-        out.push(Variant { os: c.host_os.clone(), arch: c.host_arch.clone() })
+        out.push(Variant { os: c.host_os.clone(), arch: c.host_arch.clone(), image: "", sdk: false })
+    }
+    let hsec: str = c.host_secondary_arch()
+    if hsec.len() > 0u64 && !variant_present(out, c.host_os, hsec) {
+        out.push(Variant { os: c.host_os.clone(), arch: hsec, image: "", sdk: false })
+    }
+    let xos: str = c.cross_host()
+    if xos.len() > 0u64 {
+        let xarch: str = c.cross_host_arch()
+        if xarch.len() > 0u64 && !variant_present(out, xos, xarch) {
+            out.push(Variant { os: xos.clone(), arch: xarch, image: "", sdk: false })
+        }
+        let xsec: str = c.cross_host_secondary_arch()
+        if xsec.len() > 0u64 && !variant_present(out, xos, xsec) {
+            out.push(Variant { os: xos.clone(), arch: xsec, image: "", sdk: false })
+        }
     }
     out
 }
@@ -634,6 +753,16 @@ priv fn arch_list_contains(c: Config, arch: str) -> bool {
     false
 }
 
+/// Text form of a JSON value (string as-is, int decimal, ...) or
+/// `fallback` when the value has no text form. Used for the SDK
+/// version fields, which arrive as ints in soong.variables.
+priv fn text_or(v: Value, fallback: str) -> str {
+    match value_text(v) {
+        .Some(t) => t,
+        .None => fallback.clone(),
+    }
+}
+
 /// One real-soong.variables PascalCase field. Core fields map onto
 /// `Config`; everything else becomes a snake_case product variable
 /// with its JSON type preserved, mirroring Soong's
@@ -698,6 +827,40 @@ priv fn apply_pascal(mut c: Config, f: Prop) {
         c.logtags = f.value.str_or(c.logtags)
     } else if key == "Aconfig" || key == "ACONFIG" {
         c.aconfig = f.value.str_or(c.aconfig)
+    } else if key == "ManifestFixer" {
+        c.manifest_fixer = f.value.str_or(c.manifest_fixer)
+    } else if key == "ManifestMerger" {
+        c.manifest_merger = f.value.str_or(c.manifest_merger)
+    } else if key == "Unzip" {
+        c.unzip = f.value.str_or(c.unzip)
+    } else if key == "Zipalign" {
+        c.zipalign = f.value.str_or(c.zipalign)
+    } else if key == "JsonModify" || key == "JSONModify" {
+        c.jsonmodify = f.value.str_or(c.jsonmodify)
+    } else if key == "ConvApexManifest" {
+        c.conv_apex_manifest = f.value.str_or(c.conv_apex_manifest)
+    } else if key == "UnpackApex" {
+        c.unpack_apex = f.value.str_or(c.unpack_apex)
+    } else if key == "DefaultDevCertificateDir" {
+        let t: str = text_or(f.value.clone(), c.default_dev_certificate_dir)
+        c.default_dev_certificate_dir = t.clone()
+        set_product_var(mut c, "default_dev_certificate_dir", .Str(t))
+    } else if key == "ApexKeyDir" {
+        let t: str = text_or(f.value.clone(), c.apex_key_dir)
+        c.apex_key_dir = t.clone()
+        set_product_var(mut c, "apex_key_dir", .Str(t))
+    } else if key == "PlatformSdkVersion" || key == "PlatformSDKVersion" {
+        let t: str = text_or(f.value.clone(), c.platform_sdk_version)
+        c.platform_sdk_version = t.clone()
+        set_product_var(mut c, "platform_sdk_version", .Str(t))
+    } else if key == "TargetSdkVersion" || key == "TargetSDKVersion" {
+        let t: str = text_or(f.value.clone(), c.target_sdk_version)
+        c.target_sdk_version = t.clone()
+        set_product_var(mut c, "target_sdk_version", .Str(t))
+    } else if key == "MinSupportedSdkVersion" || key == "MinSupportedSDKVersion" {
+        let t: str = text_or(f.value.clone(), c.min_supported_sdk_version)
+        c.min_supported_sdk_version = t.clone()
+        set_product_var(mut c, "min_supported_sdk_version", .Str(t))
     } else {
         match f.value {
             .Struct(_) => (),
@@ -783,6 +946,40 @@ priv fn apply_one(mut c: Config, f: Prop) {
         c.logtags = f.value.str_or(c.logtags)
     } else if key == "aconfig" {
         c.aconfig = f.value.str_or(c.aconfig)
+    } else if key == "manifest_fixer" {
+        c.manifest_fixer = f.value.str_or(c.manifest_fixer)
+    } else if key == "manifest_merger" {
+        c.manifest_merger = f.value.str_or(c.manifest_merger)
+    } else if key == "unzip" {
+        c.unzip = f.value.str_or(c.unzip)
+    } else if key == "zipalign" {
+        c.zipalign = f.value.str_or(c.zipalign)
+    } else if key == "jsonmodify" {
+        c.jsonmodify = f.value.str_or(c.jsonmodify)
+    } else if key == "conv_apex_manifest" {
+        c.conv_apex_manifest = f.value.str_or(c.conv_apex_manifest)
+    } else if key == "unpack_apex" {
+        c.unpack_apex = f.value.str_or(c.unpack_apex)
+    } else if key == "default_dev_certificate_dir" {
+        let t: str = text_or(f.value.clone(), c.default_dev_certificate_dir)
+        c.default_dev_certificate_dir = t.clone()
+        set_product_var(mut c, "default_dev_certificate_dir", .Str(t))
+    } else if key == "apex_key_dir" {
+        let t: str = text_or(f.value.clone(), c.apex_key_dir)
+        c.apex_key_dir = t.clone()
+        set_product_var(mut c, "apex_key_dir", .Str(t))
+    } else if key == "platform_sdk_version" {
+        let t: str = text_or(f.value.clone(), c.platform_sdk_version)
+        c.platform_sdk_version = t.clone()
+        set_product_var(mut c, "platform_sdk_version", .Str(t))
+    } else if key == "target_sdk_version" {
+        let t: str = text_or(f.value.clone(), c.target_sdk_version)
+        c.target_sdk_version = t.clone()
+        set_product_var(mut c, "target_sdk_version", .Str(t))
+    } else if key == "min_supported_sdk_version" {
+        let t: str = text_or(f.value.clone(), c.min_supported_sdk_version)
+        c.min_supported_sdk_version = t.clone()
+        set_product_var(mut c, "min_supported_sdk_version", .Str(t))
     } else if key == "jobs" {
         // JSON jobs (int or numeric string); 0/malformed keeps the
         // current value. CLI -j (apply_opts) still wins over this,
@@ -995,6 +1192,18 @@ pub fn Config.canonical(c: Config) -> str {
     canon_field(mut b, c.kotlinc)
     canon_field(mut b, c.logtags)
     canon_field(mut b, c.aconfig)
+    canon_field(mut b, c.manifest_fixer)
+    canon_field(mut b, c.manifest_merger)
+    canon_field(mut b, c.unzip)
+    canon_field(mut b, c.zipalign)
+    canon_field(mut b, c.jsonmodify)
+    canon_field(mut b, c.conv_apex_manifest)
+    canon_field(mut b, c.unpack_apex)
+    canon_field(mut b, c.default_dev_certificate_dir)
+    canon_field(mut b, c.apex_key_dir)
+    canon_field(mut b, c.platform_sdk_version)
+    canon_field(mut b, c.target_sdk_version)
+    canon_field(mut b, c.min_supported_sdk_version)
     canon_field(mut b, c.kati_mode)
     if c.lenient {
         canon_field(mut b, "lenient")

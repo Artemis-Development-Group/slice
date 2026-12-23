@@ -470,6 +470,83 @@ test "shared MkState carries vars and templates across eval_mk calls" {
     }
 }
 
+test "driver DFS order parent before child subtree before sibling sibling sees subtree leakage" {
+    provide { std.sys.SystemFs } {
+    // Mirror the driver's walk: ONE shared MkState, files in
+    // directory-tree DFS pre-order — parent, then a's whole subtree
+    // (a, a/leaf), then sibling b. A variable overwritten deep in
+    // a's subtree must be the value b observes (shared single
+    // namespace, DFS), which a breadth-first walk (b before a/leaf)
+    // would get wrong. Module order mirrors evaluation order too.
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let state: MkState = MkState.new(c)
+    let parent: str = "LOCAL_PATH := $(call my-dir)\nORDER_MARK := parent\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := parent_mod\nLOCAL_SRC_FILES := $(ORDER_MARK).c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (pmods, _puns) = eval_mk(mut state, parent.clone(), "pkg/Android.mk", "pkg", false)?
+    let child_a: str = "LOCAL_PATH := $(call my-dir)\nORDER_MARK := child_a\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := a_mod\nLOCAL_SRC_FILES := $(ORDER_MARK).c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (amods, _auns) = eval_mk(mut state, child_a.clone(), "pkg/a/Android.mk", "pkg/a", false)?
+    let leaf: str = "LOCAL_PATH := $(call my-dir)\nORDER_MARK := a_leaf\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := leaf_mod\nLOCAL_SRC_FILES := $(ORDER_MARK).c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (lmods, _luns) = eval_mk(mut state, leaf.clone(), "pkg/a/leaf/Android.mk", "pkg/a/leaf", false)?
+    let sibling: str = "LOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := b_mod\nLOCAL_SRC_FILES := $(ORDER_MARK).c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (bmods, _buns) = eval_mk(mut state, sibling.clone(), "pkg/b/Android.mk", "pkg/b", false)?
+    assert pmods.len() == 1u64 && amods.len() == 1u64 && lmods.len() == 1u64 && bmods.len() == 1u64
+    assert pmods[0].name == "parent_mod"
+    assert amods[0].name == "a_mod"
+    assert lmods[0].name == "leaf_mod"
+    assert bmods[0].name == "b_mod"
+    // Parent-before-child: a sees its own overwrite; b (evaluated
+    // after a's whole subtree in DFS) sees the leaf's overwrite,
+    // proving the subtree completed before the sibling ran.
+    assert amods[0].list_prop("srcs")[0] == "child_a.c"
+    assert lmods[0].list_prop("srcs")[0] == "a_leaf.c"
+    assert bmods[0].list_prop("srcs")[0] == "a_leaf.c"
+    assert bmods[0].dir == "pkg/b"
+    }
+}
+
+test "missing CLEAR_VARS at file start clears leaked LOCAL vars and warns" {
+    provide { std.sys.SystemFs } {
+    // Shared state: the parent leaves LOCAL_SRC_FILES/LOCAL_CFLAGS
+    // set. A child Android.mk whose first LOCAL assignment precedes
+    // any include $(CLEAR_VARS) must not inherit them: the file-start
+    // gate clears LOCAL_* and records a warning naming the file.
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let state: MkState = MkState.new(c)
+    let parent: str = "LOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := parent_mod\nLOCAL_SRC_FILES := leaked.c\nLOCAL_CFLAGS := -DLEAKED\ninclude $(BUILD_EXECUTABLE)\n"
+    let (pmods, puns) = eval_mk(mut state, parent.clone(), "pkg/Android.mk", "pkg", false)?
+    assert puns.len() == 0u64
+    assert pmods[0].list_prop("srcs")[0] == "leaked.c"
+    let child: str = "LOCAL_PATH := $(call my-dir)\nLOCAL_MODULE := child_mod\nLOCAL_SRC_FILES := own.c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (cmods, cuns) = eval_mk(mut state, child.clone(), "pkg/sub/Android.mk", "pkg/sub", false)?
+    assert cmods.len() == 1u64
+    assert cmods[0].name == "child_mod"
+    // Only the child's own source survives; the parent's leaked
+    // srcs/cflags are gone.
+    let srcs: Vec<str> = cmods[0].list_prop("srcs")
+    assert srcs.len() == 1u64
+    assert srcs[0] == "own.c"
+    assert cmods[0].list_prop("cflags").len() == 0u64
+    // The deviation is recorded against the child file.
+    let warned: bool = false
+    for u in cuns {
+        if u.contains("no include ") && u.contains("(CLEAR_VARS)") && u.contains("pkg/sub/Android.mk") {
+            warned = true
+        }
+    }
+    assert warned
+    // A child that DOES open with CLEAR_VARS stays silent.
+    let tidy: str = "LOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := tidy_mod\nLOCAL_SRC_FILES := tidy.c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (tmods, tuns) = eval_mk(mut state, tidy.clone(), "pkg/tidy/Android.mk", "pkg/tidy", false)?
+    assert tmods.len() == 1u64
+    let silent: bool = true
+    for u in tuns {
+        if u.contains("CLEAR_VARS") {
+            silent = false
+        }
+    }
+    assert silent
+    }
+}
+
 test "ifdef expands its name argument and malformed conditions are recorded" {
     provide { std.sys.SystemFs } {
     let text: str = "LOCAL_PATH := $(call my-dir)\nNAME_VAR := LOCAL_PATH\nifdef $(NAME_VAR)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := right\nLOCAL_SRC_FILES := right.c\ninclude $(BUILD_EXECUTABLE)\nendif\nifndef $(NAME_VAR)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := wrong\nLOCAL_SRC_FILES := wrong.c\ninclude $(BUILD_EXECUTABLE)\nendif\nifdef\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := also_wrong\nLOCAL_SRC_FILES := wrong.c\ninclude $(BUILD_EXECUTABLE)\nendif\n"

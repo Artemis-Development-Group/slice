@@ -211,6 +211,57 @@ priv fn join_mk_continuations(move physical: Vec<str>) -> Vec<str> {
     out
 }
 
+/// Lexical pre-scan for the file-start `CLEAR_VARS` gate (androidmk
+/// converter parity, `androidmk.go`: "No 'include $(CLEAR_VARS)'
+/// detected before first assignment; clearing vars now"): true when
+/// the first decisive event in the file is a `LOCAL_*` assignment
+/// (other than `LOCAL_PATH := $(call my-dir)`) or a `BUILD_*` include,
+/// ahead of any `include $(CLEAR_VARS)`. `define` bodies are skipped
+/// (their assignments run only via `$(eval ...)`). Conditionals are
+/// not modelled by the scan: events are taken in lexical order.
+priv fn mk_file_needs_initial_clear(text: str) -> bool {
+    let in_define: bool = false
+    for raw_line in text.lines() {
+        let t: str = trim(strip_mk_comment(raw_line.clone()))
+        if in_define {
+            if t == "endef" {
+                in_define = false
+            }
+            continue
+        }
+        if starts_with_word(t.clone(), "define") {
+            in_define = true
+            continue
+        }
+        if starts_with_word(t.clone(), "include") || starts_with_word(t.clone(), "-include") {
+            if t.contains("CLEAR_VARS") {
+                return false
+            }
+            if t.contains("BUILD_") {
+                return true
+            }
+            continue
+        }
+        if t.starts_with("LOCAL_") && !t.starts_with("LOCAL_PATH") {
+            match find_unquoted(t.clone(), '=') {
+                .Some(eq) => {
+                    let name: str = trim(t[0..eq].clone())
+                    let name: str = if name.ends_with(":") || name.ends_with("+") || name.ends_with("?") {
+                        trim(name[0..(name.len() - 1u64)].clone())
+                    } else {
+                        name
+                    }
+                    if is_mk_name(name.clone()) && name.starts_with("LOCAL_") && name != "LOCAL_PATH" {
+                        return true
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    false
+}
+
 pub fn eval_mk(mut mk: MkState, text: str, path: str, dir: str, needs_fs: bool) -> (Vec<Module>, Vec<str>) needs { std.sys.Fs } fails { Fault } {
     mk.file = path.clone()
     mk.dir = dir.clone()
@@ -222,6 +273,16 @@ pub fn eval_mk(mut mk: MkState, text: str, path: str, dir: str, needs_fs: bool) 
     // be only what this call added, not the cumulative lists.
     let start_mods: u64 = mk.modules.len()
     let start_uns: u64 = mk.unsupported.len()
+    // File-start gate (discovered `Android.mk` files only; nested
+    // fragment `.mk` includes keep inheriting the includer's locals):
+    // without an initial `include $(CLEAR_VARS)`, ancestor `LOCAL_*`
+    // would leak into this file's first module on the shared state.
+    // Clear them (except `LOCAL_PATH`, preserved by `mk_clear_vars`)
+    // and record the deviation, like the androidmk converter.
+    if notdir_of(path.clone()) == "Android.mk" && mk_file_needs_initial_clear(text.clone()) {
+        mk_clear_vars(mut mk)
+        mk.unsupported.push("${path}:0: no include \u{24}(CLEAR_VARS) before first LOCAL assignment; cleared LOCAL_* at file start")
+    }
     let lines: Vec<str> = text.lines()
     let cond_stack: Vec<bool> = []
     let active: bool = true

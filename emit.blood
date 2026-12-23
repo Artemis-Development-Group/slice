@@ -357,6 +357,18 @@ pub fn ninja_rules_text(c: Config) -> str {
     b.push_str("kotlinc = ${c.kotlinc}\n")
     b.push_str("logtags = ${c.logtags}\n")
     b.push_str("aconfig = ${c.aconfig}\n")
+    b.push_str("manifest_fixer = ${c.manifest_fixer}\n")
+    b.push_str("manifest_merger = ${c.manifest_merger}\n")
+    b.push_str("unzip = ${c.unzip}\n")
+    b.push_str("zipalign = ${c.zipalign}\n")
+    b.push_str("jsonmodify = ${c.jsonmodify}\n")
+    b.push_str("conv_apex_manifest = ${c.conv_apex_manifest}\n")
+    b.push_str("unpack_apex = ${c.unpack_apex}\n")
+    b.push_str("default_dev_certificate_dir = ${c.default_dev_certificate_dir}\n")
+    b.push_str("apex_key_dir = ${c.apex_key_dir}\n")
+    b.push_str("platform_sdk_version = ${c.platform_sdk_version}\n")
+    b.push_str("target_sdk_version = ${c.target_sdk_version}\n")
+    b.push_str("min_supported_sdk_version = ${c.min_supported_sdk_version}\n")
     // No Config field for deapexer (not in the config tool list); the
     // top-level var still keeps it overridable at the Ninja level.
     b.push_str("deapexer = deapexer\n")
@@ -427,17 +439,66 @@ pub fn ninja_rules_text(c: Config) -> str {
     //   slice_logtags:      $in=.logtags srcs; logtagsflags=opt (e.g. -t <tag>)
     //   slice_aapt2_compile:$in usually empty (res files = implicit deps);
     //                       resdir=required (--dir), aapt2flags=opt
-    //   slice_aapt2_link:   $in=compiled .flat/res zips; manifest=required, linkflags=opt
+    //   slice_aapt2_link:   $in=compiled .flat/res zips; manifest=required,
+    //                       out_apk=required (first output; $out would expand to all), linkflags=opt
     //   slice_d8:           $in=class/jar inputs; d8flags=opt (e.g. --min-api N --lib X)
     //   slice_r8:           $in=class/jar inputs; r8flags=opt
     //   slice_apksigner:    $in=unsigned apk (exactly one); key=, cert= required,
     //                       apksignerflags=opt
-    //   slice_signapk:      $in=unsigned apk (exactly one); key= (.x509), cert= (.pk8)
-    //                       required, signapkflags=opt
+    //   slice_signapk:      $in=unsigned apk (exactly one); certs=required
+    //                       PREFORMATTED pem/pk8 list (e.g. "<cert.x509>
+    //                       <key.pk8>" pairs; supersedes the old $key/$cert
+    //                       pair — apex signing needs extra certs),
+    //                       signapkflags=opt
     //   slice_metalava:     metalavaflags carries the full arg list incl. its own
     //                       output path; outdir=required (mkdir), $out touched after
-    //   slice_apexer:       apexerflags=opt/typical (--pubkey/--manifest/--key/...);
-    //                       $in=staged contents (may be empty; prefer implicit deps)
+    //   slice_apexer:       manifest=, file_contexts=, canned_fs_config=,
+    //                       key=, pubkey=, image_dir= all required (Soong's
+    //                       apexRule flags, --payload_type image);
+    //                       apexerflags=opt extra flags. $in is NOT consumed
+    //                       (staging happens in slice_apex_copy_commands,
+    //                       which the apex edge must depend on — explicit
+    //                       or implicit — before it runs); $image_dir is the
+    //                       staged tree apexer packs.
+    //   slice_apex_manifest: $in=exactly one apex_manifest.json;
+    //                       providelibs=/requirelibs=opt PREFORMATTED space-
+    //                       separated native-lib lists handed to jsonmodify
+    //                       as `-a provideNativeLibs $providelibs` /
+    //                       `-a requireNativeLibs $requirelibs` (mirror
+    //                       Soong's apexManifestRule; $out via `-o $out`).
+    //   slice_conv_apex_manifest: $in=exactly one apex manifest;
+    //                       $conv_apex_manifest $in $out (no strip/proto
+    //                       subcommand var — families passes the form its
+    //                       tool default expects).
+    //   slice_apex_copy_commands: copycommands=required PREFORMATTED
+    //                       single-line `cp`/`ln` shell commands joined
+    //                       with `;` (write_edge folds CR/LF in edge vars
+    //                       to spaces, so newline-separated commands do
+    //                       NOT survive — join with `;`); rspfile=$out.rsp,
+    //                       command `sh $out.rsp && touch $out`. $in may be
+    //                       empty; every file the commands reference MUST
+    //                       be an (implicit) dep so it exists first. $out
+    //                       is a stamp the apexer edge depends on.
+    //   slice_manifest_fix: $in=exactly one AndroidManifest.xml;
+    //                       $manifest_fixer $manifestfixflags $in -o $out;
+    //                       manifestfixflags=opt preformatted flags
+    //                       (e.g. --min-sdk-version N --target-sdk-version N).
+    //   slice_manifest_merge: $in=manifests to merge (main first);
+    //                       $manifest_merger $manifestmergeflags -o $out $in;
+    //                       manifestmergeflags=opt.
+    //   slice_javac_extract_srcjars: $in=srcjar(s) to extract;
+    //                       outdir=required (mkdir'd extract dir);
+    //                       $unzip -o -d $outdir $in && touch $out.
+    //                       Uses the system `unzip` tool var ($unzip,
+    //                       NOT $soong_zip — soong_zip's extract form is
+    //                       not relied on). $out is a stamp INSIDE $outdir.
+    //   slice_kotlinc:      $in=.kt/.java srcs; outdir=required (mkdir'd,
+    //                       kotlinc -d target); kotlincflags=opt. No touch:
+    //                       $out must be a file kotlinc actually produces
+    //                       (families declares the stamp/class it expects).
+    //   slice_zipalign:     $in=exactly one unaligned apk;
+    //                       $zipalign $zipalignflags $in $out; zipalignflags=opt
+    //                       (e.g. "-p -f 4").
     //   slice_avb_apex:     $in=exactly one unsigned apex/image file owned by this
     //                       edge; partition_name=, partition_size= required,
     //                       avbflags=opt (--key/--algorithm/--salt/...)
@@ -445,11 +506,16 @@ pub fn ninja_rules_text(c: Config) -> str {
     //                       -f/-l/-D entries (soong_zip rejects bare file args, so
     //                       files MUST be implicit deps, enumerated in zipflags)
     //   slice_merge_zips:   $in=zips to merge (positional, after $out); mergezipsflags=opt
-    //   slice_deapexer:     $in=exactly one .apex; outdir=required (extract dir),
-    //                       deapexerflags=opt global opts BEFORE `extract`
-    //                       (e.g. --debugfs_path X --fsckerofs_path Y);
-    //                       $out is a stamp touched after extraction (may
-    //                       coincide with an extracted file)
+    //   slice_deapexer:     $in=exactly one .apex; outdir=required (extract dir,
+    //                       mkdir'd); $unpack_apex $in $outdir && touch $out
+    //                       ($unpack_apex default "unpack-prebuilt-apex.sh").
+    //                       No extracted-file list is modelled: $out is a
+    //                       stamp touched after extraction. (Reshaped from
+    //                       the old `$deapexer ... extract` form — checked
+    //                       2026-12-23: no families.blood edge used it yet.
+    //                       The bare `deapexer` top var is kept above for
+    //                       Ninja-level compat but the rule no longer
+    //                       references it.)
     //   slice_aconfig_create_cache: mirrors Soong's `aconfig` rule
     //                       (aconfig/init.go) + `aconfig_text` dump in one
     //                       edge. Declare TWO outputs: <outdir>/
@@ -513,7 +579,7 @@ pub fn ninja_rules_text(c: Config) -> str {
     b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}aapt2 compile --dir \u{24}resdir -o \u{24}out \u{24}aapt2flags \u{24}in\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_aapt2_link\n")
-    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}aapt2 link --manifest \u{24}manifest -o \u{24}out \u{24}in \u{24}linkflags\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out_apk) && \u{24}aapt2 link --manifest \u{24}manifest -o \u{24}out_apk \u{24}in \u{24}linkflags\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_d8\n")
     b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}d8 --output \u{24}out \u{24}in \u{24}d8flags\n")
@@ -525,13 +591,13 @@ pub fn ninja_rules_text(c: Config) -> str {
     b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}apksigner sign --key \u{24}key --cert \u{24}cert -o \u{24}out \u{24}in \u{24}apksignerflags\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_signapk\n")
-    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}signapk \u{24}key \u{24}cert \u{24}in \u{24}out \u{24}signapkflags\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}signapk \u{24}certs \u{24}in \u{24}out \u{24}signapkflags\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_metalava\n")
     b.push_str("    command = mkdir -p \u{24}outdir \u{24}\u{24}(dirname \u{24}out) && \u{24}metalava \u{24}metalavaflags \u{24}in && touch \u{24}out\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_apexer\n")
-    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}apexer \u{24}apexerflags -o \u{24}out \u{24}in\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}apexer --force --manifest \u{24}manifest --file_contexts \u{24}file_contexts --canned_fs_config \u{24}canned_fs_config --include_build_info --payload_type image --key \u{24}key --pubkey \u{24}pubkey \u{24}apexerflags \u{24}image_dir \u{24}out\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_avb_apex\n")
     b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}avbtool add_hashtree_footer --image \u{24}in --output \u{24}out --partition_name \u{24}partition_name --partition_size \u{24}partition_size \u{24}avbflags\n")
@@ -543,7 +609,36 @@ pub fn ninja_rules_text(c: Config) -> str {
     b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}merge_zips \u{24}mergezipsflags \u{24}out \u{24}in\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_deapexer\n")
-    b.push_str("    command = mkdir -p \u{24}outdir && \u{24}deapexer \u{24}deapexerflags extract \u{24}in \u{24}outdir && touch \u{24}out\n")
+    b.push_str("    command = mkdir -p \u{24}outdir \u{24}\u{24}(dirname \u{24}out) && \u{24}unpack_apex \u{24}in \u{24}outdir && touch \u{24}out\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_manifest_fix\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}manifest_fixer \u{24}manifestfixflags \u{24}in -o \u{24}out\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_manifest_merge\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}manifest_merger \u{24}manifestmergeflags -o \u{24}out \u{24}in\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_javac_extract_srcjars\n")
+    b.push_str("    command = mkdir -p \u{24}outdir && \u{24}unzip -o -d \u{24}outdir \u{24}in && touch \u{24}out\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_kotlinc\n")
+    b.push_str("    command = mkdir -p \u{24}outdir && \u{24}kotlinc \u{24}kotlincflags -d \u{24}outdir \u{24}in\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_zipalign\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}zipalign \u{24}zipalignflags \u{24}in \u{24}out\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_apex_manifest\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}jsonmodify \u{24}in -a provideNativeLibs \u{24}providelibs -a requireNativeLibs \u{24}requirelibs -se version 0 -o \u{24}out\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_conv_apex_manifest\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}conv_apex_manifest \u{24}in \u{24}out\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_apex_copy_commands\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && sh \u{24}out.rsp && touch \u{24}out\n")
+    b.push_str("    rspfile = \u{24}out.rsp\n")
+    b.push_str("    rspfile_content = \u{24}copycommands\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_openssl_x509\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && openssl x509 -inform PEM -outform DER -in \u{24}in -out \u{24}out\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_aconfig_create_cache\n")
     b.push_str("    command = mkdir -p \u{24}outdir && \u{24}aconfig create-cache --package \u{24}package \u{24}container @\u{24}outdir/aconfig-cache.pb.rsp \u{24}create_cache_flags --cache \u{24}outdir/aconfig-cache.pb && \u{24}aconfig dump-cache --dedup --format='{fully_qualified_name}:{permission}={state:bool}' --cache \u{24}outdir/aconfig-cache.pb --out \u{24}outdir/aconfig-flags.txt\n")

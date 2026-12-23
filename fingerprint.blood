@@ -92,7 +92,7 @@ pub fn fingerprint_text(c: Config, bp: Vec<FileHash>, mk: Vec<FileHash>, glob_ha
 /// hash Slice's own code). v11: bare identifiers parse as
 /// `Value.Var`, not `.Str`, so old parse caches (which stored them
 /// as quoted literals) must not be reused.
-pub const SLICE_VERSION_NUM: u64 = 13
+pub const SLICE_VERSION_NUM: u64 = 15
 
 @overflow(wrap)
 priv fn hash_file_list(files: Vec<FileHash>) -> u64 {

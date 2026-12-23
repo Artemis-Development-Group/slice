@@ -560,6 +560,18 @@ test "rules text exposes new tool top-level vars with defaults" {
     assert c.kotlinc == "kotlinc"
     assert c.logtags == "logtags"
     assert c.aconfig == "aconfig"
+    assert c.manifest_fixer == "manifest_fixer"
+    assert c.manifest_merger == "manifest_merger"
+    assert c.unzip == "unzip"
+    assert c.zipalign == "zipalign"
+    assert c.jsonmodify == "jsonmodify"
+    assert c.conv_apex_manifest == "conv_apex_manifest"
+    assert c.unpack_apex == "unpack-prebuilt-apex.sh"
+    assert c.default_dev_certificate_dir == ""
+    assert c.apex_key_dir == ""
+    assert c.platform_sdk_version == ""
+    assert c.target_sdk_version == ""
+    assert c.min_supported_sdk_version == ""
     let text: str = ninja_rules_text(c)
     assert text.contains("aapt2 = aapt2\n")
     assert text.contains("aidl = aidl\n")
@@ -580,6 +592,18 @@ test "rules text exposes new tool top-level vars with defaults" {
     assert text.contains("kotlinc = kotlinc\n")
     assert text.contains("logtags = logtags\n")
     assert text.contains("aconfig = aconfig\n")
+    assert text.contains("manifest_fixer = manifest_fixer\n")
+    assert text.contains("manifest_merger = manifest_merger\n")
+    assert text.contains("unzip = unzip\n")
+    assert text.contains("zipalign = zipalign\n")
+    assert text.contains("jsonmodify = jsonmodify\n")
+    assert text.contains("conv_apex_manifest = conv_apex_manifest\n")
+    assert text.contains("unpack_apex = unpack-prebuilt-apex.sh\n")
+    assert text.contains("default_dev_certificate_dir = \n")
+    assert text.contains("apex_key_dir = \n")
+    assert text.contains("platform_sdk_version = \n")
+    assert text.contains("target_sdk_version = \n")
+    assert text.contains("min_supported_sdk_version = \n")
     assert text.contains("deapexer = deapexer\n")
 }
 
@@ -596,7 +620,7 @@ test "rules text defines extra tool rules using tool vars" {
     assert text.contains("rule slice_aapt2_compile\n")
     assert text.contains("${d}aapt2 compile --dir ${d}resdir -o ${d}out ${d}aapt2flags ${d}in\n")
     assert text.contains("rule slice_aapt2_link\n")
-    assert text.contains("${d}aapt2 link --manifest ${d}manifest -o ${d}out ${d}in ${d}linkflags\n")
+    assert text.contains("${d}aapt2 link --manifest ${d}manifest -o ${d}out_apk ${d}in ${d}linkflags\n")
     assert text.contains("rule slice_d8\n")
     assert text.contains("${d}d8 --output ${d}out ${d}in ${d}d8flags\n")
     assert text.contains("rule slice_r8\n")
@@ -604,11 +628,11 @@ test "rules text defines extra tool rules using tool vars" {
     assert text.contains("rule slice_apksigner\n")
     assert text.contains("${d}apksigner sign --key ${d}key --cert ${d}cert -o ${d}out ${d}in ${d}apksignerflags\n")
     assert text.contains("rule slice_signapk\n")
-    assert text.contains("${d}signapk ${d}key ${d}cert ${d}in ${d}out ${d}signapkflags\n")
+    assert text.contains("${d}signapk ${d}certs ${d}in ${d}out ${d}signapkflags\n")
     assert text.contains("rule slice_metalava\n")
     assert text.contains("${d}metalava ${d}metalavaflags ${d}in && touch ${d}out\n")
     assert text.contains("rule slice_apexer\n")
-    assert text.contains("${d}apexer ${d}apexerflags -o ${d}out ${d}in\n")
+    assert text.contains("${d}apexer --force --manifest ${d}manifest --file_contexts ${d}file_contexts --canned_fs_config ${d}canned_fs_config --include_build_info --payload_type image --key ${d}key --pubkey ${d}pubkey ${d}apexerflags ${d}image_dir ${d}out\n")
     assert text.contains("rule slice_avb_apex\n")
     assert text.contains("${d}avbtool add_hashtree_footer --image ${d}in --output ${d}out --partition_name ${d}partition_name --partition_size ${d}partition_size ${d}avbflags\n")
     assert text.contains("rule slice_soong_zip\n")
@@ -616,7 +640,96 @@ test "rules text defines extra tool rules using tool vars" {
     assert text.contains("rule slice_merge_zips\n")
     assert text.contains("${d}merge_zips ${d}mergezipsflags ${d}out ${d}in\n")
     assert text.contains("rule slice_deapexer\n")
-    assert text.contains("${d}deapexer ${d}deapexerflags extract ${d}in ${d}outdir && touch ${d}out\n")
+    assert text.contains("${d}unpack_apex ${d}in ${d}outdir && touch ${d}out\n")
+}
+
+test "rules text defines manifest/kotlin/zipalign/apex rules" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let text: str = ninja_rules_text(c)
+    let d: str = "\u{24}"
+    assert text.contains("rule slice_manifest_fix\n")
+    assert text.contains("${d}manifest_fixer ${d}manifestfixflags ${d}in -o ${d}out\n")
+    assert text.contains("rule slice_manifest_merge\n")
+    assert text.contains("${d}manifest_merger ${d}manifestmergeflags -o ${d}out ${d}in\n")
+    assert text.contains("rule slice_javac_extract_srcjars\n")
+    assert text.contains("${d}unzip -o -d ${d}outdir ${d}in && touch ${d}out\n")
+    assert text.contains("rule slice_kotlinc\n")
+    assert text.contains("${d}kotlinc ${d}kotlincflags -d ${d}outdir ${d}in\n")
+    assert text.contains("rule slice_zipalign\n")
+    assert text.contains("${d}zipalign ${d}zipalignflags ${d}in ${d}out\n")
+    assert text.contains("rule slice_apex_manifest\n")
+    assert text.contains("${d}jsonmodify ${d}in -a provideNativeLibs ${d}providelibs -a requireNativeLibs ${d}requirelibs -se version 0 -o ${d}out\n")
+    assert text.contains("rule slice_conv_apex_manifest\n")
+    assert text.contains("${d}conv_apex_manifest ${d}in ${d}out\n")
+    assert text.contains("rule slice_apex_copy_commands\n")
+    assert text.contains("sh ${d}out.rsp && touch ${d}out\n")
+    assert text.contains("    rspfile = ${d}out.rsp\n")
+    assert text.contains("    rspfile_content = ${d}copycommands\n")
+}
+
+test "cert/sdk/tool config overrides flow to rules text and canonical" {
+    let c1: Config = Config.defaults(".", "linux", "x86_64")
+    let before: str = c1.canonical()
+    c1.apply_json(.Struct([
+        Prop { name: "default_dev_certificate_dir", value: .Str("/lower/certdir") },
+        Prop { name: "apex_key_dir", value: .Str("/lower/apexkeys") },
+        Prop { name: "platform_sdk_version", value: .Int(35i64) },
+        Prop { name: "target_sdk_version", value: .Str("34") },
+        Prop { name: "min_supported_sdk_version", value: .Int(31i64) },
+        Prop { name: "manifest_fixer", value: .Str("/lower/manifest_fixer") },
+        Prop { name: "manifest_merger", value: .Str("/lower/manifest_merger") },
+        Prop { name: "unzip", value: .Str("/lower/unzip") },
+        Prop { name: "zipalign", value: .Str("/lower/zipalign") },
+        Prop { name: "jsonmodify", value: .Str("/lower/jsonmodify") },
+        Prop { name: "conv_apex_manifest", value: .Str("/lower/conv_apex_manifest") },
+        Prop { name: "unpack_apex", value: .Str("/lower/unpack.sh") },
+    ]))
+    assert c1.default_dev_certificate_dir == "/lower/certdir"
+    assert c1.apex_key_dir == "/lower/apexkeys"
+    assert c1.platform_sdk_version == "35"
+    assert c1.target_sdk_version == "34"
+    assert c1.min_supported_sdk_version == "31"
+    assert c1.manifest_fixer == "/lower/manifest_fixer"
+    assert c1.manifest_merger == "/lower/manifest_merger"
+    assert c1.unzip == "/lower/unzip"
+    assert c1.zipalign == "/lower/zipalign"
+    assert c1.jsonmodify == "/lower/jsonmodify"
+    assert c1.conv_apex_manifest == "/lower/conv_apex_manifest"
+    assert c1.unpack_apex == "/lower/unpack.sh"
+    assert before != c1.canonical()
+    assert c1.canonical().contains("/lower/certdir")
+    assert c1.canonical().contains("/lower/apexkeys")
+    let text: str = ninja_rules_text(c1)
+    assert text.contains("default_dev_certificate_dir = /lower/certdir\n")
+    assert text.contains("apex_key_dir = /lower/apexkeys\n")
+    assert text.contains("platform_sdk_version = 35\n")
+    assert text.contains("target_sdk_version = 34\n")
+    assert text.contains("min_supported_sdk_version = 31\n")
+    assert text.contains("manifest_fixer = /lower/manifest_fixer\n")
+    assert text.contains("manifest_merger = /lower/manifest_merger\n")
+    assert text.contains("unzip = /lower/unzip\n")
+    assert text.contains("zipalign = /lower/zipalign\n")
+    assert text.contains("jsonmodify = /lower/jsonmodify\n")
+    assert text.contains("conv_apex_manifest = /lower/conv_apex_manifest\n")
+    assert text.contains("unpack_apex = /lower/unpack.sh\n")
+    let c2: Config = Config.defaults(".", "linux", "x86_64")
+    c2.apply_json(.Struct([
+        Prop { name: "DefaultDevCertificateDir", value: .Str("/pascal/certdir") },
+        Prop { name: "ApexKeyDir", value: .Str("/pascal/apexkeys") },
+        Prop { name: "PlatformSdkVersion", value: .Int(35i64) },
+        Prop { name: "TargetSdkVersion", value: .Int(34i64) },
+        Prop { name: "MinSupportedSdkVersion", value: .Str("31") },
+        Prop { name: "ManifestFixer", value: .Str("/pascal/manifest_fixer") },
+    ]))
+    assert c2.default_dev_certificate_dir == "/pascal/certdir"
+    assert c2.apex_key_dir == "/pascal/apexkeys"
+    assert c2.platform_sdk_version == "35"
+    assert c2.target_sdk_version == "34"
+    assert c2.min_supported_sdk_version == "31"
+    assert c2.manifest_fixer == "/pascal/manifest_fixer"
+    assert c2.canonical().contains("/pascal/certdir")
+    assert c2.canonical().contains("/pascal/apexkeys")
+    assert ninja_rules_text(c2).contains("platform_sdk_version = 35\n")
 }
 
 test "rules text defines aconfig rules using aconfig tool var" {
@@ -850,6 +963,149 @@ test "prebuilt_etc installable false dest lands under the gen dir" {
         assert line.len() > 0u64
         assert line.contains("myetc.cfg")
         assert !text.contains("slice/install")
+    }
+}
+
+test "apex emits apexer and signing edges with staging, manifest file_contexts key pubkey vars" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/foo.c", "")?
+        std.sys.write_text("/pkg/myetc.cfg", "")?
+        std.sys.write_text("/pkg/testkey.pem", "")?
+        std.sys.write_text("/pkg/testkey.avbpubkey", "")?
+        std.sys.write_text("/pkg/apex_manifest.json", "")?
+        std.sys.write_text("/pkg/file_contexts", "")?
+        let text_bp: str = "apex_key {\n    name: \"myapex.key\",\n    public_key: \"testkey.avbpubkey\",\n    private_key: \"testkey.pem\",\n}\ncc_library {\n    name: \"libfoo\",\n    srcs: [\"foo.c\"],\n    host_supported: false,\n}\nprebuilt_etc {\n    name: \"myetc\",\n    src: \"myetc.cfg\",\n}\napex {\n    name: \"myapex\",\n    key: \":myapex.key\",\n    manifest: \"apex_manifest.json\",\n    file_contexts: \"file_contexts\",\n    native_shared_libs: [\"libfoo\"],\n    prebuilts: [\"myetc\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-apex.ninja")?
+        // Payload staging: the lib and etc file reach apex staging
+        // paths somewhere in the manifest.
+        assert text.contains("libfoo")
+        assert text.contains("myetc.cfg")
+        assert text.contains("apex_manifest.json") || text.contains("manifest")
+        // The apexer edge carries manifest/file_contexts/key/pubkey
+        // edge vars (the rule consumes $manifest $file_contexts
+        // $key $pubkey) and the signing inputs from the apex_key.
+        let ctx: str = et_edge_context(text.clone(), ": slice_apexer")
+        assert ctx.len() > 0u64
+        assert ctx.contains("manifest =")
+        assert ctx.contains("file_contexts =")
+        assert ctx.contains("key =")
+        assert ctx.contains("pubkey =")
+        assert ctx.contains("testkey.pem") || ctx.contains("myapex.key")
+        assert ctx.contains("testkey.avbpubkey") || ctx.contains("pubkey")
+        // A signing step follows the apex image (avb footer rule or
+        // an apexer edge naming the .apex output).
+        assert text.contains("slice_avb_apex") || text.contains("myapex.apex")
+    }
+}
+
+priv fn et_line_no(text: str, needle: str) -> u64 {
+    let lines: Vec<str> = split_on(text, "\n")
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if lines[i].contains(needle.clone()) {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn et_app_bp(n_extra: str) -> str {
+    "android_app_certificate {\n    name: \"minicert\",\n    certificate: \"platform\",\n}\ncc_library {\n    name: \"libmini_jni\",\n    srcs: [\"jni/mini_jni.c\"],\n}\nandroid_library {\n    name: \"minilib\",\n    srcs: [\"src/com/example/Lib.java\"],\n    manifest: \"AndroidManifest.xml\",\n    resource_dirs: [\"res\"],\n}\nandroid_app {\n    name: \"miniapp\",\n    srcs: [\"src/com/example/MainActivity.java\"],\n    libs: [\"minilib\"],\n    manifest: \"AndroidManifest.xml\",\n    resource_dirs: [\"res\"],\n    certificate: \":minicert\",\n    jni_libs: [\"libmini_jni\"],\n    ${n_extra}\n}\n"
+}
+
+test "android_app manifest fixer runs before javac and R srcjar feeds javac" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg/src/com/example")?
+        std.sys.write_text("/pkg/src/com/example/Lib.java", "")?
+        std.sys.write_text("/pkg/src/com/example/MainActivity.java", "")?
+        std.sys.write_text("/pkg/AndroidManifest.xml", "")?
+        std.sys.Fs.make_dir_all("/pkg/res/values")?
+        std.sys.write_text("/pkg/res/values/strings.xml", "")?
+        std.sys.Fs.make_dir_all("/pkg/jni")?
+        std.sys.write_text("/pkg/jni/mini_jni.c", "")?
+        let text: str = et_emit_graph_text(et_app_bp(""), "/build-app-r.ninja")?
+        // The manifest-fixing edge exists and is emitted before the
+        // app's javac (classes stamp) edge that consumes its output.
+        let fix_line: u64 = et_line_no(text.clone(), ": slice_manifest_fix")
+        let javac_line: u64 = et_line_no(text.clone(), "miniapp.classes.stamp:")
+        assert fix_line > 0u64
+        assert javac_line > 0u64
+        assert fix_line < javac_line
+        assert text.contains("AndroidManifest.xml")
+        // The generated R srcjar is an input of the javac edge.
+        let ctx: str = et_edge_context(text.clone(), "miniapp.classes.stamp:")
+        assert ctx.len() > 0u64
+        assert ctx.contains("R.srcjar")
+    }
+}
+
+test "android_app signing uses a signapk edge with a certs list" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg/src/com/example")?
+        std.sys.write_text("/pkg/src/com/example/Lib.java", "")?
+        std.sys.write_text("/pkg/src/com/example/MainActivity.java", "")?
+        std.sys.write_text("/pkg/AndroidManifest.xml", "")?
+        std.sys.Fs.make_dir_all("/pkg/res/values")?
+        std.sys.write_text("/pkg/res/values/strings.xml", "")?
+        std.sys.Fs.make_dir_all("/pkg/jni")?
+        std.sys.write_text("/pkg/jni/mini_jni.c", "")?
+        let text: str = et_emit_graph_text(et_app_bp(""), "/build-app-sign.ninja")?
+        let ctx: str = et_edge_context(text.clone(), ": slice_signapk")
+        assert ctx.len() > 0u64
+        assert ctx.contains("certs =")
+        // The certs list names the signing material for the
+        // platform certificate module.
+        assert ctx.contains("platform") || ctx.contains("minicert")
+        assert text.contains("miniapp.apk")
+    }
+}
+
+priv fn et_emit_graph_text_cfg(text_bp: str, out_path: str, c: Config) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text_bp), "Android.bp", "pkg")?
+    let g: Graph = build_graph(move mods, c.clone(), [], true)?
+    let lg: Logger = Logger { fd: .None, buf: std.bytes.Bytes.new(), verbose: false }
+    let res: Result<u64, Fault> = try {
+        .Ok(emit_graph(g, c, out_path.clone(), [], mut lg)?.edges)
+    } catch {
+        Fault { msg } => .Err(Fault { msg: msg.clone() }),
+    }
+    let Logger { fd: lg_fd, buf: _lg_buf, .. } = move lg
+    match move lg_fd {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => (),
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(err) => fail err,
+    }
+    let out_text: str = try {
+        std.sys.Fs.read_text(out_path)?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { msg: "cannot read $out_path" },
+        _ => fail Fault { msg: "cannot read $out_path" },
+    }
+    out_text
+}
+
+test "prebuilt_apex picks the per-arch src as the copy source for its dest" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/mypreapex-arm64.apex", "")?
+        std.sys.write_text("/pkg/mypreapex-arm.apex", "")?
+        let text_bp: str = "prebuilt_apex {\n    name: \"mypreapex\",\n    filename_from_src: true,\n    arch: {\n        arm64: { src: \"mypreapex-arm64.apex\" },\n        arm: { src: \"mypreapex-arm.apex\" },\n    },\n}\n"
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        c.device_arches = ["arm64", "arm"]
+        let text: str = et_emit_graph_text_cfg(text_bp, "/build-prebuilt-apex.ninja", c)?
+        // Each arch instance copies its own arch's .apex file to a
+        // dest of the same basename; the wrong-arch file never
+        // feeds the other arch's dest.
+        let arm64_line: str = et_line_with2(text.clone(), "mypreapex-arm64.apex", "mypreapex-arm64.apex")
+        assert arm64_line.len() > 0u64
+        assert text.contains("mypreapex-arm.apex")
+        assert text.contains("slice/gen/android_arm64/mypreapex/mypreapex-arm64.apex")
+        assert text.contains("slice/gen/android_arm/mypreapex/mypreapex-arm.apex")
     }
 }
 

@@ -1,0 +1,64 @@
+// A tiny tree exercising the Slice APEX family.
+// Build it with: ../../slice --top . --lenient com.example.mini
+// (from this dir: slice --lenient com.example.mini all_apex_certs)
+
+apex_key {
+    name: "com.example.mini.key",
+    public_key: "testkey.avbpubkey",
+    private_key: "testkey.pem",
+}
+
+cc_library {
+    name: "libmini",
+    srcs: ["src/libmini.c"],
+}
+
+cc_binary {
+    name: "minitool",
+    srcs: ["src/tool.c"],
+    shared_libs: ["libmini"],
+}
+
+java_library {
+    name: "minijava",
+    srcs: ["src/Mini.java"],
+}
+
+prebuilt_etc {
+    name: "mini_etc",
+    src: "mini.cfg",
+    sub_dir: "mini",
+    filename: "mini.cfg",
+}
+
+android_app {
+    name: "MiniApp",
+    manifest: "AndroidManifest.xml",
+    srcs: ["src/Mini.java"],
+    certificate: "testsigning",
+}
+
+apex {
+    name: "com.example.mini",
+    key: "com.example.mini.key",
+    certificate: "testsigning",
+    manifest: "apex_manifest.json",
+    file_contexts: "mini-file_contexts",
+    native_shared_libs: ["libmini"],
+    binaries: ["minitool"],
+    java_libs: ["minijava"],
+    prebuilts: ["mini_etc"],
+    apps: ["MiniApp"],
+}
+
+all_apex_certs {
+    name: "all_apex_certs",
+}
+
+prebuilt_apex {
+    name: "prebuilt_mini_apex",
+    src: "prebuilt/com.example.prebuilt.apex",
+    filename: "com.example.prebuilt.apex",
+    apps: ["MiniApp"],
+    exported_bootclasspath_fragments: ["minijava"],
+}

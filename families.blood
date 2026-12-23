@@ -685,16 +685,29 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
         return sdk_snapshot_outputs_c(g, idx, c, mut cache)?
     }
     if kind == "java_sdk_library" {
-        return [java_jar_path(c, inst), "${gen_dir(c, inst)}/${inst.base}-stubs.srcjar"]
+        // Impl jar plus one metalava stubs srcjar per enabled
+        // scope (public keeps the `<base>-stubs.srcjar` name).
+        let outs5: Vec<str> = [java_jar_path(c, inst)]
+        for scope in sdk_enabled_scopes(m).view_of() {
+            outs5.push(sdk_stubs_path(c, inst, scope.clone()))
+        }
+        return outs5
     }
     if kind == "java_sdk_library_import" {
         return sdk_library_import_outputs(m)
     }
     if kind == "android_library" {
-        return ["${gen_dir(c, inst)}/${inst.base}.aar"]
+        // .aar for packaging consumers; classes.jar + busybox
+        // R.jar are the compile-classpath outputs dependents
+        // actually consume (.jar-filtered by emit_java_jar_c).
+        return ["${gen_dir(c, inst)}/${inst.base}.aar", android_classes_jar_path(c, inst), android_r_jar_path(c, inst)]
     }
-    if kind == "android_app" {
+    if kind == "android_app" || kind == "android_test" || kind == "android_robolectric_test" {
         return ["${gen_dir(c, inst)}/${inst.base}.apk"]
+    }
+    if kind == "android_app_certificate" {
+        let (pem, key) = cert_module_paths(inst)
+        return [pem, key]
     }
     if kind == "java_aconfig_library" {
         return [java_jar_path(c, inst)]
@@ -755,6 +768,66 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
     }
     if kind == "ndk_library" {
         return companion_cc_outputs_c(g, idx, c, mut cache)?
+    }
+    if kind == "apex" {
+        return [apex_signed_path(c, inst)]
+    }
+    if kind == "apex_key" {
+        let (pubk9, privk9) = apex_key_paths_c(g, idx, c, mut cache)?
+        let kouts: Vec<str> = []
+        if pubk9.len() > 0 {
+            kouts.push(pubk9.clone())
+        }
+        if privk9.len() > 0 {
+            kouts.push(privk9.clone())
+        }
+        return kouts
+    }
+    if kind == "all_apex_certs" {
+        let (cpems, cavbs) = apex_all_certs_c(g, c, mut cache)?
+        let gd9: str = gen_dir(c, inst)
+        let couts: Vec<str> = []
+        for p9 in cpems.view_of() {
+            couts.push(p9.clone())
+        }
+        let ci9: u64 = 0u64
+        while ci9 < cpems.len() {
+            couts.push("$gd9/x509.$ci9.der")
+            ci9 += 1
+        }
+        for a9 in cavbs.view_of() {
+            couts.push(a9.clone())
+        }
+        return couts
+    }
+    if kind == "override_apex" {
+        let base_name: str = apex_bare_name(m.str_prop("base", ""))
+        if base_name.len() > 0 {
+            match find_inst(g, inst.variant, base_name.clone(), c) {
+                .Some(bidx) => {
+                    if bidx != idx {
+                        return module_outputs_c(g, bidx, c, mut cache)?
+                    }
+                },
+                .None => (),
+            }
+        }
+        return ["${gen_dir(c, inst)}/${inst.base}.apex"]
+    }
+    if kind == "apex_set" {
+        let pairs9: Vec<(str, str)> = prebuilt_src_dests_c(g, idx, c, mut cache)?
+        if pairs9.len() > 0 {
+            let dests9: Vec<str> = []
+            for pr9 in pairs9 {
+                dests9.push(pr9.1.clone())
+            }
+            return dests9
+        }
+        let srcs9: Vec<str> = expanded_prop_files_c(g, idx, "srcs", c, mut cache)?
+        if srcs9.len() > 0 {
+            return srcs9
+        }
+        return ["${gen_dir(c, inst)}/${inst.base}.apex"]
     }
     if is_prebuilt_kind(kind) {
         let pairs: Vec<(str, str)> = prebuilt_src_dests_c(g, idx, c, mut cache)?
@@ -2407,6 +2480,28 @@ priv fn emit_instance_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
     if kind.starts_with("cc_") && !kind.starts_with("cc_prebuilt") {
         return emit_cc_c(mut w, g, idx, c, mut cache)?
     }
+    if kind == "apex" {
+        return emit_apex_c(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "apex_key" {
+        // Provider-only (key.go): resolved key source paths flow
+        // through module_outputs; no build edges.
+        return EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    }
+    if kind == "all_apex_certs" {
+        return emit_all_apex_certs_c(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "prebuilt_apex" {
+        return emit_prebuilt_apex_c(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "apex_set" {
+        return emit_prebuilt(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "override_apex" {
+        let outs9: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
+        write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.override_apex"], "phony", outs9, [])?
+        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    }
     if kind.starts_with("cc_prebuilt") || is_prebuilt_kind(kind) {
         return emit_prebuilt(mut w, g, idx, c, mut cache)?
     }
@@ -2439,8 +2534,18 @@ priv fn emit_instance_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
     if kind == "all_aconfig_declarations" {
         return emit_all_aconfig_c(mut w, g, idx, c, mut cache)?
     }
-    if kind == "android_library" || kind == "android_app" {
+    if kind == "android_library" || kind == "android_app" || kind == "android_test" || kind == "android_robolectric_test" {
         return emit_android_c(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "android_app_certificate" {
+        // Provider-only (Soong AndroidAppCertificateInfo): its
+        // (pem, key) source paths flow via module_outputs; this
+        // phony stamp gives signing edges a real dep to name.
+        let (pem, key) = cert_module_paths(inst)
+        let stat2: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+        write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.certificate"], "phony", [pem, key], [])?
+        stat2.edges += 1u64
+        return stat2
     }
     if kind.starts_with("java_") || kind.starts_with("android_") {
         return emit_java_c(mut w, g, idx, c, mut cache)?
@@ -2931,6 +3036,197 @@ priv fn cc_link_dep(g: Graph, from: Instance, name: str, c: Config, mut shared_i
     }
 }
 
+/// Fixed output paths of the android_library/android_app pipeline
+/// (Soong names: package-res.apk, R.txt, android/R.srcjar,
+/// busybox/R.jar). Deterministic from the gen dir so dependents
+/// can name a dep's package-res without emitting it first.
+priv fn android_classes_jar_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/${inst.base}-classes.jar"
+}
+
+priv fn android_package_res_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/package-res.apk"
+}
+
+priv fn android_rtxt_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/R.txt"
+}
+
+priv fn android_rsrcjar_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/android/R.srcjar"
+}
+
+priv fn android_r_jar_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/busybox/R.jar"
+}
+
+priv fn android_fixed_manifest_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/AndroidManifest.xml"
+}
+
+priv fn android_merged_manifest_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/manifest_merger/AndroidManifest.xml"
+}
+
+/// Extract dir + stamp for one module's R.srcjar (the stamp path
+/// is the slice_javac_extract_srcjars output; see emit.blood).
+priv fn android_r_extract(gd: str, base: str) -> (str, str) {
+    let outdir: str = "$gd/$base-extract-R"
+    ("$outdir/R.srcjar.stamp".clone(), outdir.clone())
+}
+
+/// Enabled java_sdk_library scopes (dash names): nested scope
+/// structs (`public`/`system`/`test`/`module_lib`/`system_server`)
+/// with `enabled` unset or true; bare `public` when no scope
+/// struct is present (Soong's legacy default set).
+priv fn sdk_enabled_scopes(m: Module) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in m.props.view_of() {
+        let scope: str = if p.name == "module_lib" {
+            "module-lib".clone()
+        } else if p.name == "system_server" {
+            "system-server".clone()
+        } else {
+            p.name.clone()
+        }
+        let known: bool = scope == "public" || scope == "system" || scope == "test" || scope == "module-lib" || scope == "system-server"
+        if known && value_enabled(p.value.clone()) {
+            push_unique_str(mut out, scope.clone())
+        }
+    }
+    if out.len() == 0 {
+        out.push("public".clone())
+    }
+    out
+}
+
+/// Checked-in api file base for one scope (`<api_dir>/<prefix>current.txt`).
+priv fn sdk_api_path(m: Module, scope: str) -> str {
+    let api_dir: str = m.str_prop("api_dir", "api")
+    let prefix: str = if scope == "system" {
+        "system-".clone()
+    } else if scope == "test" {
+        "test-".clone()
+    } else if scope == "module-lib" {
+        "module-lib-".clone()
+    } else if scope == "system-server" {
+        "system-server-".clone()
+    } else {
+        "".clone()
+    }
+    join_fs(join_fs(m.dir, api_dir), "${prefix}current.txt")
+}
+
+/// Per-scope metalava stubs srcjar for a java_sdk_library; the
+/// public scope keeps the historical `<base>-stubs.srcjar` name.
+priv fn sdk_stubs_path(c: Config, inst: Instance, scope: str) -> str {
+    let gd: str = gen_dir(c, inst)
+    if scope == "public" {
+        "$gd/${inst.base}-stubs.srcjar"
+    } else {
+        "$gd/${inst.base}-$scope-stubs.srcjar"
+    }
+}
+
+/// (pem, key) source paths an android_app_certificate module
+/// publishes: `<module dir>/<certificate>.x509.pem`/`.pk8`
+/// (Soong PathForModuleSrc provider paths).
+priv fn cert_module_paths(inst: Instance) -> (str, str) {
+    let m: Module = inst.module
+    let cv: str = m.str_prop("certificate", "")
+    let name: str = if cv.len() > 0 { cv.clone() } else { inst.base.clone() }
+    (join_fs(m.dir, "$name.x509.pem"), join_fs(m.dir, "$name.pk8"))
+}
+
+/// Resolves one certificate reference to (pem, key, presigned,
+/// extra implicit deps). `:module` references resolve through
+/// the android_app_certificate module's `certificate` value in
+/// that module's dir; bare names resolve under the configured
+/// default dev-certificate dir (else the referring module dir).
+priv fn cert_for_ref_c(g: Graph, from: Instance, c: Config, mut cache: EmitCache, raw: str) -> (str, str, bool, Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let empty: Vec<str> = []
+    if raw == "PRESIGNED" {
+        return ("".clone(), "".clone(), true, empty)
+    }
+    if raw.starts_with(":") || raw.contains(":") {
+        let name0: str = if raw.starts_with(":") {
+            raw[1..raw.len()].clone()
+        } else {
+            raw.clone()
+        }
+        let head: str = before_colon(name0.clone())
+        match find_inst(g, from.variant, head.clone(), c) {
+            .Some(cidx) => {
+                let cinst: Instance = g.instances[cidx]
+                let cv: str = cinst.module.str_prop("certificate", "")
+                if cv == "PRESIGNED" {
+                    return ("".clone(), "".clone(), true, empty)
+                }
+                let (pem, key) = cert_module_paths(cinst)
+                let imp: Vec<str> = []
+                imp.push("${gen_dir(c, cinst)}/${cinst.base}.certificate")
+                for o in module_outputs_c(g, cidx, c, mut cache)? {
+                    imp.push(o.clone())
+                }
+                return (pem, key, false, imp)
+            },
+            .None => {
+                // Unresolved module ref: fall back to the module
+                // name under the default dev-certificate dir.
+                let dir: str = if c.default_dev_certificate_dir.len() > 0 {
+                    c.default_dev_certificate_dir.clone()
+                } else {
+                    from.module.dir.clone()
+                }
+                return (join_fs(dir.clone(), "$head.x509.pem"), join_fs(dir.clone(), "$head.pk8"), false, empty)
+            },
+        }
+    }
+    let name: str = if raw.len() > 0 { raw.clone() } else { "platform".clone() }
+    let dir2: str = if c.default_dev_certificate_dir.len() > 0 {
+        c.default_dev_certificate_dir.clone()
+    } else {
+        from.module.dir.clone()
+    }
+    (join_fs(dir2.clone(), "$name.x509.pem"), join_fs(dir2.clone(), "$name.pk8"), false, empty)
+}
+
+/// Transitive static_libs closure jars of a java/android module:
+/// walks `static_libs` recursively (cycle-guarded by instance),
+/// collecting each dep's `.jar` outputs only (.aar/.srcjar
+/// outputs are not classpath inputs).
+priv fn java_static_jars_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache, mut out: Vec<str>, mut seen: Map<u64, bool>) needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    for name in inst.module.list_prop("static_libs") {
+        match find_inst(g, inst.variant, name.clone(), c) {
+            .Some(didx) => {
+                if !seen.contains(didx) {
+                    seen.insert(didx, true)
+                    for o in module_outputs_c(g, didx, c, mut cache)? {
+                        if o.ends_with(".jar") && !out.contains(o.clone()) {
+                            out.push(o.clone())
+                        }
+                    }
+                    java_static_jars_c(g, didx, c, mut cache, mut out, mut seen)?
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+/// One slice_javac_extract_srcjars edge: unzips `srcjar` into
+/// `<gd>/<base>-extract-<tag>`; returns (stamp, outdir). The
+/// stamp lives inside the extract dir (emit.blood contract).
+priv fn emit_extract_srcjar_c(mut w: NinjaWriter, srcjar: str, tag: str, gd: str, base: str) -> (str, str) needs { std.sys.Fs } fails { Fault } {
+    let outdir: str = "$gd/$base-extract-$tag"
+    let stamp: str = "$outdir/$tag.srcjar.stamp"
+    write_edge(mut w, [stamp.clone()], "slice_javac_extract_srcjars", [srcjar.clone()], [
+        Prop { name: "outdir", value: .Str(outdir.clone()) },
+    ])?
+    (stamp, outdir)
+}
+
 priv fn emit_java_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
@@ -2942,25 +3238,28 @@ priv fn emit_java_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
         let _outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
         return stat0
     }
-    let (stat, _jar) = emit_java_jar_c(mut w, g, idx, c, mut cache, java_jar_path(c, inst))?
+    let no_extra: Vec<str> = []
+    let (stat, _jar) = emit_java_jar_c(mut w, g, idx, c, mut cache, java_jar_path(c, inst), no_extra)?
     stat
 }
 
 /// Compiles a java-family module's sources into `jar_path`:
 /// partitions `srcs` by extension BEFORE the `.java` filter —
 /// `.aidl` via slice_aidl and `.proto` via slice_protoc into
-/// srcjars fed to javac, `.logtags` via slice_logtags into `.java`
-/// files, `.kt` counted partial (no kotlinc edge yet) — then the
-/// existing javac + jar edges. `java_sdk_library` additionally
-/// compiles `api_srcs` and is partial (no stubs/api generation).
-priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache, jar_path: str) -> (EmitStat, str) needs { std.sys.Fs } fails { Fault } {
+/// srcjars, `.logtags` via slice_logtags into `.java` files,
+/// `.kt` via slice_kotlinc into the same classes dir. Every
+/// generated srcjar (aidl/proto/aconfig plus `extra_srcjars`
+/// from the android pipeline, e.g. R.srcjar) is unzipped by a
+/// slice_javac_extract_srcjars edge: predicted extracted `.java`
+/// files (aidl/proto) become javac inputs and every extract dir
+/// joins javac's `-sourcepath`. The classpath is `.jar` outputs
+/// only. `java_sdk_library` additionally compiles `api_srcs`
+/// and emits per-scope metalava stubs.
+priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache, jar_path: str, extra_srcjars: Vec<str>) -> (EmitStat, str) needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     let kind: str = m.kind.clone()
-    if kind == "java_sdk_library" {
-        stat.partial += 1u64
-    }
     let srcs_all: Vec<str> = src_files_c(m, c, mut cache)?
     if kind == "java_sdk_library" {
         for f in expanded_prop_files_c(g, idx, "api_srcs", c, mut cache)? {
@@ -2974,7 +3273,7 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
     let aidls: Vec<str> = []
     let protos: Vec<str> = []
     let logtags_srcs: Vec<str> = []
-    let has_kt: bool = false
+    let kts: Vec<str> = []
     for f in srcs_all.view_of() {
         if f.ends_with(".aidl") {
             aidls.push(f.clone())
@@ -2983,15 +3282,15 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
         } else if f.ends_with(".logtags") {
             logtags_srcs.push(f.clone())
         } else if f.ends_with(".kt") || f.ends_with(".kts") {
-            has_kt = true
+            kts.push(f.clone())
         } else if f.ends_with(".java") {
             javas.push(f.clone())
         }
     }
-    let gen_inputs: Vec<str> = []
-    // java_aconfig_library: generated srcjar from the
-    // declarations cache is prepended to the javac inputs below.
-    let aconfig_srcjar: str = ""
+    // (srcjar, extract-tag) pairs to unzip before javac, plus
+    // the extracted `.java` paths predicted for aidl/proto.
+    let srcjar_tags: Vec<(str, str)> = []
+    let extracted: Vec<str> = []
     if kind == "java_aconfig_library" {
         let cache_p: str = aconfig_cache_for_inst(g, inst, c)
         let sj: str = aconfig_java_srcjar_path(c, inst)
@@ -3010,8 +3309,7 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
                 Prop { name: "allow_impl_interface_removal", value: .Str(allow_impl) },
             ])?
             stat.edges += 1u64
-            aconfig_srcjar = sj.clone()
-            gen_inputs.push(sj.clone())
+            srcjar_tags.push((sj.clone(), "aconfig".clone()))
         } else {
             stat.partial += 1u64
         }
@@ -3028,7 +3326,10 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
             Prop { name: "outdir", value: .Str("$gd0/${inst.base}-aidl-gen") },
         ])?
         stat.edges += 1u64
-        gen_inputs.push(srcjar)
+        srcjar_tags.push((srcjar.clone(), "aidl".clone()))
+        for f in aidls.view_of() {
+            extracted.push("$gd0/${inst.base}-extract-aidl/${strip_extension(aidl_rel(m, f.clone()))}.java")
+        }
     }
     if protos.len() > 0 {
         let srcjar2: str = "$gd0/${inst.base}-proto.srcjar"
@@ -3039,7 +3340,10 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
             Prop { name: "protocflags", value: .Str(include_flags_text(pdirs)) },
         ])?
         stat.edges += 1u64
-        gen_inputs.push(srcjar2)
+        srcjar_tags.push((srcjar2.clone(), "proto".clone()))
+        for f in protos.view_of() {
+            extracted.push("$gd0/${inst.base}-extract-proto/${strip_extension(module_rel(m.dir, f.clone()))}.java")
+        }
     }
     for f in logtags_srcs.view_of() {
         let rel: str = strip_extension(module_rel(m.dir, f.clone()))
@@ -3048,37 +3352,61 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
             Prop { name: "logtagsflags", value: .Str("") },
         ])?
         stat.edges += 1u64
-        gen_inputs.push(outjava)
+        javas.push(outjava)
     }
-    if has_kt {
-        stat.partial += 1u64
+    // Caller-supplied srcjars (android pipeline: R.srcjar).
+    let extra_i: u64 = 0u64
+    for sjx in extra_srcjars.view_of() {
+        let tagx: str = if sjx.ends_with("/android/R.srcjar") {
+            "R".clone()
+        } else {
+            "extra$extra_i".clone()
+        }
+        srcjar_tags.push((sjx.clone(), tagx))
+        extra_i += 1u64
     }
-    for f in gen_inputs.view_of() {
+    let plain_javas: Vec<str> = javas.clone()
+    // Unzip every generated srcjar; stamps + extract dirs feed
+    // the javac edge below (sourcepath covers sources whose
+    // exact paths inside the jar are not predicted above).
+    let extract_stamps: Vec<str> = []
+    let extract_dirs: Vec<str> = []
+    let stag_i: u64 = 0u64
+    while stag_i < srcjar_tags.len() {
+        let pair: (str, str) = srcjar_tags[stag_i].clone()
+        let (stamp2, outdir2) = emit_extract_srcjar_c(mut w, pair.0.clone(), pair.1.clone(), gd0.clone(), inst.base.clone())?
+        stat.edges += 1u64
+        extract_stamps.push(stamp2.clone())
+        extract_dirs.push(outdir2.clone())
+        stag_i += 1u64
+    }
+    for f in extracted.view_of() {
         if !javas.contains(f.clone()) {
             javas.push(f.clone())
         }
     }
-    if aconfig_srcjar.len() > 0 {
-        let prepended: Vec<str> = [aconfig_srcjar.clone()]
-        for f in javas.view_of() {
-            if f.clone() != aconfig_srcjar {
-                prepended.push(f.clone())
-            }
-        }
-        javas = prepended
+    // Classpath jars are the deps' `.jar` outputs only
+    // (java_import source jars included; .aar/.srcjar outputs
+    // are never -cp material) and implicit inputs of the javac
+    // edge, so parallel Ninja cannot start javac before they
+    // exist. Unknown names are omitted from -cp (and not
+    // implicit): a literal name there would point at a
+    // nonexistent path. java_sdk_library impl_only_* libs join
+    // the compile classpath without being exported.
+    let cp_keys: Vec<str> = ["libs".clone(), "static_libs".clone()]
+    if kind == "java_sdk_library" {
+        cp_keys.push("impl_only_libs".clone())
+        cp_keys.push("impl_only_static_libs".clone())
     }
-    // Classpath jars are the deps' real outputs (java_import
-    // source jars included) and implicit inputs of the javac edge,
-    // so parallel Ninja cannot start javac before they exist.
-    // Unknown names are omitted from -cp (and not implicit):
-    // a literal name there would point at a nonexistent path.
     let cp_parts: Vec<str> = []
-    for key in ["libs", "static_libs"] {
-        for name in m.list_prop(key) {
+    for key in cp_keys.view_of() {
+        for name in m.list_prop(key.clone()) {
             match find_inst(g, inst.variant, name.clone(), c) {
                 .Some(didx) => {
                     for o in module_outputs_c(g, didx, c, mut cache)? {
-                        cp_parts.push(o.clone())
+                        if o.ends_with(".jar") {
+                            cp_parts.push(o.clone())
+                        }
                     }
                 },
                 .None => (),
@@ -3092,7 +3420,9 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
             match find_inst(g, inst.variant, name.clone(), c) {
                 .Some(didx) => {
                     for o in module_outputs_c(g, didx, c, mut cache)? {
-                        cp_parts.push(o.clone())
+                        if o.ends_with(".jar") {
+                            cp_parts.push(o.clone())
+                        }
                     }
                 },
                 .None => (),
@@ -3105,10 +3435,48 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
         javacflags.push("-cp")
         javacflags.push(join_strs(cp_parts.clone(), ":"))
     }
+    if extract_dirs.len() > 0 {
+        javacflags.push("-sourcepath")
+        javacflags.push(join_strs(extract_dirs.clone(), ":"))
+    }
     let gd: str = gen_dir(c, inst)
     let classesdir: str = "$gd/${inst.base}.classes"
     let stamp: str = "$gd/${inst.base}.classes.stamp"
-    write_edge_imp(mut w, [stamp.clone()], "slice_javac", javas, cp_parts.clone(), [
+    let javac_implicit: Vec<str> = cp_parts.clone()
+    for s2 in extract_stamps.view_of() {
+        javac_implicit.push(s2.clone())
+    }
+    let sj_i: u64 = 0u64
+    while sj_i < srcjar_tags.len() {
+        javac_implicit.push(srcjar_tags[sj_i].0.clone())
+        sj_i += 1u64
+    }
+    // Kotlin sources compile jointly into the same classes dir
+    // before javac (slice_kotlinc contract: $out is the stamp
+    // families declares; output lands in `outdir`).
+    if kts.len() > 0 {
+        let kout: Vec<str> = kts.clone()
+        for f in plain_javas.view_of() {
+            kout.push(f.clone())
+        }
+        let kflags: Vec<str> = []
+        if cp_parts.len() > 0 {
+            kflags.push("-cp")
+            kflags.push(join_strs(cp_parts.clone(), ":"))
+        }
+        if extract_dirs.len() > 0 {
+            kflags.push("-sourcepath")
+            kflags.push(join_strs(extract_dirs.clone(), ":"))
+        }
+        let kstamp: str = "$gd/${inst.base}-kotlin.stamp"
+        write_edge_imp(mut w, [kstamp.clone()], "slice_kotlinc", kout, javac_implicit.clone(), [
+            Prop { name: "outdir", value: .Str(classesdir.clone()) },
+            Prop { name: "kotlincflags", value: .Str(join_strs(kflags, " ")) },
+        ])?
+        stat.edges += 1u64
+        javac_implicit.push(kstamp)
+    }
+    write_edge_imp(mut w, [stamp.clone()], "slice_javac", javas, javac_implicit, [
         Prop { name: "javacflags", value: .Str(join_strs(javacflags, " ")) },
         Prop { name: "classesdir", value: .Str(classesdir.clone()) },
     ])?
@@ -3118,13 +3486,27 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
     ])?
     stat.edges += 1u64
     if kind == "java_sdk_library" {
-        // Stubs srcjar published alongside the impl jar (same
-        // classes; real droidstubs/metalava API generation is the
-        // remaining partial part).
-        write_edge(mut w, ["$gd/${inst.base}-stubs.srcjar"], "slice_jar", [stamp], [
-            Prop { name: "classesdir", value: .Str(classesdir) },
-        ])?
-        stat.edges += 1u64
+        // Per-scope metalava stubs srcjars (the impl jar above
+        // stays impl-only). A checked-in api file joins the
+        // edge as $in; without one metalava generates the api
+        // from the sources and the scope counts partial.
+        for scope in sdk_enabled_scopes(m).view_of() {
+            let stubs: str = sdk_stubs_path(c, inst, scope.clone())
+            let api: str = sdk_api_path(m, scope.clone())
+            let mins: Vec<str> = []
+            let mflags: str = if exists_f(api.clone()) {
+                mins.push(api.clone())
+                "--api $api --output $stubs".clone()
+            } else {
+                stat.partial += 1u64
+                "--output $stubs".clone()
+            }
+            write_edge_imp(mut w, [stubs.clone()], "slice_metalava", mins, [stamp.clone()], [
+                Prop { name: "metalavaflags", value: .Str(mflags) },
+                Prop { name: "outdir", value: .Str(gd.clone()) },
+            ])?
+            stat.edges += 1u64
+        }
     }
     (stat, jar_path.clone())
 }
@@ -3246,19 +3628,28 @@ priv fn emit_sdk_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache:
     stat
 }
 
-/// android_library (.aar) / android_app (.apk): java compile to an
-/// internal classes jar, aapt2 compile+link (the link edge also
-/// declares the generated R.jar), d8 for apps, then apksigner.
-/// Signing is simplified (certificate prop name only, no
-/// android_app_certificate resolution), so apps count partial.
+/// android_library (.aar) / android_app (.apk) / android_test
+/// (.apk): manifest fix (+ merge of direct static deps'
+/// manifests for apps) -> aapt2 compile -> aapt2 link
+/// (package-res.apk + R.txt + R.srcjar outputs) -> javac of an
+/// internal classes jar with the extracted R.srcjar on the
+/// sourcepath -> busybox R.jar zip. Libraries then zip the
+/// .aar; apps dex the transitive static_libs jars, merge
+/// dex+package-res (+JNI implicit deps) into an unsigned apk
+/// and sign it (signapk certificate list; PRESIGNED copies).
+/// Link ordering comes first so R classes exist for javac.
 priv fn emit_android_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
     let kind: str = m.kind.clone()
     let gd: str = gen_dir(c, inst)
-    let classes_jar: str = "$gd/${inst.base}-classes.jar"
-    let (stat, _jar) = emit_java_jar_c(mut w, g, idx, c, mut cache, classes_jar.clone())?
-    let is_app: bool = kind == "android_app"
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let is_app: bool = kind == "android_app" || kind == "android_test" || kind == "android_robolectric_test"
+    if kind == "android_robolectric_test" {
+        // Robolectric runner wiring beyond the app pipeline
+        // (instrumentation/resources) is not modelled yet.
+        stat.partial += 1u64
+    }
     // Resources: `resource_dirs`/`res` entries are directories
     // (expanded recursively so individual files are deps) or :refs.
     let res_files: Vec<str> = []
@@ -3327,12 +3718,69 @@ priv fn emit_android_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
     let manifest_prop: str = m.str_prop("manifest", "")
     let manifest: str = if manifest_prop.len() > 0 {
         if manifest_prop.starts_with(":") || manifest_prop.contains(":") {
-            manifest_prop.clone()
+            let refs_m: Vec<str> = ref_outputs_c(g, inst.variant, manifest_prop.clone(), c, mut cache)?
+            if refs_m.len() > 0 {
+                refs_m[0].clone()
+            } else {
+                manifest_prop.clone()
+            }
         } else {
             join_fs(m.dir, manifest_prop.clone())
         }
     } else {
         join_fs(m.dir, "AndroidManifest.xml")
+    }
+    // Manifest fix first (all downstream steps consume the
+    // fixed/merged manifest, never the raw source file).
+    let fixed_manifest: str = android_fixed_manifest_path(c, inst)
+    let link_manifest: str = fixed_manifest.clone()
+    if !manifest.starts_with(":") {
+        let fixflags: Vec<str> = []
+        let min_sdk: str = m.str_prop("min_sdk_version", "")
+        if min_sdk.len() > 0 {
+            fixflags.push("--minSdkVersion")
+            fixflags.push(min_sdk.clone())
+            fixflags.push("--raise-min-sdk-version".clone())
+        }
+        let target_sdk: str = m.str_prop("target_sdk_version", "")
+        if target_sdk.len() > 0 {
+            fixflags.push("--targetSdkVersion")
+            fixflags.push(target_sdk.clone())
+        }
+        write_edge(mut w, [fixed_manifest.clone()], "slice_manifest_fix", [manifest.clone()], [
+            Prop { name: "manifestfixflags", value: .Str(join_strs(fixflags, " ")) },
+        ])?
+        stat.edges += 1u64
+    }
+    // Direct static android deps: their fixed manifests merge
+    // into an app's manifest; their package-res apks overlay
+    // the link (both are implicit deps of the link edge).
+    let dep_manifests: Vec<str> = []
+    let dep_res_pkgs: Vec<str> = []
+    for sname in m.list_prop("static_libs") {
+        match find_inst(g, inst.variant, sname.clone(), c) {
+            .Some(didx) => {
+                let dinst: Instance = g.instances[didx]
+                let dkind: str = dinst.module.kind.clone()
+                if dkind == "android_library" || dkind == "android_app" || dkind == "android_test" {
+                    dep_manifests.push(android_fixed_manifest_path(c, dinst))
+                    dep_res_pkgs.push(android_package_res_path(c, dinst))
+                }
+            },
+            .None => (),
+        }
+    }
+    if is_app && dep_manifests.len() > 0 && !manifest.starts_with(":") {
+        let merged: str = android_merged_manifest_path(c, inst)
+        let merge_ins: Vec<str> = [fixed_manifest.clone()]
+        for dm in dep_manifests.view_of() {
+            merge_ins.push(dm.clone())
+        }
+        write_edge(mut w, [merged.clone()], "slice_manifest_merge", merge_ins, [
+            Prop { name: "manifestmergeflags", value: .Str("--remove-tools-declarations") },
+        ])?
+        stat.edges += 1u64
+        link_manifest = merged.clone()
     }
     let reszip: str = "$gd/${inst.base}-res.zip"
     let link_ins: Vec<str> = []
@@ -3344,77 +3792,158 @@ priv fn emit_android_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
         stat.edges += 1u64
         link_ins.push(reszip.clone())
     }
-    let implicit: Vec<str> = [classes_jar.clone()]
-    if !manifest.starts_with(":") {
-        implicit.push(manifest.clone())
+    // aapt2 link: declares package-res + R.txt + R.srcjar;
+    // --java/--output-text-symbols name the aux outputs in the
+    // flags text. Runs BEFORE javac so R sources can compile
+    // alongside this module's own (emit_java_jar_c extracts
+    // the srcjar and puts its dir on javac's -sourcepath).
+    let package_res: str = android_package_res_path(c, inst)
+    let rtxt: str = android_rtxt_path(c, inst)
+    let rsrcjar: str = android_rsrcjar_path(c, inst)
+    let link_implicit: Vec<str> = [link_manifest.clone()]
+    for dp in dep_res_pkgs.view_of() {
+        link_implicit.push(dp.clone())
     }
-    for o in jni_outs.view_of() {
-        implicit.push(o.clone())
+    let linkflag_parts: Vec<str> = ["--auto-add-overlay".clone(), "--output-text-symbols".clone(), rtxt.clone(), "--java".clone(), "$gd/R-java-gen".clone()]
+    if !is_app {
+        linkflag_parts.push("--static-lib".clone())
+        linkflag_parts.push("--merge-only".clone())
     }
-    if is_app {
-        let dexzip: str = "$gd/${inst.base}-dex.zip"
-        write_edge(mut w, [dexzip.clone()], "slice_d8", [classes_jar.clone()], [
-            Prop { name: "d8flags", value: .Str("") },
-        ])?
-        stat.edges += 1u64
-        link_ins.push(dexzip)
+    for dp in dep_res_pkgs.view_of() {
+        linkflag_parts.push("-I".clone())
+        linkflag_parts.push(dp.clone())
     }
-    let rjar: str = "$gd/${inst.base}-R.jar"
-    let unsigned: str = "$gd/${inst.base}-unsigned.apk"
-    let linked_out: str = if is_app {
-        unsigned.clone()
+    let link_manifest_var: str = if manifest.starts_with(":") {
+        manifest.clone()
     } else {
-        "${gen_dir(c, inst)}/${inst.base}.aar"
+        link_manifest.clone()
     }
-    write_edge_imp(mut w, [linked_out.clone(), rjar.clone()], "slice_aapt2_link", link_ins.clone(), implicit, [
-        Prop { name: "manifest", value: .Str(manifest.clone()) },
-        Prop { name: "linkflags", value: .Str("--auto-add-overlay") },
+    write_edge_imp(mut w, [package_res.clone(), rtxt.clone(), rsrcjar.clone()], "slice_aapt2_link", link_ins.clone(), link_implicit, [
+        Prop { name: "out_apk", value: .Str(package_res.clone()) },
+        Prop { name: "manifest", value: .Str(link_manifest_var) },
+        Prop { name: "linkflags", value: .Str(join_strs(linkflag_parts, " ")) },
     ])?
     stat.edges += 1u64
-    if is_app {
-        let cert_raw: str = m.str_prop("certificate", "platform")
-        let cert_name: str = if cert_raw.starts_with(":") {
-            cert_raw[1..cert_raw.len()].clone()
-        } else {
-            cert_raw.clone()
+    // Java compile (classes jar) with R.srcjar fed in via the
+    // extra-srcjar extraction path of emit_java_jar_c.
+    let classes_jar: str = android_classes_jar_path(c, inst)
+    let extra_rs: Vec<str> = [rsrcjar.clone()]
+    let (jstat, _jar) = emit_java_jar_c(mut w, g, idx, c, mut cache, classes_jar.clone(), extra_rs)?
+    stat.edges += jstat.edges
+    stat.partial += jstat.partial
+    stat.unknown += jstat.unknown
+    stat.dup_skipped += jstat.dup_skipped
+    // Busybox R.jar for dependents: zip of the extracted R
+    // sources (stamp produced by the extract edge above).
+    let (rstamp, rdir) = android_r_extract(gd.clone(), inst.base.clone())
+    let rjar: str = android_r_jar_path(c, inst)
+    write_edge_imp(mut w, [rjar.clone()], "slice_soong_zip", [], [rstamp.clone()], [
+        Prop { name: "srcdir", value: .Str(rdir.clone()) },
+        Prop { name: "zipflags", value: .Str("-jar -D $rdir") },
+    ])?
+    stat.edges += 1u64
+    if !is_app {
+        // android_library AAR: fixed manifest + classes.jar +
+        // R.txt (+ compiled res zip when present), staged at
+        // the gen-dir root so soong_zip stores bare names.
+        let aar_parts: Vec<str> = []
+        let aar_implicit: Vec<str> = []
+        for f in [fixed_manifest.clone(), classes_jar.clone(), rtxt.clone()] {
+            aar_parts.push("-f".clone())
+            aar_parts.push(f.clone())
+            aar_implicit.push(f.clone())
         }
-        let key: str = m.str_prop("key", "")
-        let cert: str = m.str_prop("cert", "")
-        let keypath: str = if key.len() > 0 {
-            join_fs(m.dir, key)
-        } else {
-            join_fs(m.dir, "$cert_name.pk8")
+        if res_files.len() > 0 {
+            aar_parts.push("-f".clone())
+            aar_parts.push(reszip.clone())
+            aar_implicit.push(reszip.clone())
         }
-        let certpath: str = if cert.len() > 0 {
-            join_fs(m.dir, cert)
-        } else {
-            join_fs(m.dir, "$cert_name.x509.pem")
-        }
-        // Manifest, signing material and JNI libs are implicit deps
-        // of the signing edge so the .apk line names everything it
-        // packs (and Ninja builds them first).
-        let sign_implicit: Vec<str> = []
-        if !manifest.starts_with(":") {
-            sign_implicit.push(manifest.clone())
-        }
-        sign_implicit.push(keypath.clone())
-        sign_implicit.push(certpath.clone())
-        if cert_raw.starts_with(":") || cert_raw.contains(":") {
-            for o in ref_outputs_c(g, inst.variant, cert_raw.clone(), c, mut cache)? {
-                sign_implicit.push(o.clone())
-            }
-        }
-        for o in jni_outs.view_of() {
-            sign_implicit.push(o.clone())
-        }
-        write_edge_imp(mut w, ["${gen_dir(c, inst)}/${inst.base}.apk"], "slice_apksigner", [unsigned.clone()], dedup_strs(sign_implicit), [
-            Prop { name: "key", value: .Str(keypath) },
-            Prop { name: "cert", value: .Str(certpath) },
-            Prop { name: "apksignerflags", value: .Str("") },
+        write_edge_imp(mut w, ["$gd/${inst.base}.aar"], "slice_soong_zip", [], aar_implicit, [
+            Prop { name: "srcdir", value: .Str(gd.clone()) },
+            Prop { name: "zipflags", value: .Str(join_strs(aar_parts, " ")) },
         ])?
         stat.edges += 1u64
+        return stat
+    }
+    // Apps/tests: dex the transitive static_libs closure jars
+    // merged with this module's classes, merge dex + package
+    // resources (+ JNI libs as implicit deps) into the
+    // unsigned apk, then sign (or copy when PRESIGNED).
+    let static_jars: Vec<str> = []
+    let seen_static: Map<u64, bool> = Map.new<u64, bool>()
+    java_static_jars_c(g, idx, c, mut cache, mut static_jars, mut seen_static)?
+    let dex_ins: Vec<str> = [classes_jar.clone()]
+    if static_jars.len() > 0 {
+        let merged_static: str = "$gd/${inst.base}-static-merged.jar"
+        write_edge(mut w, [merged_static.clone()], "slice_merge_zips", static_jars.clone(), [
+            Prop { name: "mergezipsflags", value: .Str("") },
+        ])?
+        stat.edges += 1u64
+        dex_ins.push(merged_static)
+    }
+    let dexzip: str = "$gd/${inst.base}-dex.zip"
+    write_edge(mut w, [dexzip.clone()], "slice_d8", dex_ins, [
+        Prop { name: "d8flags", value: .Str("") },
+    ])?
+    stat.edges += 1u64
+    let unsigned: str = "$gd/${inst.base}-unsigned.apk"
+    write_edge_imp(mut w, [unsigned.clone()], "slice_merge_zips", [dexzip.clone(), package_res.clone()], jni_outs.clone(), [
+        Prop { name: "mergezipsflags", value: .Str("") },
+    ])?
+    stat.edges += 1u64
+    let apk_out: str = "$gd/${inst.base}.apk"
+    let cert_raw: str = m.str_prop("certificate", "")
+    let cert_unresolved: bool = (cert_raw.starts_with(":") || cert_raw.contains(":")) && find_inst(g, inst.variant, before_colon(if cert_raw.starts_with(":") { cert_raw[1..cert_raw.len()].clone() } else { cert_raw.clone() }).clone(), c).is_none()
+    let (main_pem, main_key, presigned, main_imp) = cert_for_ref_c(g, inst, c, mut cache, cert_raw.clone())?
+    // Explicit key/cert props on the app override the resolved
+    // main-certificate paths (mk-converted modules).
+    let key_prop: str = m.str_prop("key", "")
+    let cert_prop: str = m.str_prop("cert", "")
+    let pem: str = if cert_prop.len() > 0 { join_fs(m.dir, cert_prop) } else { main_pem.clone() }
+    let pkey: str = if key_prop.len() > 0 { join_fs(m.dir, key_prop) } else { main_key.clone() }
+    if cert_unresolved {
         stat.partial += 1u64
     }
+    // Manifest, signing material and JNI libs are implicit deps
+    // of the final edge so the .apk line names everything it
+    // packs (and Ninja builds them first).
+    let sign_implicit: Vec<str> = [fixed_manifest.clone()]
+    for o in main_imp.view_of() {
+        sign_implicit.push(o.clone())
+    }
+    if !presigned && pem.len() > 0 {
+        sign_implicit.push(pem.clone())
+        sign_implicit.push(pkey.clone())
+    }
+    let cert_parts: Vec<str> = []
+    if !presigned && pem.len() > 0 {
+        cert_parts.push(pem.clone())
+        cert_parts.push(pkey.clone())
+    }
+    for extra_raw in m.list_prop("additional_certificates") {
+        let (epem, ekey, epres, eimp) = cert_for_ref_c(g, inst, c, mut cache, extra_raw.clone())?
+        for o in eimp.view_of() {
+            sign_implicit.push(o.clone())
+        }
+        if !epres && epem.len() > 0 {
+            cert_parts.push(epem.clone())
+            cert_parts.push(ekey.clone())
+            sign_implicit.push(epem.clone())
+            sign_implicit.push(ekey.clone())
+        }
+    }
+    for o in jni_outs.view_of() {
+        sign_implicit.push(o.clone())
+    }
+    if presigned {
+        write_edge_imp(mut w, [apk_out.clone()], "slice_copy", [unsigned.clone()], dedup_strs(sign_implicit), [])?
+    } else {
+        write_edge_imp(mut w, [apk_out.clone()], "slice_signapk", [unsigned.clone()], dedup_strs(sign_implicit), [
+            Prop { name: "certs", value: .Str(join_strs(cert_parts, " ")) },
+            Prop { name: "signapkflags", value: .Str("") },
+        ])?
+    }
+    stat.edges += 1u64
     stat
 }
 
@@ -3825,7 +4354,7 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
     let arch_try: Vec<str> = [inst.variant.arch.clone(), "arm64".clone()]
     let ai: u64 = 0u64
     while ai < arch_try.len() {
-        if ai == 1u64 && inst.variant.arch != "riscv64" {
+        if ai == 1u64 && inst.variant.arch != "riscv64" && inst.variant.arch.len() > 0u64 {
             break
         }
         for af in arch_fields {
@@ -4508,8 +5037,898 @@ priv fn emit_sh(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat n
     stat
 }
 
+// ---------------------------------------------------------------------
+// APEX family (apex / apex_key / all_apex_certs / prebuilt_apex /
+// apex_set / override_apex), mirroring build/soong/apex
+// builder.go + apex.go: staged image tree, jsonmodify manifest ->
+// conv_apex_manifest proto, generated file_contexts + canned
+// fs_config, apexer (--payload_type image) -> unsigned, then a
+// signapk container-sign edge to the signed .apex output. Rules
+// live in emit.blood (slice_apexer, slice_apex_manifest,
+// slice_conv_apex_manifest, slice_apex_copy_commands,
+// slice_signapk, slice_openssl_x509, slice_deapexer).
+
+pub fn apex_signed_path(c: Config, inst: Instance) -> str {
+    let fname: str = inst.module.str_prop("filename", "")
+    let name: str = if fname.len() > 0 { fname } else { "${inst.base}.apex" }
+    let full: str = if name.ends_with(".apex") { name } else { "$name.apex" }
+    "${gen_dir(c, inst)}/$full"
+}
+
+priv fn apex_bare_name(entry: str) -> str {
+    let s: str = if entry.starts_with(":") {
+        entry[1..entry.len()].clone()
+    } else {
+        entry.clone()
+    }
+    before_colon(s)
+}
+
+priv fn apex_is64_arch(arch: str) -> bool {
+    arch == "arm64" || arch == "x86_64" || arch == "riscv64"
+}
+
+priv fn apex_primary_arch(c: Config) -> str {
+    if c.device_arches.len() > 0 {
+        return c.device_arches[0].clone()
+    }
+    c.target_arch.clone()
+}
+
+priv fn apex_multilib_dir_of(arch: str, c: Config) -> str {
+    let a: str = if arch.len() > 0 { arch } else { apex_primary_arch(c) }
+    if apex_is64_arch(a.clone()) {
+        "lib64".clone()
+    } else {
+        "lib".clone()
+    }
+}
+
+/// One apex_key file: `:ref` resolves through the referenced
+/// module's outputs; a plain path resolves under
+/// `apex_key_dir` when the file exists there (upstream
+/// ApexKeyDir-then-local fallback), else the module dir.
+priv fn apex_key_file_c(g: Graph, from: Variant, mdir: str, raw: str, c: Config, mut cache: EmitCache) -> str needs { std.sys.Fs } fails { Fault } {
+    if raw.len() == 0 {
+        return ""
+    }
+    if raw.starts_with(":") {
+        for o in ref_outputs_c(g, from, raw.clone(), c, mut cache)? {
+            if o.len() > 0 {
+                return o.clone()
+            }
+        }
+        return join_fs(mdir, apex_bare_name(raw.clone()))
+    }
+    if c.apex_key_dir.len() > 0 {
+        let cand: str = join_fs(c.apex_key_dir.clone(), raw.clone())
+        if exists_f(cand.clone()) {
+            return cand
+        }
+    }
+    join_fs(mdir, raw.clone())
+}
+
+/// (public_key, private_key) source paths of an `apex_key`
+/// instance (key.go GenerateAndroidBuildActions). Stem mismatch
+/// (upstream ModuleErrorf) is not enforced: Slice has no warn
+/// channel here and generation must stay lenient on partial trees.
+pub fn apex_key_paths_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> (str, str) needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let pubk: str = apex_key_file_c(g, inst.variant, m.dir.clone(), m.str_prop("public_key", ""), c, mut cache)?
+    let privk: str = apex_key_file_c(g, inst.variant, m.dir.clone(), m.str_prop("private_key", ""), c, mut cache)?
+    (pubk, privk)
+}
+
+pub fn apex_key_paths(g: Graph, idx: u64, c: Config) -> (str, str) needs { std.sys.Fs } fails { Fault } {
+    let cache: EmitCache = new_emit_cache()
+    apex_key_paths_c(g, idx, c, mut cache)?
+}
+
+/// (public, private) AVB keys for an `apex` instance: direct
+/// public_key/private_key props win; else the `key` prop naming
+/// an apex_key module (bare or `:ref`); else apex_key_dir (or the
+/// module dir) joined with `<key>.avbpubkey`/`<key>.pem`.
+priv fn apex_for_key_c(g: Graph, inst: Instance, c: Config, mut cache: EmitCache) -> (str, str) needs { std.sys.Fs } fails { Fault } {
+    let m: Module = inst.module
+    let dp: str = m.str_prop("public_key", "")
+    let dv: str = m.str_prop("private_key", "")
+    if dp.len() > 0 || dv.len() > 0 {
+        let pubk: str = apex_key_file_c(g, inst.variant, m.dir.clone(), dp, c, mut cache)?
+        let privk2: str = apex_key_file_c(g, inst.variant, m.dir.clone(), dv, c, mut cache)?
+        return (pubk, privk2)
+    }
+    let key: str = m.str_prop("key", "")
+    if key.len() == 0 {
+        return ("".clone(), "".clone())
+    }
+    let bare: str = apex_bare_name(key.clone())
+    match find_inst(g, inst.variant, bare.clone(), c) {
+        .Some(kidx) => {
+            if g.instances[kidx].module.kind == "apex_key" {
+                return apex_key_paths_c(g, kidx, c, mut cache)?
+            }
+            let outs: Vec<str> = module_outputs_c(g, kidx, c, mut cache)?
+            let pubk2: str = if outs.len() > 0 { outs[0].clone() } else { "".clone() }
+            let privk3: str = if outs.len() > 1 { outs[1].clone() } else { "".clone() }
+            return (pubk2, privk3)
+        },
+        .None => (),
+    }
+    let dir: str = if c.apex_key_dir.len() > 0 {
+        c.apex_key_dir.clone()
+    } else {
+        m.dir.clone()
+    }
+    let (pubname, privname): (str, str) = if bare.ends_with(".pem") {
+        ("${strip_file_ext(bare.clone())}.avbpubkey".clone(), bare.clone())
+    } else if bare.ends_with(".avbpubkey") {
+        (bare.clone(), "${strip_file_ext(bare.clone())}.pem".clone())
+    } else {
+        ("$bare.avbpubkey".clone(), "$bare.pem".clone())
+    }
+    (join_fs(dir.clone(), pubname), join_fs(dir.clone(), privname))
+}
+
+/// Container certificate (pem, pk8, presigned, implicit deps)
+/// for an apex instance (builder.go
+/// getCertificateAndPrivateKey): `:module` via the
+/// android_app_certificate provider paths, a bare name under
+/// the default dev-certificate dir else module dir, an explicit
+/// `.x509.pem` path with its `.pk8` sibling, and the dev-key
+/// fallback (`testkey` under the configured dir, else
+/// `<apex>.x509.pem` in the module dir) when unset.
+priv fn apex_cert_paths_c(g: Graph, inst: Instance, c: Config, mut cache: EmitCache) -> (str, str, bool, Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let m: Module = inst.module
+    let cert: str = m.str_prop("certificate", "")
+    if cert == "PRESIGNED" {
+        let empty: Vec<str> = []
+        return ("".clone(), "".clone(), true, empty)
+    }
+    if cert.len() > 0 {
+        if cert.ends_with(".x509.pem") || cert.ends_with(".pem") {
+            let pem: str = if cert.starts_with("/") {
+                cert.clone()
+            } else {
+                join_fs(m.dir.clone(), cert.clone())
+            }
+            let stem_p: str = if pem.ends_with(".x509.pem") {
+                pem[0..pem.len() - 9].clone()
+            } else {
+                strip_file_ext(pem.clone())
+            }
+            let empty2: Vec<str> = []
+            return (pem, "$stem_p.pk8".clone(), false, empty2)
+        }
+        return cert_for_ref_c(g, inst, c, mut cache, cert.clone())?
+    }
+    let empty3: Vec<str> = []
+    if c.default_dev_certificate_dir.len() > 0 {
+        let d: str = c.default_dev_certificate_dir.clone()
+        return (join_fs(d.clone(), "testkey.x509.pem"), join_fs(d.clone(), "testkey.pk8"), false, empty3)
+    }
+    (join_fs(m.dir.clone(), "${inst.base}.x509.pem"), join_fs(m.dir.clone(), "${inst.base}.pk8"), false, empty3)
+}
+
+/// Sorted, deduped (certificate pems, avb public keys) collected
+/// from every source `apex` instance in the graph
+/// (key.go allApexCerts). Prebuilt apexes are presigned and
+/// contribute nothing.
+priv fn apex_all_certs_c(g: Graph, c: Config, mut cache: EmitCache) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let pems: Vec<str> = []
+    let avbs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < g.instances.len() {
+        let inst: Instance = g.instances[i]
+        if inst.module.kind == "apex" && g.keep[i] {
+            let (pem, _pk8, presigned, _imp) = apex_cert_paths_c(g, inst, c, mut cache)?
+            if !presigned && pem.len() > 0 && !pems.contains(pem.clone()) {
+                pems.push(pem)
+            }
+            let (pubk, _privk) = apex_for_key_c(g, inst, c, mut cache)?
+            if pubk.len() > 0 && !avbs.contains(pubk.clone()) {
+                avbs.push(pubk)
+            }
+        }
+        i += 1
+    }
+    pems.sort()
+    avbs.sort()
+    (pems, avbs)
+}
+
+priv fn apex_arch_filter_ok(arch: str, filter: str, c: Config) -> bool {
+    if filter == "both" || filter.len() == 0 {
+        return apex_is64_arch(arch.clone()) || arch == "arm" || arch == "x86"
+    }
+    if filter == "first" {
+        return arch == apex_primary_arch(c)
+    }
+    if filter == "lib32" {
+        return arch == "arm" || arch == "x86"
+    }
+    if filter == "lib64" {
+        return apex_is64_arch(arch.clone())
+    }
+    if filter == "prefer32" {
+        return arch == "arm" || arch == "x86" || apex_is64_arch(arch.clone())
+    }
+    arch == filter
+}
+
+/// Adds (dep_idx, role) to `items` unless excluded/deduped.
+priv fn apex_add_item(g: Graph, apex_idx: u64, dep_idx: u64, role: str, excl: Map<str, bool>, mut items: Vec<(u64, str)>, mut seen: Map<str, bool>) {
+    if dep_idx == apex_idx {
+        return
+    }
+    let dep: Instance = g.instances[dep_idx]
+    if excl.contains(dep.base.clone()) && (role == "native" || role == "jni" || role == "native_trans") {
+        return
+    }
+    let key: str = "$dep_idx:$role"
+    if seen.contains(key.clone()) {
+        return
+    }
+    seen.insert(key, true)
+    items.push((dep_idx, role.clone()))
+}
+
+/// Resolves payload prop entries to dep instances: graph direct
+/// deps win (they already encode variant choice); otherwise the
+/// by-name candidates filtered by arch bucket (both/first/
+/// lib32/lib64/prefer32/exact arch).
+priv fn apex_resolve_entries_c(g: Graph, apex_idx: u64, names: Vec<str>, role: str, filter: str, excl: Map<str, bool>, c: Config, mut items: Vec<(u64, str)>, mut seen: Map<str, bool>) {
+    for entry in names.view_of() {
+        let bare: str = apex_bare_name(entry.clone())
+        if bare.len() == 0 || excl.contains(bare.clone()) && (role == "native" || role == "jni") {
+            continue
+        }
+        let cands: Vec<u64> = match g.by_name.get_cloned(bare.clone()) {
+            .Some(v) => v,
+            .None => [],
+        }
+        let direct: Vec<u64> = []
+        for ci in cands.view_of() {
+            if g.deps[apex_idx].contains(ci) {
+                direct.push(ci)
+            }
+        }
+        if direct.len() > 0 {
+            for di in direct.view_of() {
+                let dv: Variant = g.instances[di].variant
+                if dv.os == c.host_os && dv.os.len() > 0 && role != "native" && role != "jni" && role != "binary" {
+                    continue
+                }
+                apex_add_item(g, apex_idx, di, role.clone(), excl.clone(), mut items, mut seen)
+            }
+            continue
+        }
+        let picked: Vec<u64> = []
+        for ci2 in cands.view_of() {
+            let v2: Variant = g.instances[ci2].variant
+            if v2.os.len() == 0 || v2.os == c.target_os {
+                if apex_arch_filter_ok(v2.arch.clone(), filter.clone(), c) {
+                    picked.push(ci2)
+                }
+            }
+        }
+        let use_list: Vec<u64> = if picked.len() > 0 {
+            picked.clone()
+        } else {
+            cands.clone()
+        }
+        for di2 in use_list.view_of() {
+            apex_add_item(g, apex_idx, di2, role.clone(), excl.clone(), mut items, mut seen)
+        }
+    }
+}
+
+priv fn apex_role_for_key(key: str) -> str {
+    if key == "native_shared_libs" || key == "rust_dyn_libs" {
+        return "native"
+    }
+    if key == "jni_libs" {
+        return "jni"
+    }
+    if key == "binaries" {
+        return "binary"
+    }
+    if key == "tests" {
+        return "test"
+    }
+    if key == "sh_binaries" {
+        return "shbinary"
+    }
+    if key == "java_libs" {
+        return "java"
+    }
+    if key == "apps" {
+        return "app"
+    }
+    if key == "rros" {
+        return "rro"
+    }
+    "etc"
+}
+
+priv fn apex_is_payload_key(key: str) -> bool {
+    key == "native_shared_libs" || key == "rust_dyn_libs" || key == "jni_libs" || key == "binaries" || key == "tests" || key == "sh_binaries" || key == "java_libs" || key == "apps" || key == "rros" || key == "prebuilts" || key == "bpfs" || key == "kernel_modules" || key == "filesystems" || key == "bootclasspath_fragments" || key == "systemserverclasspath_fragments" || key == "compat_configs"
+}
+
+/// Payload items (dep_idx, role) of an apex: prop entries
+/// (top-level defaults both/first; multilib.* and arch.* struct
+/// buckets when present), a kind-classified fallback over the
+/// graph's direct deps (covers buckets the common-variant
+/// conditional pass dropped), and transitive native libs walked
+/// from direct payload deps (role native_trans).
+priv fn apex_payload_items_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<(u64, str)> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let items: Vec<(u64, str)> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let excl: Map<str, bool> = Map.new<str, bool>()
+    for e in m.list_prop("exclude_native_shared_libs") {
+        excl.insert(apex_bare_name(e.clone()), true)
+    }
+    for e2 in m.list_prop("exclude_jni_libs") {
+        excl.insert(apex_bare_name(e2.clone()), true)
+    }
+    for key in ["native_shared_libs", "rust_dyn_libs", "jni_libs", "tests", "java_libs", "apps", "rros", "prebuilts", "bpfs", "kernel_modules", "filesystems", "bootclasspath_fragments", "systemserverclasspath_fragments", "compat_configs"] {
+        apex_resolve_entries_c(g, idx, m.list_prop(key), apex_role_for_key(key.clone()), "both", excl.clone(), c, mut items, mut seen)
+    }
+    for key2 in ["binaries", "sh_binaries"] {
+        apex_resolve_entries_c(g, idx, m.list_prop(key2), apex_role_for_key(key2.clone()), "first", excl.clone(), c, mut items, mut seen)
+    }
+    // Struct buckets (multilib.first.*, arch.arm64.*, ...).
+    for bucket_field in m.struct_prop("multilib") {
+        let bname: str = bucket_field.name.clone()
+        if bucket_field.value is .Struct(sub4) {
+            for sf in sub4.clone() {
+                if apex_is_payload_key(sf.name.clone()) {
+                    let filter: str = if bname == "both" || bname == "common" {
+                        "both".clone()
+                    } else {
+                        bname.clone()
+                    }
+                    apex_resolve_entries_c(g, idx, value_strings(sf.value.clone()), apex_role_for_key(sf.name.clone()), filter, excl.clone(), c, mut items, mut seen)
+                }
+            }
+        }
+    }
+    for af in m.struct_prop("arch") {
+        if af.value is .Struct(sub5) {
+            for sf2 in sub5.clone() {
+                if apex_is_payload_key(sf2.name.clone()) {
+                    apex_resolve_entries_c(g, idx, value_strings(sf2.value.clone()), apex_role_for_key(sf2.name.clone()), af.name.clone(), excl.clone(), c, mut items, mut seen)
+                }
+            }
+        }
+    }
+    // Kind-classified fallback over direct deps.
+    for didx in g.deps[idx].view_of() {
+        let dep: Instance = g.instances[didx]
+        let dk: str = dep.module.kind.clone()
+        let role: str = ""
+        if dk == "cc_library" || dk == "cc_library_shared" || dk == "cc_library_host_shared" || dk == "cc_prebuilt_library_shared" || dk == "cc_prebuilt_library" || (dk.starts_with("rust_") && (dk.contains("shared") || dk.contains("dylib") || dk.contains("ffi"))) {
+            role = "native"
+        } else if dk == "cc_binary" || dk == "cc_binary_host" || dk == "cc_prebuilt_binary" || dk == "cc_benchmark" || dk == "cc_benchmark_host" || dk.starts_with("rust_") && dk.contains("binary") {
+            role = "binary"
+        } else if dk == "cc_test" || dk == "cc_test_host" {
+            role = "test"
+        } else if dk.starts_with("sh_") {
+            role = "shbinary"
+        } else if dk == "java_library" || dk == "java_library_host" || dk == "java_library_static" || dk == "java_import" || dk == "java_import_host" || dk == "java_sdk_library" || dk == "java_sdk_library_import" || dk == "java_dex_import" {
+            role = "java"
+        } else if dk == "android_app" || dk == "android_app_import" || dk == "android_test_import" {
+            role = "app"
+        } else if dk == "runtime_resource_overlay" {
+            role = "rro"
+        } else if (dk.starts_with("prebuilt_") || dk == "prebuilt" || dk == "prebuilt_host") && dk != "prebuilt_apex" {
+            role = "etc"
+        }
+        if role.len() > 0 {
+            apex_add_item(g, idx, didx, role.clone(), excl.clone(), mut items, mut seen)
+        }
+    }
+    // Transitive native libs (apex_test.go TestApexWithJniLibs:
+    // mylib2.so via mylib's shared_libs lands in the image).
+    let work: Vec<u64> = []
+    let wseen: Map<u64, bool> = Map.new<u64, bool>()
+    for it in items.view_of() {
+        if it.1 == "native" || it.1 == "jni" || it.1 == "binary" || it.1 == "test" {
+            if !wseen.contains(it.0) {
+                wseen.insert(it.0, true)
+                work.push(it.0)
+            }
+        }
+    }
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let cur: u64 = work[wi]
+        wi += 1
+        let cur_inst: Instance = g.instances[cur]
+        let syslibs: Map<str, bool> = Map.new<str, bool>()
+        for sn in cur_inst.module.list_prop("system_shared_libs") {
+            syslibs.insert(apex_bare_name(sn.clone()), true)
+        }
+        for nd in g.deps[cur].view_of() {
+            if wseen.contains(nd) {
+                continue
+            }
+            wseen.insert(nd, true)
+            let ninst: Instance = g.instances[nd]
+            let nk: str = ninst.module.kind.clone()
+            if syslibs.contains(ninst.base.clone()) {
+                continue
+            }
+            let is_lib: bool = nk == "cc_library" || nk == "cc_library_shared" || nk == "cc_library_host_shared" || nk == "cc_prebuilt_library_shared" || nk == "cc_prebuilt_library" || (nk.starts_with("rust_") && (nk.contains("shared") || nk.contains("dylib") || nk.contains("ffi")))
+            if is_lib {
+                apex_add_item(g, idx, nd, "native_trans", excl.clone(), mut items, mut seen)
+                work.push(nd)
+            }
+        }
+    }
+    items
+}
+
+/// Source files of one payload item to stage: the role's
+/// preferred output (native picked .so, java .jar, app .apk),
+/// all outputs for etc/rro prebuilts.
+priv fn apex_item_sources(dep: Instance, outs: Vec<str>, role: str) -> Vec<str> {
+    if outs.len() == 0 {
+        return []
+    }
+    if role == "native" || role == "jni" || role == "native_trans" {
+        for o in outs.view_of() {
+            if o.ends_with(".so") {
+                return [o.clone()]
+            }
+        }
+        return []
+    }
+    if role == "java" {
+        for o in outs.view_of() {
+            if o.ends_with(".jar") {
+                return [o.clone()]
+            }
+        }
+        return [outs[0].clone()]
+    }
+    if role == "app" {
+        for o in outs.view_of() {
+            if o.ends_with(".apk") {
+                return [o.clone()]
+            }
+        }
+        return [outs[0].clone()]
+    }
+    if role == "etc" || role == "rro" {
+        return outs.clone()
+    }
+    [outs[0].clone()]
+}
+
+/// APEX-relative staging path for one staged file (apex.go
+/// apexFileFor* placements).
+priv fn apex_dest_rel(dep: Instance, role: str, src: str, c: Config) -> str {
+    let dm: Module = dep.module
+    let file: str = notdir_of(src.clone())
+    let rip: str = dm.str_prop("relative_install_path", "")
+    let join_dir: str = if rip.len() > 0 {
+        rip.clone()
+    } else {
+        "".clone()
+    }
+    if role == "native" || role == "jni" || role == "native_trans" {
+        let md: str = apex_multilib_dir_of(dep.variant.arch.clone(), c)
+        let dir: str = if join_dir.len() > 0 {
+            "$md/$join_dir"
+        } else {
+            md
+        }
+        return "$dir/$file"
+    }
+    if role == "binary" || role == "test" {
+        let dir2: str = if join_dir.len() > 0 {
+            "bin/$join_dir"
+        } else {
+            "bin".clone()
+        }
+        return "$dir2/$file"
+    }
+    if role == "shbinary" {
+        let sub: str = dm.str_prop("sub_dir", "")
+        if sub.len() > 0 {
+            return "bin/$sub/$file"
+        }
+        return "bin/$file"
+    }
+    if role == "java" {
+        return "javalib/$file"
+    }
+    if role == "app" {
+        let stem_apk: str = if file.ends_with(".apk") {
+            file[0..file.len() - 4].clone()
+        } else {
+            file.clone()
+        }
+        let bid: str = ""
+        for p in c.product_variables.view_of() {
+            if p.name == "build_id" || p.name == "build_number" {
+                bid = p.value.render()
+            }
+        }
+        if bid.len() == 0 {
+            bid = "0".clone()
+        }
+        let appdir: str = if dm.bool_prop("privileged", false) {
+            "priv-app"
+        } else {
+            "app".clone()
+        }
+        return "$appdir/${stem_apk}@$bid/$file"
+    }
+    if role == "rro" {
+        let theme: str = dm.str_prop("theme", "")
+        if theme.len() > 0 {
+            return "overlay/$theme/$file"
+        }
+        return "overlay/$file"
+    }
+    let sub2: str = first_nonempty(dm.str_prop("sub_dir", ""), etc_subdir(dm.kind.clone()))
+    let sub3: str = if join_dir.len() > 0 {
+        join_dir.clone()
+    } else {
+        sub2.clone()
+    }
+    if sub3 == "etc" || sub3.len() == 0 {
+        return "etc/$file"
+    }
+    "etc/$sub3/$file"
+}
+
+priv fn apex_manifest_src_c(g: Graph, inst: Instance, c: Config, mut cache: EmitCache) -> str needs { std.sys.Fs } fails { Fault } {
+    let m: Module = inst.module
+    let prop: str = m.str_prop("manifest", "")
+    if prop.len() > 0 {
+        if prop.starts_with(":") || prop.contains(":") {
+            for o in ref_outputs_c(g, inst.variant, prop.clone(), c, mut cache)? {
+                return o.clone()
+            }
+            return join_fs(m.dir.clone(), apex_bare_name(prop.clone()))
+        }
+        return join_fs(m.dir.clone(), prop)
+    }
+    join_fs(m.dir.clone(), "apex_manifest.json")
+}
+
+/// Resolved file_contexts input (builder.go buildFileContexts):
+/// the `file_contexts` prop (path or `:module` ref) else
+/// `<top>/system/sepolicy/apex/<name>-file_contexts` when it
+/// exists; "" when neither resolves.
+priv fn apex_file_contexts_src_c(g: Graph, inst: Instance, c: Config, mut cache: EmitCache) -> str needs { std.sys.Fs } fails { Fault } {
+    let m: Module = inst.module
+    let prop: str = m.str_prop("file_contexts", "")
+    if prop.len() > 0 {
+        if prop.starts_with(":") || prop.contains(":") {
+            for o in ref_outputs_c(g, inst.variant, prop.clone(), c, mut cache)? {
+                return o.clone()
+            }
+            return ""
+        }
+        return join_fs(m.dir.clone(), prop)
+    }
+    let cand: str = join_fs(join_fs(c.top.clone(), "system/sepolicy/apex"), "${inst.base}-file_contexts")
+    if exists_f(cand.clone()) {
+        return cand
+    }
+    ""
+}
+
+priv fn emit_apex_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let gd: str = gen_dir(c, inst)
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let image_dir: str = "$gd/image"
+    let staged: Vec<str> = []
+    let staged_seen: Map<str, bool> = Map.new<str, bool>()
+    let stage_dirs: Vec<str> = []
+    let provide_libs: Vec<str> = []
+    let require_libs: Vec<str> = []
+    for item in apex_payload_items_c(g, idx, c, mut cache)? {
+        let didx: u64 = item.0
+        let role: str = item.1.clone()
+        let dep: Instance = g.instances[didx]
+        let outs: Vec<str> = module_outputs_c(g, didx, c, mut cache)?
+        for src in apex_item_sources(dep, outs.clone(), role.clone()) {
+            let rel: str = apex_dest_rel(dep, role.clone(), src.clone(), c)
+            let dest: str = "$image_dir/$rel"
+            if staged_seen.contains(dest.clone()) {
+                continue
+            }
+            staged_seen.insert(dest.clone(), true)
+            write_edge(mut w, [dest.clone()], "slice_copy", [src.clone()], [])?
+            stat.edges += 1u64
+            staged.push(dest)
+            let drel: str = dir_part(rel.clone())
+            if drel.len() > 0 && !stage_dirs.contains(drel.clone()) {
+                stage_dirs.push(drel)
+            }
+            if role == "native" || role == "jni" {
+                let bn: str = notdir_of(src.clone())
+                if !provide_libs.contains(bn.clone()) {
+                    provide_libs.push(bn)
+                }
+            }
+            if role == "native_trans" {
+                let bn2: str = notdir_of(src.clone())
+                if !require_libs.contains(bn2.clone()) {
+                    require_libs.push(bn2)
+                }
+            }
+        }
+    }
+    // Manifest: jsonmodify (provide_libs/require_libs native libs, version
+    // 0) then conv_apex_manifest proto -> apex_manifest.pb.
+    let manifest_src: str = apex_manifest_src_c(g, inst, c, mut cache)?
+    let full_json: str = "$gd/apex_manifest_full.json"
+    let provide_libs_sorted: Vec<str> = dedup_strs(provide_libs.clone())
+    provide_libs_sorted.sort()
+    let require_libs_sorted: Vec<str> = []
+    for rname in require_libs.view_of() {
+        if !provide_libs_sorted.contains(rname.clone()) && !require_libs_sorted.contains(rname.clone()) {
+            require_libs_sorted.push(rname.clone())
+        }
+    }
+    require_libs_sorted.sort()
+    write_edge(mut w, [full_json.clone()], "slice_apex_manifest", [manifest_src.clone()], [
+        Prop { name: "providelibs", value: .Str(join_strs(provide_libs_sorted.clone(), " ")) },
+        Prop { name: "requirelibs", value: .Str(join_strs(require_libs_sorted.clone(), " ")) },
+    ])?
+    stat.edges += 1u64
+    let manifest_pb: str = "$gd/apex_manifest.pb"
+    write_edge(mut w, [manifest_pb.clone()], "slice_conv_apex_manifest", [full_json.clone()], [])?
+    stat.edges += 1u64
+    // file_contexts.out: input + forced labels for / and
+    // /apex_manifest.pb (system_file, or vendor labels for
+    // vendor-partition apexes).
+    let vendor: bool = partition_of(m) == "vendor"
+    let root_label: str = if vendor {
+        "u:object_r:vendor_file:s0".clone()
+    } else {
+        "u:object_r:system_file:s0".clone()
+    }
+    let manifest_label: str = if vendor {
+        "u:object_r:vendor_apex_metadata_file:s0".clone()
+    } else {
+        "u:object_r:system_file:s0".clone()
+    }
+    let fc_in: str = apex_file_contexts_src_c(g, inst, c, mut cache)?
+    let fc_out: str = "$gd/${inst.base}-file_contexts.out"
+    let man_line: str = "/apex_manifest\\.pb $manifest_label"
+    let root_line: str = "/ $root_label"
+    let fc_ins: Vec<str> = []
+    let fc_cmd: str = ""
+    if fc_in.len() > 0 {
+        fc_ins.push(fc_in.clone())
+        fc_cmd = "cat $fc_in > $fc_out && echo '$man_line' >> $fc_out && echo '$root_line' >> $fc_out"
+    } else {
+        fc_cmd = "echo '$man_line' > $fc_out && echo '$root_line' >> $fc_out"
+    }
+    write_edge(mut w, [fc_out.clone()], "slice_genrule", fc_ins.clone(), [
+        Prop { name: "cmd", value: .Str(fc_cmd.clone()) },
+    ])?
+    stat.edges += 1u64
+    // canned_fs_config: root + staging dirs (minimal; custom
+    // canned_fs_config prop appended verbatim when present).
+    let canned: str = "$gd/canned_fs_config"
+    let fc_parts: Vec<str> = []
+    fc_parts.push("'/ 1000 1000 0755'")
+    let dir_sorted: Vec<str> = stage_dirs.clone()
+    dir_sorted.sort()
+    for drel2 in dir_sorted.view_of() {
+        fc_parts.push("'/$drel2 1000 1000 0755'")
+    }
+    let custom_fc: str = m.str_prop("canned_fs_config", "")
+    let canned_ins: Vec<str> = []
+    let canned_cmd: str = "printf '%s\\n' ${join_strs(fc_parts.clone(), " ")} > $canned"
+    if custom_fc.len() > 0 {
+        let custom_path: str = join_fs(m.dir.clone(), custom_fc.clone())
+        canned_ins.push(custom_path.clone())
+        canned_cmd = "$canned_cmd && cat $custom_path >> $canned"
+    }
+    write_edge(mut w, [canned.clone()], "slice_genrule", canned_ins.clone(), [
+        Prop { name: "cmd", value: .Str(canned_cmd.clone()) },
+    ])?
+    stat.edges += 1u64
+    // Unsigned payload via apexer, then container signapk.
+    let (pubk, privk) = apex_for_key_c(g, inst, c, mut cache)?
+    if pubk.len() == 0 || privk.len() == 0 {
+        stat.partial += 1u64
+    }
+    let unsigned: str = "$gd/${inst.base}.apex.unsigned"
+    let extra: Vec<str> = []
+    let am: str = m.str_prop("android_manifest", "")
+    let am_extra: Vec<str> = []
+    if am.len() > 0 {
+        let am_path: str = join_fs(m.dir.clone(), am.clone())
+        am_extra.push(am_path.clone())
+        extra.push("--android_manifest $am_path")
+    }
+    if m.bool_prop("test_apex", false) {
+        extra.push("--test_only")
+    }
+    let pfs: str = m.str_prop("payload_fs_type", "")
+    if pfs.len() > 0 {
+        extra.push("--payload_fs_type $pfs")
+    }
+    let apexer_ins: Vec<str> = staged.clone()
+    for extra_in in [manifest_pb.clone(), fc_out.clone(), canned.clone(), privk.clone(), pubk.clone()] {
+        if extra_in.len() > 0 && !apexer_ins.contains(extra_in.clone()) {
+            apexer_ins.push(extra_in.clone())
+        }
+    }
+    for am_in in am_extra.view_of() {
+        if !apexer_ins.contains(am_in.clone()) {
+            apexer_ins.push(am_in.clone())
+        }
+    }
+    write_edge(mut w, [unsigned.clone()], "slice_apexer", apexer_ins.clone(), [
+        Prop { name: "manifest", value: .Str(manifest_pb.clone()) },
+        Prop { name: "file_contexts", value: .Str(fc_out.clone()) },
+        Prop { name: "canned_fs_config", value: .Str(canned.clone()) },
+        Prop { name: "key", value: .Str(privk.clone()) },
+        Prop { name: "pubkey", value: .Str(pubk.clone()) },
+        Prop { name: "image_dir", value: .Str(image_dir.clone()) },
+        Prop { name: "apexerflags", value: .Str(join_strs(dedup_strs(extra.clone()), " ")) },
+    ])?
+    stat.edges += 1u64
+    let (pem, pk8, presigned, cert_imp) = apex_cert_paths_c(g, inst, c, mut cache)?
+    let signed: str = apex_signed_path(c, inst)
+    let sign_imp: Vec<str> = []
+    if pem.len() > 0 {
+        sign_imp.push(pem.clone())
+    }
+    if pk8.len() > 0 {
+        sign_imp.push(pk8.clone())
+    }
+    for ci in cert_imp.view_of() {
+        if !sign_imp.contains(ci.clone()) {
+            sign_imp.push(ci.clone())
+        }
+    }
+    let certs_text: str = if presigned {
+        "".clone()
+    } else {
+        "$pem $pk8".clone()
+    }
+    write_edge_imp(mut w, [signed.clone()], "slice_signapk", [unsigned.clone()], sign_imp.clone(), [
+        Prop { name: "certs", value: .Str(certs_text.clone()) },
+        Prop { name: "signapkflags", value: .Str("--disable-v1 -a 4096 --align-file-size") },
+    ])?
+    stat.edges += 1u64
+    stat
+}
+
+priv fn emit_all_apex_certs_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let gd: str = gen_dir(c, inst)
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let (pems, _avbs) = apex_all_certs_c(g, c, mut cache)?
+    let i: u64 = 0u64
+    while i < pems.len() {
+        let pem: str = pems[i].clone()
+        let der: str = "$gd/x509.$i.der"
+        write_edge(mut w, [der.clone()], "slice_openssl_x509", [pem.clone()], [])?
+        stat.edges += 1u64
+        i += 1
+    }
+    stat
+}
+
+/// prebuilt_apex: the generic prebuilt copy edges (arch src +
+/// filename honoured via prebuilt_src_dests_c), an APK-in-apex
+/// validation stamp when `apps` is declared (apex-ls | grep apk
+/// compared against the declared apk names, prebuilt.go
+/// validateApkInPrebuiltApex), and deapexer extraction stamps
+/// for every exported_*_fragments dep (slice_deapexer /
+/// unpack-prebuilt-apex.sh shape).
+priv fn emit_prebuilt_apex_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let stat: EmitStat = emit_prebuilt(mut w, g, idx, c, mut cache)?
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let gd: str = gen_dir(c, inst)
+    let pairs: Vec<(str, str)> = prebuilt_src_dests_c(g, idx, c, mut cache)?
+    let src: str = if pairs.len() > 0 {
+        pairs[0].0.clone()
+    } else {
+        "".clone()
+    }
+    if src.len() == 0 {
+        return stat
+    }
+    let apps: Vec<str> = m.list_prop("apps")
+    if apps.len() > 0 {
+        let expected: Vec<str> = []
+        for entry in apps.view_of() {
+            let bare: str = apex_bare_name(entry.clone())
+            let apk_name: str = "$bare.apk"
+            match find_inst(g, inst.variant, bare.clone(), c) {
+                .Some(aidx) => {
+                    let dep: Instance = g.instances[aidx]
+                    let stem2: str = dep.module.str_prop("filename", "")
+                    if stem2.len() > 0 {
+                        apk_name = stem2.clone()
+                    } else {
+                        let st: str = dep.module.str_prop("stem", "")
+                        if st.len() > 0 {
+                            apk_name = "$st.apk"
+                        }
+                    }
+                },
+                .None => (),
+            }
+            if !apk_name.ends_with(".apk") {
+                apk_name = "$apk_name.apk"
+            }
+            if !expected.contains(apk_name.clone()) {
+                expected.push(apk_name)
+            }
+        }
+        expected.sort()
+        let stamp: str = "$gd/${inst.base}.apk_validation.timestamp"
+        let actual: str = "$stamp.actual"
+        let expect_file: str = "$stamp.expected"
+        let dol: str = "\u{24}\u{24}"
+        let cmd: str = "apex-ls $src | grep 'apk${dol}' | awk -F '/' '{print ${dol}NF}' | sort -u > $actual && printf '%s\\n' ${join_strs(expected.clone(), " ")} | sort -u > $expect_file && cmp -s $expect_file $actual && touch $stamp"
+        write_edge(mut w, [stamp.clone()], "slice_genrule", [src.clone()], [
+            Prop { name: "cmd", value: .Str(cmd.clone()) },
+        ])?
+        stat.edges += 1u64
+    }
+    for fkey in ["exported_bootclasspath_fragments", "exported_systemserverclasspath_fragments"] {
+        for entry2 in m.list_prop(fkey) {
+            let bare2: str = apex_bare_name(entry2.clone())
+            let outdir: str = "$gd/deapex/$bare2"
+            let stamp2: str = "$gd/$bare2.deapex.stamp"
+            write_edge(mut w, [stamp2.clone()], "slice_deapexer", [src.clone()], [
+                Prop { name: "outdir", value: .Str(outdir.clone()) },
+            ])?
+            stat.edges += 1u64
+        }
+    }
+    stat
+}
+
+/// Make-side `LOCAL_MODULE_CLASS` per Soong kind (androidmk.go
+/// fillInEntries + each family's AndroidMkEntries): an exact
+/// per-kind table first, substring heuristics only as fallback
+/// for kinds Slice does not model yet.
 pub fn make_class(kind: str) -> str {
-    if kind.contains("shared") {
+    if kind == "cc_library" || kind == "cc_library_shared" || kind == "cc_library_host_shared" || kind == "cc_prebuilt_library_shared" || kind == "cc_prebuilt_library" || kind == "cc_aconfig_library" || kind == "rust_library" || kind == "rust_library_shared" || kind == "rust_ffi_shared" || kind == "rust_library_dylib" {
+        return "SHARED_LIBRARIES"
+    }
+    if kind == "cc_library_static" || kind == "cc_library_host_static" || kind == "cc_prebuilt_library_static" || kind == "rust_library_static" || kind == "cc_library_headers" || kind == "cc_prebuilt_library_headers" {
+        if kind.contains("headers") {
+            return "STATIC_LIBRARIES"
+        }
+        return "STATIC_LIBRARIES"
+    }
+    if kind == "cc_binary" || kind == "cc_binary_host" || kind == "cc_test" || kind == "cc_test_host" || kind == "cc_benchmark" || kind == "cc_benchmark_host" || kind == "cc_prebuilt_binary" || kind == "cc_object" || kind == "rust_binary" || kind == "rust_test" || kind == "python_binary" || kind == "python_binary_host" || kind == "python_test" || kind == "python_test_host" || kind.starts_with("sh_") {
+        return "EXECUTABLES"
+    }
+    if kind == "java_library" || kind == "java_library_host" || kind == "java_library_static" || kind == "java_import" || kind == "java_import_host" || kind == "java_binary" || kind == "java_binary_host" || kind == "java_sdk_library" || kind == "java_sdk_library_import" || kind == "java_dex_import" || kind == "java_aconfig_library" || kind == "android_library" || kind == "android_library_import" || kind == "aidl_library" || kind == "aidl_interface" {
+        return "JAVA_LIBRARIES"
+    }
+    if kind == "android_app" || kind == "android_app_import" || kind == "android_app_set" || kind == "android_test" || kind == "android_test_import" || kind == "android_robolectric_test" || kind == "runtime_resource_overlay" {
+        return "APPS"
+    }
+    if kind == "python_library" || kind == "python_library_host" {
+        return "JAVA_LIBRARIES"
+    }
+    if kind.contains("shared") || kind.contains("dylib") {
         return "SHARED_LIBRARIES"
     }
     if kind.contains("static") {
@@ -4558,24 +5977,104 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         }
         seen.insert(inst.base.clone(), true)
         let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
-        let primary: str = if outs.len() > 0 {
-            outs[0].clone()
-        } else {
-            ""
+        // Provider-only / no-output modules get no Make stub
+        // (androidmk.go disabled() skips output-less modules).
+        if outs.len() == 0 {
+            continue
         }
+        let primary: str = outs[0].clone()
+        let mmod: Module = inst.module
         w.line("include $(CLEAR_VARS)")?
+        w.line("LOCAL_PATH := ${mmod.dir}")?
         w.line("LOCAL_MODULE := ${inst.base}")?
-        w.line("LOCAL_MODULE_CLASS := ${make_class(inst.module.kind.clone())}")?
-        if primary.len() > 0 {
-            w.line("LOCAL_PREBUILT_MODULE_FILE := $primary")?
+        w.line("LOCAL_MODULE_CLASS := ${make_class(mmod.kind.clone())}")?
+        w.line("LOCAL_SOONG_MODULE_TYPE := ${mmod.kind}")?
+        w.line("LOCAL_PREBUILT_MODULE_FILE := $primary")?
+        // Installed path from the prebuilt destination when the
+        // module has one (prebuilt_installed), else the primary
+        // output itself.
+        let installed: str = if mmod.kind == "apex" {
+            apex_signed_path(c, inst)
+        } else if is_prebuilt_kind(mmod.kind.clone()) || mmod.kind == "apex_set" {
+            prebuilt_dest(c, inst)
+        } else {
+            primary.clone()
+        }
+        w.line("LOCAL_SOONG_INSTALLED_MODULE := $installed")?
+        w.line("LOCAL_SOONG_INSTALL_PAIRS := $primary:$installed")?
+        if mmod.bool_prop("installable", true) == false {
+            w.line("LOCAL_UNINSTALLABLE_MODULE := true")?
+        }
+        // Partition bools (androidmk.go fillInEntries).
+        if mmod.bool_prop("proprietary", false) {
+            w.line("LOCAL_PROPRIETARY_MODULE := true")?
+        }
+        if mmod.bool_prop("vendor", false) || mmod.bool_prop("soc_specific", false) {
+            w.line("LOCAL_VENDOR_MODULE := true")?
+        }
+        if mmod.bool_prop("device_specific", false) {
+            w.line("LOCAL_ODM_MODULE := true")?
+        }
+        if mmod.bool_prop("product_specific", false) {
+            w.line("LOCAL_PRODUCT_MODULE := true")?
+        }
+        if mmod.bool_prop("system_ext_specific", false) {
+            w.line("LOCAL_SYSTEM_EXT_MODULE := true")?
+        }
+        let owner: str = mmod.str_prop("owner", "")
+        if owner.len() > 0 {
+            w.line("LOCAL_MODULE_OWNER := $owner")?
+        }
+        let vtags: Vec<str> = mmod.list_prop("tags")
+        if vtags.len() > 0 {
+            let tags_text: str = join_strs(dedup_strs(vtags.clone()), " ")
+            w.line("LOCAL_MODULE_TAGS := $tags_text")?
+        }
+        // Host/target split of the required modules.
+        let host_inst: bool = inst.variant.os.len() > 0 && inst.variant.os == c.host_os && inst.variant.arch == c.host_arch
+        if host_inst {
+            let make_os: str = if inst.variant.os == "linux" {
+                "linux".clone()
+            } else {
+                inst.variant.os.clone()
+            }
+            w.line("LOCAL_MODULE_HOST_OS := $make_os")?
+            w.line("LOCAL_IS_HOST_MODULE := true")?
+            w.line("LOCAL_MODULE_HOST_ARCH := ${inst.variant.arch}")?
+        } else if inst.variant.os.len() > 0 && inst.variant.arch.len() > 0 {
+            w.line("LOCAL_MODULE_TARGET_ARCH := ${inst.variant.arch}")?
         }
         let reqs: Vec<str> = []
+        let host_reqs: Vec<str> = []
+        let target_reqs: Vec<str> = []
         for d in g.deps[idx].view_of() {
-            reqs.push(g.instances[d].base.clone())
+            let dep_inst: Instance = g.instances[d]
+            let dbase: str = dep_inst.base.clone()
+            if !reqs.contains(dbase.clone()) {
+                reqs.push(dbase.clone())
+            }
+            let dep_host: bool = dep_inst.variant.os.len() > 0 && dep_inst.variant.os == c.host_os && dep_inst.variant.arch == c.host_arch
+            if dep_host && !host_inst {
+                if !host_reqs.contains(dbase.clone()) {
+                    host_reqs.push(dbase.clone())
+                }
+            } else if host_inst && !dep_host {
+                if !target_reqs.contains(dbase.clone()) {
+                    target_reqs.push(dbase.clone())
+                }
+            }
         }
         if reqs.len() > 0 {
             let req_text: str = join_strs(reqs, " ")
             w.line("LOCAL_REQUIRED_MODULES := $req_text")?
+        }
+        if host_reqs.len() > 0 {
+            let host_text: str = join_strs(host_reqs, " ")
+            w.line("LOCAL_HOST_REQUIRED_MODULES := $host_text")?
+        }
+        if target_reqs.len() > 0 {
+            let target_text: str = join_strs(target_reqs, " ")
+            w.line("LOCAL_TARGET_REQUIRED_MODULES := $target_text")?
         }
         w.line("include $(BUILD_PREBUILT)")?
         w.line("")?
@@ -4584,7 +6083,16 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
     count
 }
 
-/// Emits `make_vars-<product>.mk`-style variables for the Make world.
+/// One `SOONG_<NAME> := <value>` pair for makevars output.
+priv fn makevar_line(name: str, value: str) -> str {
+    "SOONG_$name := $value\n"
+}
+
+/// Emits `make_vars-<product>.mk`-style variables for the Make
+/// world (android/makevars.go): the `soong-compare-var` define,
+/// strict core vars (MIN_SUPPORTED_SDK_VERSION from config,
+/// BUILD_UUID_FILE), and SOONG_<TOOL> lines for the configured
+/// host tools, each guarded by a compare-var eval.
 pub fn emit_make_vars(c: Config, path: str) -> () needs { std.sys.Fs } fails { Fault } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("# Generated by Slice. Do not edit.\n")
@@ -4593,6 +6101,78 @@ pub fn emit_make_vars(c: Config, path: str) -> () needs { std.sys.Fs } fails { F
     b.push_str("SLICE_OUT_DIR := ${c.out_dir}\n")
     b.push_str("SLICE_TARGET_ARCH := ${c.target_arch}\n")
     b.push_str("SLICE_HOST_ARCH := ${c.host_arch}\n")
+    let min_sdk: str = c.min_supported_sdk_version.clone()
+    let build_uuid: str = ""
+    for p in c.product_variables.view_of() {
+        if p.name == "min_supported_sdk_version" && min_sdk.len() == 0 {
+            min_sdk = p.value.render()
+        }
+        if p.name == "build_uuid_file" {
+            build_uuid = p.value.render()
+        }
+    }
+    if build_uuid.len() == 0 {
+        build_uuid = std.path.join(c.out_dir.clone(), "slice/build_uuid.txt")
+    }
+    b.push_str("\n# Compares SOONG_$(1) against $(1), and warns if they are not equal.\n")
+    b.push_str("define soong-compare-var\n")
+    b.push_str("ifneq ($$$$($(1)),)\n")
+    b.push_str("  my_val_make := $$$$(strip $(if $(2),$$$$(sort $$$$($(1))),$$$$($(1))))\n")
+    b.push_str("  my_val_soong := $(if $(2),$$$$(sort $$$$(SOONG_$(1))),$$$$(SOONG_$(1)))\n")
+    b.push_str("  ifneq ($$$$(my_val_make),$$$$(my_val_soong))\n")
+    b.push_str("    $$$$(warning $(1) does not match between Make and Soong:)\n")
+    b.push_str("    $(if $(2),$$$$(warning Make  adds: $$$$(filter-out $$$$(my_val_soong),$$$$(my_val_make))),$$$$(warning Make : $$$$(my_val_make)))\n")
+    b.push_str("    $(if $(2),$$$$(warning Soong adds: $$$$(filter-out $$$$(my_val_make),$$$$(my_val_soong))),$$$$(warning Soong: $$$$(my_val_soong)))\n")
+    b.push_str("    $(3)\n")
+    b.push_str("  endif\n")
+    b.push_str("  my_val_make :=\n")
+    b.push_str("  my_val_soong :=\n")
+    b.push_str("else\n")
+    b.push_str("  $(1) := $$$$(SOONG_$(1))\n")
+    b.push_str("endif\n")
+    b.push_str(".KATI_READONLY := $(1) SOONG_$(1)\n")
+    b.push_str("endef\n\n")
+    b.push_str("my_check_failed := false\n\n")
+    // Strict core vars.
+    b.push_str(makevar_line("MIN_SUPPORTED_SDK_VERSION", min_sdk.clone()))
+    b.push_str("$(eval $(call soong-compare-var,MIN_SUPPORTED_SDK_VERSION,,my_check_failed := true))\n\n")
+    b.push_str(makevar_line("BUILD_UUID_FILE", build_uuid.clone()))
+    b.push_str("$(eval $(call soong-compare-var,BUILD_UUID_FILE,,my_check_failed := true))\n\n")
+    b.push_str("ifneq ($(my_check_failed),false)\n")
+    b.push_str("  $(error Soong variable check failed)\n")
+    b.push_str("endif\n")
+    b.push_str("my_check_failed :=\n\n")
+    // Tool vars (check-level) from the Config tool fields.
+    let tools: Vec<(str, str)> = [
+        ("CLANG", c.cc.clone()),
+        ("CLANG_CXX", c.cxx.clone()),
+        ("AR", c.ar.clone()),
+        ("AIDL", c.aidl.clone()),
+        ("D8", c.d8.clone()),
+        ("AAPT2", c.aapt2.clone()),
+        ("JAVAC", c.javac.clone()),
+        ("JAR", c.jar.clone()),
+        ("SOONG_ZIP", c.soong_zip.clone()),
+        ("MERGE_ZIPS", c.merge_zips.clone()),
+        ("APKSIGNER", c.apksigner.clone()),
+        ("SIGNAPK", c.signapk.clone()),
+        ("APEXER", c.apexer.clone()),
+        ("PROTOC", c.protoc.clone()),
+        ("METALAVA", c.metalava.clone()),
+        ("RUSTC", c.rustc.clone()),
+        ("PYTHON3", c.python3.clone()),
+        ("KOTLINC", c.kotlinc.clone()),
+        ("ZIPALIGN", c.zipalign.clone()),
+        ("JSONMODIFY", c.jsonmodify.clone()),
+        ("CONV_APEX_MANIFEST", c.conv_apex_manifest.clone()),
+        ("UNPACK_APEX", c.unpack_apex.clone()),
+        ("MANIFEST_FIXER", c.manifest_fixer.clone()),
+        ("MANIFEST_MERGER", c.manifest_merger.clone()),
+    ]
+    for t in tools.view_of() {
+        b.push_str(makevar_line(t.0.clone(), t.1.clone()))
+        b.push_str("$(eval $(call soong-compare-var,${t.0},))\n\n")
+    }
     write_text_f(path, bytes_to_str(b))?
 }
 
@@ -4630,58 +6210,194 @@ pub fn emit_module_info(g: Graph, c: Config, path: str) -> u64 needs { std.sys.F
     count
 }
 
+/// Sorted, deduped copy of `vals` (Go sortAndUnique).
+priv fn json_sorted_unique(vals: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = vals.clone()
+    sorted.sort()
+    dedup_strs(sorted.clone())
+}
+
+/// Writes one `"name": ["a", "b"]` field (omitted when empty,
+/// Go `omitempty`); returns whether the field was written.
+priv fn json_write_array_field(mut w: NinjaWriter, name: str, vals: Vec<str>, first_field: bool) -> bool {
+    let uniq: Vec<str> = json_sorted_unique(vals.clone())
+    if uniq.len() == 0 {
+        return first_field
+    }
+    if !first_field {
+        w.buf.push_str(", ")
+    }
+    w.buf.push_str("\"$name\": [")
+    let first_item: bool = true
+    for v in uniq.view_of() {
+        if !first_item {
+            w.buf.push_str(", ")
+        }
+        first_item = false
+        w.buf.push_str("\"${json_escape(v.clone())}\"")
+    }
+    w.buf.push_str("]")
+    false
+}
+
+/// Writes one `"name": "value"` string field; returns whether
+/// any field has been written so far.
+priv fn json_write_string_field(mut w: NinjaWriter, name: str, value: str, first_field: bool) -> bool {
+    if value.len() == 0 {
+        return first_field
+    }
+    if !first_field {
+        w.buf.push_str(", ")
+    }
+    w.buf.push_str("\"$name\": \"${json_escape(value.clone())}\"")
+    false
+}
+
 priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: EmitCache) -> u64 needs { std.sys.Fs } fails { Fault } {
-    w.buf.push_str("{\"modules\": [")
-    let seen: Map<str, bool> = Map.new<str, bool>()
-    let count: u64 = 0u64
-    let first: bool = true
+    // Soong schema (android/module_info_json.go): a top-level
+    // array of single-key objects { "<module_name>": { ... } },
+    // one entry per module name, arrays sorted/deduped and
+    // omitted when empty.
+    w.buf.push_str("[")
+    let bases: Vec<str> = []
+    let base_seen: Map<str, bool> = Map.new<str, bool>()
     for idx in 0..g.instances.len() {
         if !g.keep[idx] {
             continue
         }
-        let inst: Instance = g.instances[idx]
-        let base: str = inst.base.clone()
-        // One entry per (name, variant) for cc; dedupe identical names
-        // of the plain variant.
-        let key: str = "${inst.base}@${variant_key(inst.variant)}"
-        if seen.contains(key) {
+        let bname: str = g.instances[idx].base.clone()
+        if !base_seen.contains(bname.clone()) {
+            base_seen.insert(bname.clone(), true)
+            bases.push(bname)
+        }
+    }
+    bases.sort()
+    let count: u64 = 0u64
+    let first_entry: bool = true
+    for base in bases.view_of() {
+        // Aggregate every kept variant instance of this name.
+        let rep_idx: u64 = 0u64
+        let have_rep: bool = false
+        let paths: Vec<str> = []
+        let installed: Vec<str> = []
+        let variants: Vec<str> = []
+        let host_deps: Vec<str> = []
+        let target_deps: Vec<str> = []
+        let all_deps: Vec<str> = []
+        for idx2 in 0..g.instances.len() {
+            if !g.keep[idx2] || g.instances[idx2].base != base.clone() {
+                continue
+            }
+            if !have_rep {
+                rep_idx = idx2
+                have_rep = true
+            }
+            let inst2: Instance = g.instances[idx2]
+            if !variants.contains(variant_key(inst2.variant).clone()) {
+                variants.push(variant_key(inst2.variant))
+            }
+            let outs2: Vec<str> = module_outputs_c(g, idx2, c, mut cache)?
+            for o2 in outs2.view_of() {
+                if !paths.contains(o2.clone()) {
+                    paths.push(o2.clone())
+                }
+            }
+            let inst_dest: str = if is_prebuilt_kind(inst2.module.kind.clone()) {
+                prebuilt_dest(c, inst2)
+            } else if outs2.len() > 0 {
+                outs2[0].clone()
+            } else {
+                "".clone()
+            }
+            if inst_dest.len() > 0 && !installed.contains(inst_dest.clone()) {
+                installed.push(inst_dest)
+            }
+            let inst_host: bool = inst2.variant.os.len() > 0 && inst2.variant.os == c.host_os && inst2.variant.arch == c.host_arch
+            for d2 in g.deps[idx2].view_of() {
+                let dep2: Instance = g.instances[d2]
+                let dbase2: str = dep2.base.clone()
+                if !all_deps.contains(dbase2.clone()) {
+                    all_deps.push(dbase2.clone())
+                }
+                let dep_host: bool = dep2.variant.os.len() > 0 && dep2.variant.os == c.host_os && dep2.variant.arch == c.host_arch
+                if dep_host && !inst_host && !host_deps.contains(dbase2.clone()) {
+                    host_deps.push(dbase2.clone())
+                }
+                if inst_host && !dep_host && !target_deps.contains(dbase2.clone()) {
+                    target_deps.push(dbase2.clone())
+                }
+            }
+        }
+        if !have_rep {
             continue
         }
-        seen.insert(move key, true)
-        let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
-        let primary: str = if outs.len() > 0 {
-            outs[0].clone()
-        } else {
-            ""
+        let rep: Instance = g.instances[rep_idx]
+        let rm: Module = rep.module
+        if !first_entry {
+            w.buf.push_str(",\n")
         }
-        if !first {
-            w.buf.push_str(", ")
+        first_entry = false
+        w.buf.push_str("{\"${json_escape(base.clone())}\": {")
+        let first_field: bool = true
+        first_field = json_write_array_field(mut w, "path", paths.clone(), first_field)
+        first_field = json_write_array_field(mut w, "installed", installed.clone(), first_field)
+        first_field = json_write_string_field(mut w, "module_name", base.clone(), first_field)
+        first_field = json_write_array_field(mut w, "supported_variants", variants.clone(), first_field)
+        first_field = json_write_array_field(mut w, "host_dependencies", host_deps.clone(), first_field)
+        first_field = json_write_array_field(mut w, "target_dependencies", target_deps.clone(), first_field)
+        let data_files: Vec<str> = expanded_prop_files_c(g, rep_idx, "data", c, mut cache)?
+        first_field = json_write_array_field(mut w, "data", data_files.clone(), first_field)
+        first_field = json_write_array_field(mut w, "required", rm.list_prop("required"), first_field)
+        first_field = json_write_array_field(mut w, "class", [make_class(rm.kind.clone())], first_field)
+        first_field = json_write_array_field(mut w, "tags", rm.list_prop("tags"), first_field)
+        first_field = json_write_array_field(mut w, "dependencies", all_deps.clone(), first_field)
+        first_field = json_write_array_field(mut w, "shared_libs", rm.list_prop("shared_libs"), first_field)
+        let static_all: Vec<str> = rm.list_prop("static_libs")
+        for wn in rm.list_prop("whole_static_libs") {
+            static_all.push(wn.clone())
         }
-        first = false
-        let kind_text: str = json_escape(inst.module.kind.clone())
-        let class_text: str = make_class(inst.module.kind.clone())
-        let path_text: str = json_escape(primary)
-        let from_mk_text: str = if inst.module.from_mk {
-            "true"
-        } else {
-            "false"
-        }
-        w.buf.push_str("{\"name\": \"${json_escape(base)}\", \"kind\": \"$kind_text\", \"class\": \"$class_text\", \"path\": \"$path_text\", \"from_mk\": $from_mk_text, \"deps\": [")
-        let first_dep: bool = true
-        for d in g.deps[idx].view_of() {
-            if !first_dep {
-                w.buf.push_str(", ")
+        first_field = json_write_array_field(mut w, "static_libs", static_all.clone(), first_field)
+        first_field = json_write_array_field(mut w, "system_shared_libs", rm.list_prop("system_shared_libs"), first_field)
+        let src_sorted: Vec<str> = src_files_c(rm, c, mut cache)?
+        first_field = json_write_array_field(mut w, "srcs", src_sorted.clone(), first_field)
+        let srcjars: Vec<str> = []
+        let classes_jars: Vec<str> = []
+        for pth in paths.view_of() {
+            if pth.ends_with(".srcjar") && !srcjars.contains(pth.clone()) {
+                srcjars.push(pth.clone())
             }
-            first_dep = false
-            w.buf.push_str("\"${json_escape(g.instances[d].base.clone())}\"")
+            if pth.ends_with(".jar") && !classes_jars.contains(pth.clone()) {
+                classes_jars.push(pth.clone())
+            }
         }
-        w.buf.push_str("]}")
+        first_field = json_write_array_field(mut w, "srcjars", srcjars.clone(), first_field)
+        first_field = json_write_array_field(mut w, "classes_jar", classes_jars.clone(), first_field)
+        first_field = json_write_array_field(mut w, "test_mainline_modules", rm.list_prop("mainline_modules"), first_field)
+        let is_test: bool = rm.kind.contains("test")
+        if is_test {
+            let unit_test: str = if rm.bool_prop("unit_test", false) {
+                "true".clone()
+            } else {
+                "false".clone()
+            }
+            first_field = json_write_string_field(mut w, "is_unit_test", unit_test, first_field)
+        }
+        first_field = json_write_array_field(mut w, "test_options_tags", rm.list_prop("test_options"), first_field)
+        first_field = json_write_array_field(mut w, "runtime_dependencies", rm.list_prop("runtime_deps"), first_field)
+        first_field = json_write_array_field(mut w, "static_dependencies", rm.list_prop("static_deps"), first_field)
+        first_field = json_write_array_field(mut w, "data_dependencies", rm.list_prop("data_deps"), first_field)
+        first_field = json_write_array_field(mut w, "compatibility_suites", rm.list_prop("compatibility_suites"), first_field)
+        first_field = json_write_array_field(mut w, "test_config", rm.list_prop("test_config"), first_field)
+        let tcb: str = rm.str_prop("test_module_config_base", "")
+        first_field = json_write_string_field(mut w, "test_module_config_base", tcb.clone(), first_field)
+        let _ff: bool = first_field
+        w.buf.push_str("}}")
         if w.buf.len() >= FLUSH_AT {
             NinjaWriter.flush(mut w)?
         }
         count += 1u64
     }
-    w.buf.push_str("]}\n")
+    w.buf.push_str("]\n")
     count
 }
 

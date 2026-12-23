@@ -1,0 +1,3 @@
+/lib64/libmini.so              u:object_r:system_lib_file:s0
+/bin/minitool                  u:object_r:system_file:s0
+/javalib/minijava.jar          u:object_r:system_file:s0

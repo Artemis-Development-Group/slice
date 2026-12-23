@@ -21,6 +21,11 @@ pub struct Instance {
     pub module: Module,
     pub variant: Variant,
     pub base: str,
+    /// Soong namespace (directory) containing this module, "" for the
+    /// global namespace. Families' `find_inst` should treat Variant
+    /// equality as including `image`/`sdk` and prefer same-sdk, then
+    /// same-image candidates (see `lookup_priority`).
+    pub ns: str = "",
 }
 
 pub struct Graph {
@@ -327,9 +332,9 @@ priv fn compile_multilib_for(m: Module, branch: str) -> str {
 /// `product_variables`) for `variant`, recursing into nested
 /// conditionals. Matching conditional values win over base values.
 /// Image keys under `target` (vendor/product/recovery/ramdisk/
-/// vendor_ramdisk/platform) are deferred: Slice variants have no
-/// image axis (that needs `Variant.image` in config.blood), so no
-/// image key matches here yet.
+/// vendor_ramdisk/platform) match via `Variant.image` (see
+/// `target_key_matches`): an exact image name matches that image's
+/// instances, `platform` matches core (image "") device instances.
 priv fn apply_conditional(mut m: Module, key: str, move fields: Vec<Prop>, v: Variant, c: Config) {
     if key == "multilib" {
         for f in move fields {
@@ -427,8 +432,15 @@ priv fn target_key_matches(name: str, v: Variant, c: Config, host_branch: bool) 
     // The host Linux OS type is `linux_glibc` in Soong; the host
     // branch below also matches it, but match on v.os alone so a
     // linux host variant matches even when host_os naming differs.
-    // Image keys (vendor/product/...) intentionally never match:
-    // deferred pending a Variant.image axis in config.blood.
+    // Image keys: exact image name, and `platform` for core device
+    // variants (image ""); host/common variants have image "" too but
+    // `platform` is a device-branch key, so require a device OS.
+    if v.image.len() > 0u64 && name == v.image {
+        return true
+    }
+    if name == "platform" && v.image.len() == 0u64 && !host_branch && v.os.len() > 0u64 {
+        return true
+    }
     if v.os == "linux" && name == "linux_glibc" {
         return true
     }
@@ -470,6 +482,13 @@ priv fn apply_conditionals(mut m: Module, v: Variant, c: Config, registry: Map<s
     // bitness branch setting the same prop.
     let keys: Vec<str> = ["target", "os", "multilib", "arch", "product_variables"]
     for key in keys {
+        if key == "arch" && m.kind == "prebuilt_apex" {
+            // Per-arch src selection for prebuilt_apex happens at
+            // emit time (arch.<arch>.src); consuming the arch struct
+            // here would collapse it to the variant's src and lose
+            // the per-arch file choice.
+            continue
+        }
         let rawv: Value = m.take_prop(key)
         if rawv is .Struct(fields) {
             apply_conditional(mut m, key.clone(), move fields, v, c)
@@ -1944,31 +1963,117 @@ priv fn apply_defaults_for(modules: Vec<Module>, index: Map<str, u64>, move m_in
 // ---------------------------------------------------------------------
 // Variants + dependency resolution
 
+/// Soong cc factory defaults by (effective) kind: returns
+/// (support, default_multilib) where support is "host_and_device",
+/// "host" (HostSupported) or "device". Mirrors Soong factories:
+/// cc_library* / cc_test / cc_benchmark / cc_object / cc_genrule /
+/// cc_prebuilt_* are HostAndDeviceSupported (libraries, tests,
+/// benchmarks, objects and genrules MultilibBoth; binaries
+/// MultilibFirst via `newBinary`); `*_host*` kinds are HostSupported.
+/// Unknown cc_* kinds fall back to device-only (the pre-factory
+/// Slice heuristic for everything except library/cc_test).
+priv fn cc_factory(kind: str) -> (str, str) {
+    if kind.contains("_host") {
+        return ("host", "both")
+    }
+    if kind == "cc_binary" || kind == "cc_prebuilt_binary" {
+        return ("host_and_device", "first")
+    }
+    if kind == "cc_test" || kind == "cc_test_library" || kind == "cc_benchmark" || kind == "cc_object" || kind == "cc_genrule" {
+        return ("host_and_device", "both")
+    }
+    if kind.starts_with("cc_library") || kind.starts_with("cc_prebuilt") {
+        return ("host_and_device", "both")
+    }
+    ("device", "both")
+}
+
+/// Image variants for a device module (Soong `MutateImage`, simplified
+/// to Slice's prop names). `*_available` props add their image AND
+/// keep core; specific/install-only props (soc/device/product
+/// specific, ramdisk/vendor_ramdisk/recovery) yield only their image
+/// (core dropped). Deviation: non-cc kinds never reach here (they
+/// keep the single plain variant regardless of partition props), so
+/// install-only non-cc modules keep a core/common instance where
+/// Soong would have only the install image variant. "" in the result
+/// is the core image; ramdisk/vendor_ramdisk/recovery are restricted
+/// to the primary arch by the caller.
+priv fn image_list_for(m: Module) -> Vec<str> {
+    let vendor_avail: bool = m.bool_prop("vendor_available", false) || m.bool_prop("odm_available", false)
+    let product_avail: bool = m.bool_prop("product_available", false)
+    let ramdisk_avail: bool = m.bool_prop("ramdisk_available", false)
+    let vendor_ramdisk_avail: bool = m.bool_prop("vendor_ramdisk_available", false)
+    let recovery_avail: bool = m.bool_prop("recovery_available", false)
+    let any_avail: bool = vendor_avail || product_avail || ramdisk_avail || vendor_ramdisk_avail || recovery_avail
+    let vendor_only: bool = m.bool_prop("soc_specific", false) || m.bool_prop("device_specific", false)
+    let product_only: bool = m.bool_prop("product_specific", false)
+    let ramdisk_only: bool = m.bool_prop("ramdisk", false)
+    let vendor_ramdisk_only: bool = m.bool_prop("vendor_ramdisk", false)
+    let recovery_only: bool = m.bool_prop("recovery", false)
+    let any_only: bool = vendor_only || product_only || ramdisk_only || vendor_ramdisk_only || recovery_only
+    let out: Vec<str> = []
+    if any_avail || !any_only {
+        out.push("")
+    }
+    if vendor_avail || vendor_only {
+        out.push("vendor")
+    }
+    if product_avail || product_only {
+        out.push("product")
+    }
+    if ramdisk_avail || ramdisk_only {
+        out.push("ramdisk")
+    }
+    if vendor_ramdisk_avail || vendor_ramdisk_only {
+        out.push("vendor_ramdisk")
+    }
+    if recovery_avail || recovery_only {
+        out.push("recovery")
+    }
+    if out.len() == 0u64 {
+        out.push("")
+    }
+    out
+}
+
+/// True when a variant may carry the `sdk` split: Android device
+/// variant, core image, and (by construction of `Config.variants`)
+/// never a native-bridge target, which Slice does not emit as a
+/// plain device variant.
+priv fn can_use_sdk(v: Variant) -> bool {
+    v.os == "android" && v.image.len() == 0u64 && !v.sdk
+}
+
 /// Variants for a module (defaults already merged into `m`).
-/// `compile_multilib` filtering applies only when the prop is
-/// present (top-level, or nested `target.android.compile_multilib`
-/// which wins when both are set); Soong factory defaults per kind
-/// are deliberately not applied, to avoid changing long-tested
-/// expansion. Values: both/common/absent/unknown = all device
-/// arches, first = primary arch only, 32/64 = that bitness only,
-/// prefer32 = 32-bit arches (primary when none exist),
-/// first_prefer32 = 32-bit arches plus primary. `common` keeps all
-/// device arches here: Slice has no arch-less cc variant, so it
-/// cannot mean Soong's single common variant for cc kinds. The
-/// host variant is unaffected: `target.host.compile_multilib` is
-/// read only through the same helper and, with a single host
-/// variant, is a no-op. An explicit `host_supported: false`
-/// suppresses the host variant for every kind; `true` forces it;
-/// absent keeps the old heuristic (library/cc_test get host).
+/// `compile_multilib` filtering applies when the prop is present
+/// (top-level, or nested `target.android.compile_multilib` which
+/// wins when both are set); when absent, the cc factory default
+/// applies (binary/prebuilt-binary = first, other cc kinds with a
+/// factory entry = both; rust/apex keep all device arches).
+/// Values: both/common/absent/unknown = all device arches, first =
+/// primary arch only, 32/64 = that bitness only, prefer32 = 32-bit
+/// arches (primary when none exist), first_prefer32 = 32-bit arches
+/// plus primary. `common` keeps all device arches here: Slice has
+/// no arch-less cc variant, so it cannot mean Soong's single common
+/// variant for cc kinds. Explicit `host_supported` /
+/// `device_supported` / `host_cross_supported` props override the
+/// factory support; absent, the factory decides (HostAndDevice
+/// kinds get host variants, HostSupported kinds device none).
 /// `device_supported: false` + `host_supported: false` yields zero
-/// variants (the instance is dropped by the caller loop).
-priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Variant) -> Vec<Variant> {
+/// variants (the instance is dropped by the caller loop). Device
+/// variants are then multiplied by image (see `image_list_for`) and,
+/// for cc modules setting `sdk_version`, by the sdk split (platform
+/// copy first, sdk copy second; the caller clears `sdk_version` on
+/// the platform copy).
+priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Variant, registry: Map<str, ConfigType>) -> Vec<Variant> {
     let out: Vec<Variant> = []
-    if m.kind.contains("_host") {
+    let etf_kind: str = effective_module_kind(m.kind.clone(), registry)
+    let is_cc: bool = is_cc_kind(etf_kind.clone())
+    if m.kind.contains("_host") && m.bool_prop("host_supported", true) && explicit_bool_prop(m, "device_supported").is_none() {
         out.push(hostv.clone())
         return out
     }
-    if !is_cc_kind(m.kind) && !m.kind.starts_with("rust_") && m.kind != "apex" && m.kind != "apex_test" && m.kind != "apex_vndk" {
+    if !is_cc && !etf_kind.starts_with("rust_") && etf_kind != "apex" && etf_kind != "apex_test" && etf_kind != "apex_vndk" && etf_kind != "prebuilt_apex" {
         out.push(Variant { os: "", arch: "" })
         return out
     }
@@ -1977,22 +2082,46 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
         return out
     }
     let host_supported: Option<bool> = explicit_bool_prop(m, "host_supported")
-    let device_off: bool = false
-    match explicit_bool_prop(m, "device_supported") {
-        .Some(b) => {
-            device_off = !b
-        },
-        .None => (),
+    let device_supported: Option<bool> = explicit_bool_prop(m, "device_supported")
+    let host_cross_supported: Option<bool> = explicit_bool_prop(m, "host_cross_supported")
+    let factory: (str, str) = if is_cc {
+        cc_factory(etf_kind.clone())
+    } else if etf_kind.starts_with("rust_") || etf_kind == "apex" || etf_kind == "apex_test" || etf_kind == "apex_vndk" || etf_kind == "prebuilt_apex" {
+        // Pre-factory heuristic, preserved for non-cc arch kinds.
+        let sup: str = if etf_kind.contains("library") || etf_kind == "cc_test" { "host_and_device" } else { "device" }
+        (sup, "")
+    } else {
+        ("device", "both")
     }
-    if device_off {
-        let host_off: bool = false
-        match host_supported {
-            .Some(b) => {
-                host_off = !b
-            },
-            .None => (),
-        }
-        if !host_off {
+    let want_host: bool = false
+    match host_supported {
+        .Some(b) => {
+            want_host = b
+        },
+        .None => {
+            want_host = factory.0 == "host_and_device" || factory.0 == "host"
+        },
+    }
+    let want_device: bool = false
+    match device_supported {
+        .Some(b) => {
+            want_device = b
+        },
+        .None => {
+            want_device = factory.0 != "host"
+        },
+    }
+    let want_cross: bool = false
+    match host_cross_supported {
+        .Some(b) => {
+            want_cross = b
+        },
+        .None => {
+            want_cross = want_host
+        },
+    }
+    if !want_device {
+        if want_host {
             out.push(hostv.clone())
         }
         return out
@@ -2014,7 +2143,12 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
         }
     }
     let mode: str = compile_multilib_for(m, "android")
+    if mode.len() == 0u64 {
+        mode = factory.1.clone()
+    }
     let dev_count: u64 = devs.len()
+    let images: Vec<str> = if is_cc { image_list_for(m) } else { [""] }
+    let sdk_version: str = if is_cc { m.str_prop("sdk_version", "") } else { "" }
     for v in devs {
         let keep: bool = true
         if mode == "first" {
@@ -2033,20 +2167,37 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
             keep = arch_is32(v.arch.clone()) || v.arch == primary_arch
         }
         if keep {
-            out.push(v.clone())
+            for img in images {
+                let restricted: bool = img == "ramdisk" || img == "vendor_ramdisk" || img == "recovery"
+                if restricted && v.arch != primary_arch {
+                    continue
+                }
+                let base_v: Variant = Variant { os: v.os.clone(), arch: v.arch.clone(), image: img.clone(), sdk: false }
+                out.push(base_v.clone())
+                if sdk_version.len() > 0u64 && can_use_sdk(base_v) {
+                    out.push(Variant { os: base_v.os.clone(), arch: base_v.arch.clone(), image: base_v.image.clone(), sdk: true })
+                }
+            }
         }
     }
-    let want_host: bool = false
-    match host_supported {
-        .Some(b) => {
-            want_host = b
-        },
-        .None => {
-            want_host = m.kind.contains("library") || m.kind == "cc_test"
-        },
-    }
     if want_host {
-        out.push(hostv.clone())
+        let saw_hostv: bool = false
+        for hv in all_variants {
+            if hv.os == c.target_os {
+                continue
+            }
+            let is_cross: bool = hv.os != c.host_os
+            if is_cross && !want_cross {
+                continue
+            }
+            if hv.os == hostv.os && hv.arch == hostv.arch {
+                saw_hostv = true
+            }
+            out.push(Variant { os: hv.os.clone(), arch: hv.arch.clone(), image: "", sdk: false })
+        }
+        if !saw_hostv {
+            out.push(hostv.clone())
+        }
     }
     // Fallback only when no device variants are configured at all;
     // a multilib filter that empties the device list legitimately
@@ -2058,7 +2209,27 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
 }
 
 pub fn instance_key(v: Variant, name: str) -> str from {} {
-    "${v.os}/${v.arch}:$name"
+    let key: str = "${v.os}/${v.arch}:$name"
+    // Image/SDK axes append a suffix only when non-default, so the
+    // historical `os/arch:name` form is unchanged for core/platform
+    // variants: `android/arm64:libx#vendor`, `...#sdk`,
+    // `...#vendor+sdk`. Families' `variant_key`/`gen_dir` should mirror
+    // this (same ordering) so image/sdk instances get distinct dirs.
+    let suffix: str = ""
+    if v.image.len() > 0u64 {
+        suffix = v.image.clone()
+    }
+    if v.sdk {
+        if suffix.len() > 0u64 {
+            suffix = "$suffix+sdk"
+        } else {
+            suffix = "sdk"
+        }
+    }
+    if suffix.len() > 0u64 {
+        return "$key#$suffix"
+    }
+    key
 }
 
 /// Properties whose bare string entries are module dependencies:
@@ -2492,6 +2663,141 @@ priv fn resolve_override_module(raw: Vec<Module>, index: Map<str, u64>, registry
     }
 }
 
+/// Namespace definitions from `soong_namespace` modules: dir ->
+/// `imports` list (the module's synthesized name is its dir). A
+/// namespace defined in a directory covers that directory and its
+/// subdirectories until a nested `soong_namespace` takes over.
+priv fn build_namespace_defs(raw: Vec<Module>) -> Map<str, Vec<str>> {
+    let defs: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for m in raw {
+        if m.kind == "soong_namespace" {
+            let dir: str = if m.dir.len() > 0u64 { m.dir.clone() } else { m.name.clone() }
+            defs.insert(dir, m.list_prop("imports"))
+        }
+    }
+    defs
+}
+
+/// The namespace containing `dir`: the nearest ancestor (including
+/// `dir` itself) with a `soong_namespace`, or "" (global).
+priv fn namespace_for_dir(dir: str, defs: Map<str, Vec<str>>) -> str {
+    let cur: str = dir.clone()
+    loop {
+        if defs.lookup(cur.clone()) is .Some(_) {
+            return cur.clone()
+        }
+        if cur.len() == 0u64 {
+            return ""
+        }
+        let slash: i64 = -1i64
+        let i: u64 = 0u64
+        while i < cur.len() {
+            if cur.byte(i) == '/' {
+                slash = i.to_i64()
+            }
+            i += 1
+        }
+        if slash < 0i64 {
+            cur = ""
+        } else {
+            cur = cur[0..slash.to_u64()].clone()
+        }
+    }
+}
+
+/// Depender namespace search order for bare-name resolution: own
+/// namespace, then imported namespaces (breadth-first through their
+/// own imports), then the global namespace.
+priv fn ns_search_order(ns: str, defs: Map<str, Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = [ns.clone()]
+    let i: u64 = 0u64
+    while i < out.len() {
+        let cur: str = out[i].clone()
+        match defs.get_cloned(cur) {
+            .Some(imports) => {
+                for imp in imports {
+                    if !out.contains(imp.clone()) {
+                        out.push(imp.clone())
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    if !out.contains("") {
+        out.push("")
+    }
+    out
+}
+
+/// Package (`package` module) default visibilities: dir -> the
+/// `default_visibility` list, present only when non-empty so the
+/// nearest-ancestor walk inherits like Soong.
+priv fn build_package_defs(raw: Vec<Module>) -> Map<str, Vec<str>> {
+    let defs: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for m in raw {
+        if m.kind == "package" {
+            let vis: Vec<str> = m.list_prop("default_visibility")
+            if vis.len() > 0u64 {
+                let dir: str = if m.dir.len() > 0u64 { m.dir.clone() } else { m.name.clone() }
+                defs.insert(dir, vis)
+            }
+        }
+    }
+    defs
+}
+
+/// One visibility entry vs the depender's package dir. Simplified
+/// Soong rules: public/legacy_public allow anyone, private (and
+/// `__pkg__`) only the target's own package, `__subpackages__` the
+/// entry package and below, other `//pkg` entries that package and
+/// below. Partition (vendor/product/...) visibility is not modeled:
+/// any partition may use a visible module (documented simplification).
+priv fn vis_entry_allows(entry: str, target_dir: str, from_dir: str) -> bool {
+    if entry == "public" || entry == "//visibility:public" || entry.contains("legacy_public") {
+        return true
+    }
+    if entry == "private" || entry == "//visibility:private" {
+        return from_dir == target_dir
+    }
+    let pkg: str = ""
+    if entry.starts_with(":") {
+        pkg = target_dir.clone()
+    } else if entry.starts_with("//") {
+        let rest: str = entry[2..entry.len()].clone()
+        let ci: u64 = colon_index(rest)
+        pkg = if ci < rest.len() { rest[0..ci].clone() } else { rest.clone() }
+    } else {
+        pkg = entry.clone()
+    }
+    if entry.contains("__pkg__") {
+        return from_dir == pkg
+    }
+    from_dir == pkg || pkg.len() == 0u64 || from_dir.starts_with("$pkg/")
+}
+
+priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Vec<str>>) -> bool {
+    let entries: Vec<str> = target.module.list_prop("visibility")
+    if entries.len() == 0u64 {
+        match pkg_defs.get_cloned(namespace_for_dir(target.module.dir.clone(), pkg_defs)) {
+            .Some(def) => {
+                entries = def
+            },
+            .None => (),
+        }
+    }
+    if entries.len() == 0u64 {
+        return true
+    }
+    for e in entries {
+        if vis_entry_allows(e.clone(), target.module.dir.clone(), from_dir.clone()) {
+            return true
+        }
+    }
+    false
+}
+
 /// Resolves the whole tree: defaults, variants, deps, order, closure.
 pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all: bool) -> Graph needs { std.tasks.Tasks } fails { Fault } {
     // Soong's platform_tools_version singleton always exists; synthesize
@@ -2524,6 +2830,8 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             from_mk: false,
         })
     }
+    let ns_defs: Map<str, Vec<str>> = build_namespace_defs(raw)
+    let pkg_defs: Map<str, Vec<str>> = build_package_defs(raw)
     let index: Map<str, u64> = Map.with_capacity(raw.len())
     let early_warnings: Vec<str> = []
     let dup_seen: Map<str, bool> = Map.new<str, bool>()
@@ -2537,7 +2845,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 // same-kind duplicates are an error unless lenient
                 // (partial trees collide across packages). The first
                 // definition wins name resolution either way.
-                if raw[existing].kind == raw[i].kind {
+                if raw[existing].kind == raw[i].kind && namespace_for_dir(raw[existing].dir.clone(), ns_defs) == namespace_for_dir(raw[i].dir.clone(), ns_defs) {
                     // Identical redefinitions (e.g. the same
                     // soong_config_module_type registered from
                     // several bionic packages) dedupe silently
@@ -2628,12 +2936,22 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         }
         let base_pair: (Module, u64) = apply_defaults_for(raw, index, move raw_m, 0u64, mut warnings, mut warning_seen, mut defaults_cache)?
         let base: Module = base_pair.0
-        let vs: Vec<Variant> = variants_for(base, c, all_variants, hostv)
+        let vs: Vec<Variant> = variants_for(base, c, all_variants, hostv, registry)
+        let has_sdk_split: bool = false
+        for vv in vs {
+            if vv.sdk {
+                has_sdk_split = true
+            }
+        }
         if vs.len() == 1u64 {
             let v0: Variant = vs[0].clone()
             let base_name: str = base.name.clone()
+            let inst_ns: str = namespace_for_dir(base.dir.clone(), ns_defs)
             let inst_m: Module = base
             apply_conditionals(mut inst_m, v0.clone(), c, registry)?
+            if has_sdk_split && !v0.sdk {
+                let _gone: Value = inst_m.take_prop("sdk_version")
+            }
             if !inst_m.bool_prop("enabled", true) {
                 continue
             }
@@ -2641,6 +2959,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 module: move inst_m,
                 variant: v0,
                 base: base_name,
+                ns: inst_ns,
             })
             continue
         }
@@ -2656,7 +2975,14 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             } else {
                 base.clone()
             }
+            let inst_ns: str = namespace_for_dir(inst_m.dir.clone(), ns_defs)
+            let is_sdk: bool = v.sdk
             apply_conditionals(mut inst_m, v, c, registry)?
+            if has_sdk_split && !is_sdk {
+                // Platform copy of an sdk_version module: clear the
+                // prop (Soong `SetSdkVersion(nil)` in the sdk mutator).
+                let _gone2: Value = inst_m.take_prop("sdk_version")
+            }
             if !inst_m.bool_prop("enabled", true) {
                 vi += 1
                 continue
@@ -2665,6 +2991,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 module: move inst_m,
                 variant: move v,
                 base: base_name,
+                ns: inst_ns,
             })
             vi += 1
         }
@@ -2694,6 +3021,31 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             },
         }
         j += 1
+    }
+
+    // Namespace-keyed map: (namespace, variant, name) -> instance, built
+    // only when the tree defines a soong_namespace (the common case
+    // keeps the bare by_key map above as the sole index). Bare-name
+    // candidates stay in by_key/by_name for the legacy fallback.
+    let by_key_ns: Map<str, u64> = Map.new<str, u64>()
+    if ns_defs.len() > 0u64 {
+        let jn: u64 = 0
+        while jn < instances.len() {
+            let nkey: str = "${instances[jn].ns}\u{1}${instance_key(instances[jn].variant, instances[jn].base)}"
+            match by_key_ns.lookup(nkey.clone()) {
+                .Some(existingn) => {
+                    let exist_ccn: bool = instances[existingn].module.kind.starts_with("cc_")
+                    let new_ccn: bool = instances[jn].module.kind.starts_with("cc_")
+                    if new_ccn && !exist_ccn {
+                        by_key_ns.insert(move nkey, jn)
+                    }
+                },
+                .None => {
+                    by_key_ns.insert(move nkey, jn)
+                },
+            }
+            jn += 1
+        }
     }
 
     // Fully-qualified //dir:name refs (P0-8): build a second key map
@@ -2757,7 +3109,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     } else {
         capped_width
     }
-    let chunks: Vec<DepChunk> = std.tasks.for_n_bounded(num_chunks, max_conc, { ci => resolve_dep_chunk(instances, by_key, by_fullname, known, c, hostv, ci * chunk_size, if (ci + 1u64) * chunk_size < instances.len() { (ci + 1u64) * chunk_size } else { instances.len() }) })
+    let chunks: Vec<DepChunk> = std.tasks.for_n_bounded(num_chunks, max_conc, { ci => resolve_dep_chunk(instances, by_key, by_key_ns, by_fullname, ns_defs, known, c, hostv, ci * chunk_size, if (ci + 1u64) * chunk_size < instances.len() { (ci + 1u64) * chunk_size } else { instances.len() }) })
     let deps: Vec<Vec<u64>> = Vec.with_capacity(instances.len())
     let extern_libs: Vec<str> = []
     let extern_seen: Map<str, bool> = Map.new<str, bool>()
@@ -2790,7 +3142,37 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             }
         }
     }
+    // Visibility pass over resolved edges: strict builds fail on a
+    // dep the target's visibility (module prop, else nearest package
+    // default_visibility, else public) does not allow from the
+    // depender's package; lenient builds drop the edge with a warning.
+    {
+        let di: u64 = 0u64
+        while di < deps.len() && di < instances.len() {
+            let kept_edges: Vec<u64> = []
+            let dropped: bool = false
+            for dj in deps[di] {
+                if dj == di || visibility_allows(instances[dj], instances[di].module.dir.clone(), pkg_defs) {
+                    kept_edges.push(dj.clone())
+                } else if c.lenient {
+                    dropped = true
+                    let vmsg: str = "module ${instances[di].base} depends on ${instances[dj].base} which is not visible from ${instances[di].module.dir} (dropped)"
+                    if !dep_warning_seen.contains(vmsg) {
+                        dep_warning_seen.insert(vmsg.clone(), true)
+                        warnings.push(vmsg)
+                    }
+                } else {
+                    fail Fault { msg: "module ${instances[di].base} depends on ${instances[dj].base} which is not visible from ${instances[di].module.dir}" }
+                }
+            }
+            if dropped {
+                deps[di] = kept_edges
+            }
+            di += 1
+        }
+    }
     by_key = Map.new<str, u64>()
+    by_key_ns = Map.new<str, u64>()
     by_fullname = Map.new<str, u64>()
     known = Map.new<str, bool>()
     all_variants.clear()
@@ -2874,7 +3256,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     }
 }
 
-priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_fullname: Map<str, u64>, known: Map<str, bool>, c: Config, hostv: Variant, start: u64, end: u64) -> DepChunk {
+priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_fullname: Map<str, u64>, ns_defs: Map<str, Vec<str>>, known: Map<str, bool>, c: Config, hostv: Variant, start: u64, end: u64) -> DepChunk {
     let out_deps: Vec<Vec<u64>> = Vec.with_capacity(end - start)
     let out_externs: Vec<str> = []
     let out_warnings: Vec<str> = []
@@ -2890,7 +3272,8 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_fu
             if dname == instances[k].base {
                 continue
             }
-            let hit: Option<u64> = resolve_dep(by_key, by_fullname, instances[k].variant, dname, hostv)
+            let search_ns: Vec<str> = ns_search_order(instances[k].ns.clone(), ns_defs)
+            let hit: Option<u64> = resolve_dep(by_key, by_key_ns, by_fullname, instances[k].variant, search_ns, dname, hostv)
             match hit {
                 .Some(t) => {
                     if !edges.contains(t) {
@@ -2924,29 +3307,52 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_fu
     DepChunk { deps: move out_deps, externs: move out_externs, warnings: move out_warnings, err: move out_err, unknowns: move out_unknowns }
 }
 
-priv fn resolve_dep(by_key: Map<str, u64>, by_fullname: Map<str, u64>, from: Variant, name: str, hostv: Variant) -> Option<u64> {
+priv fn resolve_dep(by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_fullname: Map<str, u64>, from: Variant, search_ns: Vec<str>, name: str, hostv: Variant) -> Option<u64> {
     if name.starts_with("//") {
-        return lookup_priority(by_fullname, from, name, hostv)
+        return lookup_priority(by_fullname, "", from, name, hostv)
     }
-    lookup_priority(by_key, from, name, hostv)
+    // Namespace search order first (own -> imports -> root), then the
+    // legacy bare-name map, which keeps resolution identical on trees
+    // without namespaces and for modules outside every namespace.
+    for ns in search_ns {
+        let prefix: str = "$ns\u{1}"
+        match lookup_priority(by_key_ns, prefix, from, name, hostv) {
+            .Some(hit) => return .Some(hit),
+            .None => (),
+        }
+    }
+    lookup_priority(by_key, "", from, name, hostv)
 }
 
-/// Strict variant priority: exact variant, then the plain
-/// (arch-less) variant, then the host variant. There is no
-/// any-variant fallback: a dep that exists only for another device
-/// arch is unresolved here (strict mode errors / lenient mode
+/// Strict variant priority within one key space (`prefix` is "" for
+/// the bare/fullname maps, "<ns>\u{1}" for the namespace map):
+/// exact variant (os/arch/image/sdk all equal), then same sdk flag
+/// with core image, then same image with platform sdk, then
+/// same os/arch core+platform, then the plain (arch-less) variant
+/// (same-sdk first), then the host variant (same-sdk first). There
+/// is no any-variant fallback: a dep that exists only for another
+/// device arch is unresolved here (strict mode errors / lenient mode
 /// warns via the caller's deferred-unknowns path).
-priv fn lookup_priority(by_key: Map<str, u64>, from: Variant, name: str, hostv: Variant) -> Option<u64> {
-    let exact: str = instance_key(from, name)
-    if by_key.lookup(exact) is .Some(v) {
-        return .Some(v)
-    }
-    let plain: str = instance_key(Variant { os: "", arch: "" }, name)
-    if by_key.lookup(plain) is .Some(v) {
-        return .Some(v)
-    }
-    if by_key.lookup(instance_key(hostv, name)) is .Some(v) {
-        return .Some(v)
+/// CONTRACT for families' `find_inst` (another agent): Variant
+/// equality now includes `image` and `sdk`; mirror this priority
+/// (exact > same-sdk core image > same-image platform > core >
+/// common > host) instead of os/arch-only matching.
+priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name: str, hostv: Variant) -> Option<u64> {
+    let tries: Vec<Variant> = [
+        from.clone(),
+        Variant { os: from.os.clone(), arch: from.arch.clone(), image: "", sdk: from.sdk },
+        Variant { os: from.os.clone(), arch: from.arch.clone(), image: from.image.clone(), sdk: false },
+        Variant { os: from.os.clone(), arch: from.arch.clone(), image: "", sdk: false },
+        Variant { os: "", arch: "", image: "", sdk: from.sdk },
+        Variant { os: "", arch: "", image: "", sdk: false },
+        Variant { os: hostv.os.clone(), arch: hostv.arch.clone(), image: "", sdk: from.sdk },
+        Variant { os: hostv.os.clone(), arch: hostv.arch.clone(), image: "", sdk: false },
+    ]
+    for tv in tries {
+        let key: str = "$prefix${instance_key(tv, name)}"
+        if by_key.lookup(key) is .Some(v) {
+            return .Some(v)
+        }
     }
     .None
 }
