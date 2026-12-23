@@ -1,0 +1,29 @@
+// A tiny tree exercising AIDL handling: an aidl_library with a
+// stripped import prefix, a second aidl_library depending on it, and
+// a java_library carrying .aidl/.proto/.logtags sources alongside
+// plain Java. Generation-only fixture (the aidl/proto/logtags tools
+// need not exist to generate the manifest):
+//   ../../slice --top .   (from this dir: slice --top .)
+
+aidl_library {
+    name: "bar",
+    srcs: ["x/y/Bar.aidl"],
+    strip_import_prefix: "x",
+}
+
+aidl_library {
+    name: "foo",
+    srcs: ["com/example/IFoo.aidl"],
+    deps: [":bar"],
+}
+
+java_library {
+    name: "javlib",
+    srcs: [
+        "src/com/example/Main.java",
+        "src/com/example/IBarUser.aidl",
+        "src/com/example/data.proto",
+        "src/com/example/events.logtags",
+    ],
+    libs: ["foo"],
+}

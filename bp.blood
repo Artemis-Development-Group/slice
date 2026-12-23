@@ -9,6 +9,22 @@ namespace slice
 /// against the same literal.
 pub const UNSET_SENTINEL: str = "\u{1}slice-unset"
 
+/// Sentinel encoding for a variable reference embedded in a string
+/// by `+` concatenation (`"echo " + v` where `v` is not a defined
+/// variable). A bare `Value.Var` cannot represent `"echo " + v` as
+/// one string, and flattening it to the plain text `"echo v"` would
+/// make it indistinguishable from the literal `"echo v"` — the bug
+/// where `any @v` rewrote literals. So `add_values` encodes the
+/// reference as `\u{2}var:<name>\u{3}` inside the concatenated
+/// string: `substitute_ident_typed` (graph.blood) replaces exactly
+/// these segments for a matching binding, and leftover segments
+/// lower back to the bare name. A genuine literal containing these
+/// control bytes would be misread, but literals cannot contain
+/// `\u{2}`/`\u{3}` unless written with explicit escapes, and the
+/// `\u{2}var:` prefix makes collisions vanishingly unlikely.
+pub const VAR_REF_PREFIX: str = "\u{2}var:"
+pub const VAR_REF_END: str = "\u{3}"
+
 pub struct BpParser {
     /// Borrowed view of the caller's source bytes. The parser never
     /// outlives the buffer it was handed (`parse_bp`/`parse_json`
@@ -578,6 +594,15 @@ pub fn BpParser.validate_select(p: BpParser, cond_text: str, case_fields: Vec<Pr
                 }
                 y += 1
             }
+            // A binding that shadows a variable defined in this file
+            // is an upstream error: references would resolve to the
+            // file variable at parse time and never see the binding.
+            // Inherited names are exempt (they are not defined here;
+            // the inherited value wins silently, as before).
+            if !str_list_contains(p.inherited_names, binds[x].clone())
+                && p.vars.get_cloned(binds[x].clone()).is_some() {
+                fail p.fault("select binding `${binds[x]}` shadows variable defined in this file")
+            }
             x += 1
         }
         ci += 1
@@ -766,7 +791,11 @@ pub fn add_maybe_select(move a: Value, move b: Value) -> Value {
 /// Mismatched concrete types keep Slice's forgiving right-wins rule
 /// (upstream errors; this signature is infallible by design).
 /// Operands are consumed: lists/structs move into the merge instead
-/// of being cloned first.
+/// of being cloned first. A `Var` concatenated with a string (or
+/// another `Var`) becomes a `Str` carrying a `VAR_REF_` sentinel
+/// segment (see the constants above) so a later `any @name`
+/// substitution can still find the reference; `Var` with any other
+/// type keeps the right-wins rule above.
 pub fn add_values(move a: Value, move b: Value) -> Value {
     if value_is_unset(a) {
         return b
@@ -790,6 +819,14 @@ pub fn add_values(move a: Value, move b: Value) -> Value {
         .Str(x) => {
             match b {
                 .Str(y) => .Str("$x$y"),
+                .Var(y) => .Str(join_strs([x.clone(), VAR_REF_PREFIX.clone(), y.clone(), VAR_REF_END.clone()], "")),
+                _ => b,
+            }
+        },
+        .Var(x) => {
+            match b {
+                .Str(y) => .Str(join_strs([VAR_REF_PREFIX.clone(), x.clone(), VAR_REF_END.clone(), y.clone()], "")),
+                .Var(y) => .Str(join_strs([VAR_REF_PREFIX.clone(), x.clone(), VAR_REF_END.clone(), VAR_REF_PREFIX.clone(), y.clone(), VAR_REF_END.clone()], "")),
                 _ => b,
             }
         },
@@ -813,9 +850,13 @@ pub fn add_values(move a: Value, move b: Value) -> Value {
 }
 
 /// Parses one primary value: string, bool, int, list or struct.
-/// Bare identifiers are variable references when one is in scope
-/// (otherwise read as strings — Blueprint rejects those, but being
-/// forgiving keeps Slice useful on trees with defaults quirks).
+/// Bare identifiers are variable references: a defined variable is
+/// inlined (its cloned value), while an undefined identifier —
+/// typically an `any @name` select binding, which is in no parser
+/// scope — becomes `.Var(name)`, NOT a string literal, so select
+/// substitution can tell references from literals. Leftover `Var`s
+/// lower to their name at resolution time (Blueprint rejects
+/// undefined variables; Slice stays forgiving).
 pub fn BpParser.read_primary(mut p: BpParser) -> Value fails { Fault } {
     p.skip_trivia()
     let c: u8 = p.peek()
@@ -879,7 +920,7 @@ pub fn BpParser.read_primary(mut p: BpParser) -> Value fails { Fault } {
                 }
                 return v
             },
-            .None => return .Str(word),
+            .None => return .Var(word),
         }
     }
     fail p.fault("expected a value")
@@ -935,13 +976,14 @@ pub fn BpParser.read_props_until(mut p: BpParser, paren: bool) -> Vec<Prop> fail
                 }
                 let elem: Value = p.read_value()?
                 p.skip_trivia()
-                if elem is .Str(s) && s == "any" && p.peek() == '@' {
+                if elem is .Var(s) && s == "any" && p.peek() == '@' {
                     p.bump_quiet()
                     let bind: str = p.read_ident()?
                     parts.push("any @$bind")
                 } else {
                     match elem {
                         .Str(s) => parts.push(s.clone()),
+                        .Var(s) => parts.push(s.clone()),
                         _ => parts.push(elem.render()),
                     }
                 }
@@ -1020,11 +1062,23 @@ pub fn BpParser.read_assignment(mut p: BpParser, name: str) fails { Fault } {
         }
     } else {
         if str_list_contains(p.inherited_names, name) {
-            fail p.fault("variable `$name` already set in inherited scope")
-        }
-        match p.vars.get_cloned(name) {
-            .Some(_) => fail p.fault("variable `$name` already set, previous assignment at top level"),
-            .None => p.vars.insert(name.clone(), value),
+            // Shadowing an inherited variable locally is legal in
+            // real trees (e.g. per-directory `subdirs = [...]` lists
+            // redefined in every subdirectory): the local assignment
+            // replaces the inherited binding for this subtree.
+            let kept_names: Vec<str> = []
+            for n in p.inherited_names {
+                if n != name {
+                    kept_names.push(n.clone())
+                }
+            }
+            p.inherited_names = move kept_names
+            p.vars.insert(name.clone(), value)
+        } else {
+            match p.vars.get_cloned(name) {
+                .Some(_) => fail p.fault("variable `$name` already set, previous assignment at top level"),
+                .None => p.vars.insert(name.clone(), value),
+            }
         }
     }
     p.skip_trivia()

@@ -88,7 +88,11 @@ pub fn fingerprint_text(c: Config, bp: Vec<FileHash>, mk: Vec<FileHash>, glob_ha
     bytes_to_str(b)
 }
 
-pub const SLICE_VERSION_NUM: u64 = 10
+/// Bumped when generator output changes (the fingerprint does not
+/// hash Slice's own code). v11: bare identifiers parse as
+/// `Value.Var`, not `.Str`, so old parse caches (which stored them
+/// as quoted literals) must not be reused.
+pub const SLICE_VERSION_NUM: u64 = 13
 
 @overflow(wrap)
 priv fn hash_file_list(files: Vec<FileHash>) -> u64 {
@@ -128,6 +132,7 @@ priv fn render_estimate(modules: Vec<Module>) -> u64 {
 priv fn value_render_estimate(v: Value) -> u64 {
     match v {
         .Str(s) => s.len() + 2u64,
+        .Var(s) => s.len(),
         .Bool(_) => 5u64,
         .Int(_) => 20u64,
         .List(items) => {
@@ -171,6 +176,8 @@ priv fn push_rendered_value(mut b: std.bytes.Bytes, v: Value) {
             }
             b.push_byte('"')
         },
+        // Identical to `Value.render`: a `Var` is a bare identifier.
+        .Var(s) => b.push_str(s),
         .Bool(t) => {
             if t {
                 b.push_str("true")

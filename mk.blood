@@ -169,11 +169,18 @@ pub fn MkState.fault(mk: MkState, what: str) -> Fault {
 }
 
 /// Evaluates one `Android.mk` file (named `path`, in directory `dir`)
-/// on top of the running state `mk` (usually fresh from `MkState.new`;
-/// a fresh state per discovered file keeps `LOCAL_*` from leaking
-/// between unrelated files, matching how Kati keeps one namespace —
-/// Slice resets per file because `Android.mk` authors expect
-/// `LOCAL_PATH := $(call my-dir)` at the top of every file).
+/// on top of the running state `mk`. The driver shares ONE state
+/// across all discovered files, evaluated parent-directory-first
+/// (see `load_modules` in `main.blood`), so globals and helpers
+/// (`define` templates, plain variables) defined by a parent file
+/// are visible to descendants — matching Kati's single namespace.
+/// `LOCAL_*` variables are reset only at module boundaries, via the
+/// files' own `include $(CLEAR_VARS)` (existing `mk_clear_vars`
+/// semantics); `LOCAL_PATH` is re-set per file here (and preserved
+/// by `CLEAR_VARS`), so per-file paths stay correct under sharing.
+/// The return value contains only the modules/unsupported records
+/// added by THIS call (including nested fragment includes), so a
+/// shared state's cumulative lists never double-count.
 priv fn join_mk_continuations(move physical: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let cur: str = ""
@@ -210,6 +217,11 @@ pub fn eval_mk(mut mk: MkState, text: str, path: str, dir: str, needs_fs: bool) 
     mk.line = 0
     mk.fs_enabled = needs_fs
     mk_set_simple(mut mk.vars, "LOCAL_PATH", dir.clone())
+    // Snapshot entry lengths: on a shared state (driver evaluates
+    // every discovered file on one `MkState`) the return value must
+    // be only what this call added, not the cumulative lists.
+    let start_mods: u64 = mk.modules.len()
+    let start_uns: u64 = mk.unsupported.len()
     let lines: Vec<str> = text.lines()
     let cond_stack: Vec<bool> = []
     let active: bool = true
@@ -330,15 +342,25 @@ pub fn eval_mk(mut mk: MkState, text: str, path: str, dir: str, needs_fs: bool) 
             drain_pending(mut mk, needs_fs)?
             continue
         }
-        if line.starts_with("\t") {
+        if logical.starts_with("\t") {
             mk.unsupported.push("${mk.file}:${mk.line}: recipe lines are not supported natively")
             continue
         }
         eval_mk_statement(mut mk, trimmed)?
         drain_pending(mut mk, needs_fs)?
     }
-    let mods: Vec<Module> = mk.modules.clone()
-    let uns: Vec<str> = mk.unsupported.clone()
+    let mods: Vec<Module> = []
+    let mi: u64 = start_mods
+    while mi < mk.modules.len() {
+        mods.push(mk.modules[mi].clone())
+        mi += 1
+    }
+    let uns: Vec<str> = []
+    let ui: u64 = start_uns
+    while ui < mk.unsupported.len() {
+        uns.push(mk.unsupported[ui].clone())
+        ui += 1
+    }
     (mods, uns)
 }
 
@@ -471,6 +493,42 @@ priv fn note_unsupported(mut mk: MkState, what: str) {
     mk.unsupported.push("${mk.file}:${mk.line}: unsupported construct: $what")
 }
 
+/// The variable name of a target-specific assignment
+/// (`target: VAR := value`, `target: VAR = value`, `+=`/`?=` too),
+/// or `.None` for ordinary assignments and rule lines. The `:` and
+/// `=` are located outside `$(...)` nesting, so a computed target
+/// like `$(inc) : libs := ...` is recognized; a plain `VAR := v`
+/// line yields an empty name here and returns `.None`.
+priv fn target_specific_var(line: str) -> Option<str> {
+    match find_unquoted(line.clone(), ':') {
+        .Some(colon) => {
+            if trim(line[0..colon].clone()).len() == 0u64 {
+                return .None
+            }
+            let rest: str = trim(line[(colon + 1u64)..line.len()].clone())
+            match find_unquoted(rest.clone(), '=') {
+                .Some(eq) => {
+                    let name_end: u64 = eq
+                    if eq > 0u64 {
+                        let before: u8 = rest.byte(eq - 1)
+                        if before == ':' || before == '+' || before == '?' {
+                            name_end = eq - 1
+                        }
+                    }
+                    let varname: str = trim(rest[0..name_end].clone())
+                    if is_mk_name(varname.clone()) {
+                        .Some(varname)
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
 /// One assignment line, or a bare `$(...)` expansion statement.
 priv fn eval_mk_statement(mut mk: MkState, line: str) needs { std.sys.Fs } fails { Fault } {
     // `override`/`export`/`unexport` prefixes change assignment
@@ -485,6 +543,18 @@ priv fn eval_mk_statement(mut mk: MkState, line: str) needs { std.sys.Fs } fails
             note_unsupported(mut mk, "export directive is not evaluated natively")
             return
         }
+    }
+    // Target-specific assignment (`$(inc) : libs := ...`): recorded
+    // and skipped without applying the variable — target-scoped vars
+    // do not model into modules — but the rest of the file (including
+    // the module the surrounding lines build) still evaluates. The
+    // recipe lines that follow are recorded separately by the caller.
+    match target_specific_var(line.clone()) {
+        .Some(ts_var) => {
+            note_unsupported(mut mk, "target-specific assignment `$ts_var` is not evaluated natively")
+            return
+        },
+        .None => (),
     }
     // Assignment?
     let eq: Option<u64> = find_unquoted(line, '=')

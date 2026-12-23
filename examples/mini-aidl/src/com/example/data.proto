@@ -1,0 +1,7 @@
+syntax = "proto2";
+
+package com.example;
+
+message Data {
+    optional int32 value = 1;
+}

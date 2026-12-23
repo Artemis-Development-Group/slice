@@ -12,10 +12,19 @@ pub struct Fault {
     pub msg: str,
 }
 
-/// A Blueprint property value.
+/// A Blueprint property value. `Var` is a bare-identifier reference
+/// the parser could not resolve to a defined variable (an `any @name`
+/// select binding, or a forgiving-mode undefined name). Keeping it
+/// distinct from `Str` literals is load-bearing: `any @v`
+/// substitution must replace `Var("v")` but never the word `v` inside
+/// a string literal such as `"echo v"`. Leftover `Var`s (no binding
+/// matched) lower to `.Str(name)` during select resolution / the
+/// `eval_selects` pass in `graph.blood`; the read helpers below also
+/// treat a `Var` as its name, so pre-resolution reads stay forgiving.
 @derive(std.Show)
 pub enum Value {
     Str(str),
+    Var(str),
     Bool(bool),
     Int(i64),
     List(Vec<Value>),
@@ -65,10 +74,12 @@ priv fn prop_index(m: Module, key: str) -> Option<u64> {
 }
 
 /// The string at `key`, or `fallback` when absent or not a string.
+/// A leftover `.Var` reads as its name (its eventual lowered form).
 pub fn Module.str_prop(m: Module, key: str, fallback: str) -> str from {} {
     match prop_index(m, key) {
         .Some(i) => match m.props[i].value {
             .Str(s) => s.clone(),
+            .Var(s) => s.clone(),
             _ => fallback.clone(),
         },
         .None => fallback.clone(),
@@ -82,6 +93,7 @@ pub fn Module.str_view(m: Module, key: str) -> view str from { m } {
     match prop_index(m, key) {
         .Some(i) => match m.props[i].value {
             .Str(s) => s,
+            .Var(s) => s,
             _ => "",
         },
         .None => "",
@@ -98,12 +110,15 @@ pub fn Module.list_prop(m: Module, key: str) -> Vec<str> from {} {
                 for item in items {
                     if item is .Str(s) {
                         acc.push(s.clone())
+                    } else if item is .Var(s) {
+                        acc.push(s.clone())
                     }
                 }
                 acc
             },
             // A lone string (`srcs: "a.c"`) is a one-element list.
             .Str(s) => [s.clone()],
+            .Var(s) => [s.clone()],
             _ => out,
         },
         .None => out,
@@ -124,6 +139,8 @@ pub fn Module.for_each_str(m: Module, key: str, f: |str| -> ()) {
                 for item in items {
                     if item is .Str(s) {
                         f(s)
+                    } else if item is .Var(s) {
+                        f(s)
                     }
                 }
             },
@@ -141,6 +158,9 @@ pub fn Module.list_contains(m: Module, key: str, needle: str) -> bool {
             .List(items) => {
                 for item in items {
                     if item is .Str(s) && s == needle {
+                        return true
+                    }
+                    if item is .Var(s) && s == needle {
                         return true
                     }
                 }
@@ -258,14 +278,17 @@ pub fn Module.drop_prop(mut m: Module, key: str) {
 pub fn Value.str_or(v: Value, fallback: str) -> str from {} {
     match v {
         .Str(s) => s.clone(),
+        .Var(s) => s.clone(),
         _ => fallback.clone(),
     }
 }
 
-/// The string inside a `.Str` value borrowed from `v`, or `""`.
+/// The string inside a `.Str` (or leftover `.Var`) value borrowed
+/// from `v`, or `""`.
 pub fn Value.view_str(v: Value) -> view str from { v } {
     match v {
         .Str(s) => s,
+        .Var(s) => s,
         _ => "",
     }
 }
@@ -278,6 +301,8 @@ pub fn Value.strings(v: Value) -> Vec<str> from {} {
             let acc: Vec<str> = Vec.with_capacity(items.len())
             for item in items {
                 if item is .Str(s) {
+                    acc.push(s.clone())
+                } else if item is .Var(s) {
                     acc.push(s.clone())
                 }
             }
@@ -314,6 +339,8 @@ priv fn rendered_len(v: Value) -> u64 {
             }
             d.len() + 2u64 + extra
         },
+        // Bare name, no quotes (reparses as a `Var`).
+        .Var(s) => s.len(),
         .Bool(t) => {
             if t { 4u64 } else { 5u64 }
         },
@@ -406,6 +433,9 @@ priv fn write_quoted_str(s: str, mut b: std.bytes.Bytes) {
 priv fn Value.write_rendered(v: Value, mut b: std.bytes.Bytes) {
     match v {
         .Str(s) => write_quoted_str(s, mut b),
+        // Bare identifier (no quotes) so the parse cache round-trips
+        // a `Var` as a `Var`, not as a string literal.
+        .Var(s) => b.push_str(s),
         .Bool(t) => {
             if t {
                 b.push_str("true")
@@ -643,7 +673,12 @@ test "value rendering round-trips escapes and quoted keys" {
     ])
     assert v.render() == "{srcs: [\"a\\\"b.c\", \"back\\\\slash\", \"nl\\nx\"], \"\u{24}select_cond\": \"arch()\", count: -42, on: true}"
     assert Value.view_str(.Str("v")) == "v"
+    assert Value.view_str(.Var("v")) == "v"
     assert Value.view_str(.Int(3i64)) == ""
+    // A `Var` renders as a bare identifier (round-trips through the
+    // parser as a `Var`), never as a quoted literal.
+    assert Value.Var("some_var").render() == "some_var"
+    assert Value.List([.Var("a"), .Str("a")]).render() == "[a, \"a\"]"
     // Control bytes (except \n\t\r) escape as \u00XX so rendered
     // text stays clean; the parser's \uHHHH reader round-trips them.
     assert Value.Str("a\u{1}b\u{b}c\u{1f}").render() == "\"a\\u0001b\\u000bc\\u001f\""

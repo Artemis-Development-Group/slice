@@ -1,0 +1,20 @@
+// A tiny tree exercising the SDK family: a java_sdk_library (stubs +
+// implementation), grouped by an `sdk`, plus a minimal `sdk_snapshot`
+// over the same member. Generation-only fixture:
+//   ../../slice --top .   (from this dir: slice --top .)
+
+java_sdk_library {
+    name: "minisdkjava",
+    srcs: ["src/com/example/MiniSdk.java"],
+    sdk_version: "current",
+}
+
+sdk {
+    name: "mini_sdk",
+    java_sdk_libs: ["minisdkjava"],
+}
+
+sdk_snapshot {
+    name: "mini_sdk_snapshot",
+    java_sdk_libs: ["minisdkjava"],
+}

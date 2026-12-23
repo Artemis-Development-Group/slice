@@ -9,6 +9,7 @@ namespace slice
 @derive(std.Show)
 pub struct ConfigType {
     pub ns: str,
+    pub module_type: str,
     pub string_vars: Vec<str>,
     pub bool_vars: Vec<str>,
     pub list_vars: Vec<str>,
@@ -114,11 +115,11 @@ priv fn value_list_contains(items: Vec<Value>, needle: str) -> bool {
 /// every diamond path, which would otherwise duplicate them
 /// exponentially.
 pub fn merge_under_value(move base: Value, move lower: Value) -> Value {
-    if is_select_value_local(base) {
-        return base
-    }
-    if is_select_value_local(lower) {
-        return base
+    if is_select_value_local(base) || is_select_value_local(lower) {
+        // Keep both sides: defaults (lower) first, module (base)
+        // appended after resolution. Dropping either side loses
+        // defaults contributions on select-valued list props.
+        return select_append_wrap(move lower, move base)
     }
     match base {
         .List(items) => {
@@ -166,11 +167,8 @@ pub fn merge_under_value(move base: Value, move lower: Value) -> Value {
 /// Merges `over` onto `base`: `over` wins scalars, lists keep
 /// base-then-over order, structs merge key by key.
 pub fn merge_over_value(move base: Value, move over: Value) -> Value {
-    if is_select_value_local(over) {
-        return over
-    }
-    if is_select_value_local(base) {
-        return base
+    if is_select_value_local(base) || is_select_value_local(over) {
+        return select_append_wrap(move base, move over)
     }
     match base {
         .List(items) => {
@@ -259,18 +257,102 @@ pub fn prop_value(m: Module, key: str) -> Value from {} {
 }
 
 priv fn is_cond_key(key: str) -> bool {
-    key == "arch" || key == "target" || key == "os" || key == "product_variables"
+    key == "arch" || key == "target" || key == "os" || key == "multilib" || key == "product_variables"
 }
 
-/// Applies one conditional struct (`arch`/`target`/`os`/
+priv fn arch_is64(arch: str) -> bool {
+    arch == "arm64" || arch == "x86_64" || arch == "riscv64"
+}
+
+priv fn arch_is32(arch: str) -> bool {
+    arch == "arm" || arch == "x86"
+}
+
+/// The explicit Bool value of `key`, or None when the prop is absent
+/// or not a Bool (a select struct pre-conditionals counts as absent).
+priv fn explicit_bool_prop(m: Module, key: str) -> Option<bool> {
+    for p in m.props {
+        if p.name == key {
+            match p.value {
+                .Bool(b) => return .Some(b),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+/// The `compile_multilib` string in a `target.<branch>` sub-struct,
+/// or "" when absent/not a string.
+priv fn nested_compile_multilib(m: Module, branch: str) -> str {
+    match prop_value(m, "target") {
+        .Struct(fields) => {
+            for f in fields {
+                if f.name == branch {
+                    match f.value {
+                        .Struct(sub) => {
+                            for sf in sub {
+                                if sf.name == "compile_multilib" {
+                                    match sf.value {
+                                        .Str(s) => return s.clone(),
+                                        .Var(s) => return s.clone(),
+                                        _ => return "",
+                                    }
+                                }
+                            }
+                            return ""
+                        },
+                        _ => return "",
+                    }
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+/// Effective `compile_multilib` for a target branch: the nested
+/// `target.<branch>.compile_multilib` cell when set, else the
+/// top-level prop.
+priv fn compile_multilib_for(m: Module, branch: str) -> str {
+    let nested: str = nested_compile_multilib(m, branch)
+    if nested.len() > 0u64 {
+        return nested
+    }
+    m.str_prop("compile_multilib", "")
+}
+
+/// Applies one conditional struct (`arch`/`target`/`os`/`multilib`/
 /// `product_variables`) for `variant`, recursing into nested
 /// conditionals. Matching conditional values win over base values.
+/// Image keys under `target` (vendor/product/recovery/ramdisk/
+/// vendor_ramdisk/platform) are deferred: Slice variants have no
+/// image axis (that needs `Variant.image` in config.blood), so no
+/// image key matches here yet.
 priv fn apply_conditional(mut m: Module, key: str, move fields: Vec<Prop>, v: Variant, c: Config) {
+    if key == "multilib" {
+        for f in move fields {
+            let fname: str = f.name.clone()
+            let fval: Value = move f.value
+            // `first` (apex-style payloads) matches the primary
+            // device arch: device_arches[0], else target_arch.
+            let primary_arch: str = if c.device_arches.len() > 0u64 { c.device_arches[0].clone() } else { c.target_arch.clone() }
+            let hit: bool = fname == "common" || (fname == "lib32" && arch_is32(v.arch.clone())) || (fname == "lib64" && arch_is64(v.arch.clone())) || (fname == "first" && v.arch == primary_arch)
+            if hit {
+                if fval is .Struct(sub) {
+                    merge_cond_fields(mut m, move sub, v, c)
+                }
+            }
+        }
+        return
+    }
     if key == "arch" {
         for f in move fields {
             let fname: str = f.name.clone()
             let fval: Value = move f.value
-            if fname == v.arch || fname == "common" {
+            let hit: bool = fname == v.arch || fname == "common" || (fname == "lib32" && arch_is32(v.arch.clone())) || (fname == "lib64" && arch_is64(v.arch.clone()))
+            if hit {
                 if fval is .Struct(sub) {
                     merge_cond_fields(mut m, move sub, v, c)
                 }
@@ -342,6 +424,14 @@ priv fn target_key_matches(name: str, v: Variant, c: Config, host_branch: bool) 
     if name.len() == v.os.len() + 1u64 + v.arch.len() && name.starts_with(v.os) && name.byte(v.os.len()) == '_' && name.ends_with(v.arch) {
         return true
     }
+    // The host Linux OS type is `linux_glibc` in Soong; the host
+    // branch below also matches it, but match on v.os alone so a
+    // linux host variant matches even when host_os naming differs.
+    // Image keys (vendor/product/...) intentionally never match:
+    // deferred pending a Variant.image axis in config.blood.
+    if v.os == "linux" && name == "linux_glibc" {
+        return true
+    }
     if host_branch {
         if name == "host" || (name.len() == 5u64 + v.os.len() && name.starts_with("host_") && name.ends_with(v.os)) {
             return true
@@ -376,7 +466,9 @@ priv fn target_key_matches(name: str, v: Variant, c: Config, host_branch: bool) 
 }
 
 priv fn apply_conditionals(mut m: Module, v: Variant, c: Config, registry: Map<str, ConfigType>) fails { Fault } {
-    let keys: Vec<str> = ["target", "os", "arch", "product_variables"]
+    // `multilib` before `arch` so an exact-arch branch wins over a
+    // bitness branch setting the same prop.
+    let keys: Vec<str> = ["target", "os", "multilib", "arch", "product_variables"]
     for key in keys {
         let rawv: Value = m.take_prop(key)
         if rawv is .Struct(fields) {
@@ -531,6 +623,7 @@ pub fn build_soong_registry(raw: Vec<Module>) -> Map<str, ConfigType> {
             if tname.len() > 0 {
                 registry.insert(tname.clone(), ConfigType {
                     ns: m.str_prop("config_namespace", ""),
+                    module_type: m.str_prop("module_type", ""),
                     string_vars: m.list_prop("variables"),
                     bool_vars: m.list_prop("bool_variables"),
                     list_vars: m.list_prop("list_variables"),
@@ -579,7 +672,9 @@ priv fn eval_selects(mut m: Module, v: Variant, c: Config) fails { Fault } {
     for p in move old_props {
         let Prop { name: pname, value: pval } = move p
         if !contains_select_value(pval) {
-            kept.push(Prop { name: pname, value: pval })
+            // No select to resolve, but leftover `Var` references
+            // (undefined idents) still lower to their names here.
+            kept.push(Prop { name: pname, value: lower_var_refs(move pval) })
             continue
         }
         let resolved: Value = resolve_select(move pval, v, c)
@@ -612,9 +707,16 @@ priv fn eval_selects(mut m: Module, v: Variant, c: Config) fails { Fault } {
 
 priv fn is_select_value_local(v: Value) -> bool {
     match v {
-        .Struct(fields) => fields.len() > 0u64 && fields[0].name == "\u{24}select_cond",
+        .Struct(fields) => fields.len() > 0u64 && (fields[0].name == "\u{24}select_cond" || fields[0].name == "\u{24}select_append_base"),
         _ => false,
     }
+}
+
+priv fn select_append_wrap(move first: Value, move second: Value) -> Value {
+    .Struct([
+        Prop { name: "\u{24}select_append_base", value: first },
+        Prop { name: "\u{24}select_append_sel", value: second },
+    ])
 }
 
 priv fn is_select_struct(fields: Vec<Prop>) -> bool {
@@ -1065,6 +1167,12 @@ priv fn resolve_select(move v: Value, variant: Variant, c: Config) -> Value {
                 other => resolve_select(move other, variant, c),
             }
         },
+        // Leftover references lower to their name (binding
+        // substitution has already run by the time a picked branch
+        // is re-resolved); sentinel segments in concatenated
+        // strings lower likewise. Literals pass through unchanged.
+        .Var(s) => .Str(s),
+        .Str(s) => .Str(rewrite_var_refs(s.clone(), "", "")),
         other => other,
     }
 }
@@ -1104,6 +1212,7 @@ pub fn quoted_args(cond: str) -> Vec<str> {
 priv fn select_typed_text(v: Value) -> str {
     match v {
         .Str(s) => s.clone(),
+        .Var(s) => s.clone(),
         .Bool(b) => {
             if b {
                 "true".clone()
@@ -1167,15 +1276,22 @@ pub fn select_typed_match_value(cond: str, v: Variant, c: Config) -> Value {
     }
     if fname == "release_flag" {
         if args.len() >= 1u64 {
-            if c.build_flag_type(args[0]) == "bool" {
-                return .Bool(c.build_flag_bool(args[0]))
-            }
+            let ftype: str = c.build_flag_type(args[0])
             let rv: str = c.build_flag(args[0])
+            if ftype == "bool" {
+                return .Bool(rv == "true")
+            }
+            if ftype == "string" {
+                return .Str(rv)
+            }
             if rv.len() > 0u64 {
                 return .Str(rv)
             }
+            // Undeclared/unspecified/obsolete and unset: undefined,
+            // so any @ does not bind and false: does not match.
+            return .Str("")
         }
-        return .Str("false")
+        return .Str("")
     }
     if fname == "arch" {
         return .Str(v.arch.clone())
@@ -1543,27 +1659,111 @@ priv fn select_bindings(cond: str, key: str, v: Variant, c: Config) -> Vec<Prop>
     out
 }
 
-/// Substitutes an `any @name` binding of typed value `typed`:
-/// whole-word occurrences inside strings take its text form
-/// (lists space-joined), while a value that is exactly the binding
-/// identifier takes the typed value itself — splicing a List into
-/// a list element-for-element. String bindings behave exactly like
-/// `substitute_ident_word`.
+/// Rewrites `VAR_REF_` sentinel segments (see `bp.blood`) inside a
+/// concatenated string: a segment naming `name` is replaced by
+/// `text`; with `name == ""` every segment is replaced by its own
+/// name (the lowering form). Plain literal text — including whole
+/// words equal to `name` — is copied untouched: only actual
+/// variable references (`.Var` values and sentinel segments baked
+/// in by `+` concatenation) are substituted.
+priv fn rewrite_var_refs(s: str, name: str, text: str) -> str {
+    if !s.contains(VAR_REF_PREFIX.clone()) {
+        return s.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let plen: u64 = VAR_REF_PREFIX.len()
+    let pos: u64 = 0
+    while pos < s.len() {
+        match find_str_from(s.clone(), VAR_REF_PREFIX.clone(), pos) {
+            .Some(idx) => {
+                if idx > pos {
+                    b.push_str(s[pos..idx].clone())
+                }
+                match find_str_from(s.clone(), VAR_REF_END.clone(), idx + plen) {
+                    .Some(end) => {
+                        let seg: str = s[(idx + plen)..end].clone()
+                        if name.len() == 0u64 || seg == name {
+                            if name.len() == 0u64 {
+                                b.push_str(seg.clone())
+                            } else {
+                                b.push_str(text)
+                            }
+                        } else {
+                            b.push_str(VAR_REF_PREFIX.clone())
+                            b.push_str(seg.clone())
+                            b.push_str(VAR_REF_END.clone())
+                        }
+                        pos = end + 1u64
+                    },
+                    .None => {
+                        b.push_str(s[idx..s.len()].clone())
+                        pos = s.len()
+                    },
+                }
+            },
+            .None => {
+                b.push_str(s[pos..s.len()].clone())
+                pos = s.len()
+            },
+        }
+    }
+    bytes_to_str(b)
+}
+
+/// Lowers every leftover variable reference to its name string:
+/// `.Var(s)` becomes `.Str(s)` and `VAR_REF_` sentinel segments in
+/// strings become the bare name. Applied after select resolution
+/// (and to non-select properties in `eval_selects`) so no `Var` or
+/// sentinel reaches emitters.
+pub fn lower_var_refs(move v: Value) -> Value {
+    match v {
+        .Var(s) => .Str(s),
+        .Str(s) => .Str(rewrite_var_refs(s.clone(), "", "")),
+        .List(items) => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for it in move items {
+                out.push(lower_var_refs(move it))
+            }
+            .List(out)
+        },
+        .Struct(fields) => {
+            let out: Vec<Prop> = Vec.with_capacity(fields.len())
+            for f in move fields {
+                let Prop { name: fname, value: fval } = move f
+                out.push(Prop { name: fname, value: lower_var_refs(move fval) })
+            }
+            .Struct(out)
+        },
+        other => other,
+    }
+}
+
+/// Substitutes an `any @name` binding of typed value `typed`.
+/// Only variable *references* are substituted: a `.Var(name)` value
+/// takes the typed value itself (splicing a List into a list
+/// element-for-element), and a `VAR_REF_` sentinel segment produced
+/// by `"text" + name` concatenation takes its text form (lists
+/// space-joined). String *literals* are never rewritten — `"echo v"`
+/// under `@v` stays `"echo v"` (upstream semantics; the old
+/// whole-word string rewriting was the P1-3 bug). Non-matching
+/// references are left as `.Var`/sentinel for later bindings or
+/// for `lower_var_refs`.
 pub fn substitute_ident_typed(move v: Value, name: str, move typed: Value) -> Value {
     let text: str = select_typed_text(typed.clone())
     let is_str_typed: bool = typed is .Str(_)
     match v {
-        .Str(s) => {
-            if !is_str_typed && trim(s).clone() == name {
+        .Var(s) => {
+            if s == name {
                 typed
             } else {
-                .Str(replace_ident_word(s, name, text))
+                .Var(s)
             }
         },
+        .Str(s) => .Str(rewrite_var_refs(s.clone(), name.clone(), text.clone())),
         .List(items) => {
             let out: Vec<Value> = Vec.with_capacity(items.len())
             for it in move items {
-                let whole: bool = it is .Str(s2) && trim(s2).clone() == name
+                let whole: bool = it is .Var(s2) && s2 == name
                 if whole && !is_str_typed {
                     match typed.clone() {
                         .List(titems) => {
@@ -1591,8 +1791,9 @@ pub fn substitute_ident_typed(move v: Value, name: str, move typed: Value) -> Va
     }
 }
 
-/// Replaces whole-word occurrences of identifier `name` in string
-/// values with `val` (for `any @name` select bindings).
+/// Substitutes a string `any @name` binding: `.Var(name)` references
+/// (and sentinel segments from concatenation) become `val`; string
+/// literals are untouched. See `substitute_ident_typed`.
 pub fn substitute_ident_word(move v: Value, name: str, val: str) -> Value {
     substitute_ident_typed(move v, name, .Str(val.clone()))
 }
@@ -1743,13 +1944,31 @@ priv fn apply_defaults_for(modules: Vec<Module>, index: Map<str, u64>, move m_in
 // ---------------------------------------------------------------------
 // Variants + dependency resolution
 
+/// Variants for a module (defaults already merged into `m`).
+/// `compile_multilib` filtering applies only when the prop is
+/// present (top-level, or nested `target.android.compile_multilib`
+/// which wins when both are set); Soong factory defaults per kind
+/// are deliberately not applied, to avoid changing long-tested
+/// expansion. Values: both/common/absent/unknown = all device
+/// arches, first = primary arch only, 32/64 = that bitness only,
+/// prefer32 = 32-bit arches (primary when none exist),
+/// first_prefer32 = 32-bit arches plus primary. `common` keeps all
+/// device arches here: Slice has no arch-less cc variant, so it
+/// cannot mean Soong's single common variant for cc kinds. The
+/// host variant is unaffected: `target.host.compile_multilib` is
+/// read only through the same helper and, with a single host
+/// variant, is a no-op. An explicit `host_supported: false`
+/// suppresses the host variant for every kind; `true` forces it;
+/// absent keeps the old heuristic (library/cc_test get host).
+/// `device_supported: false` + `host_supported: false` yields zero
+/// variants (the instance is dropped by the caller loop).
 priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Variant) -> Vec<Variant> {
     let out: Vec<Variant> = []
     if m.kind.contains("_host") {
         out.push(hostv.clone())
         return out
     }
-    if !is_cc_kind(m.kind) && !m.kind.starts_with("rust_") {
+    if !is_cc_kind(m.kind) && !m.kind.starts_with("rust_") && m.kind != "apex" && m.kind != "apex_test" && m.kind != "apex_vndk" {
         out.push(Variant { os: "", arch: "" })
         return out
     }
@@ -1757,20 +1976,82 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
         out.push(hostv.clone())
         return out
     }
-    if !m.bool_prop("device_supported", true) {
-        out.push(hostv.clone())
+    let host_supported: Option<bool> = explicit_bool_prop(m, "host_supported")
+    let device_off: bool = false
+    match explicit_bool_prop(m, "device_supported") {
+        .Some(b) => {
+            device_off = !b
+        },
+        .None => (),
+    }
+    if device_off {
+        let host_off: bool = false
+        match host_supported {
+            .Some(b) => {
+                host_off = !b
+            },
+            .None => (),
+        }
+        if !host_off {
+            out.push(hostv.clone())
+        }
         return out
     }
+    let devs: Vec<Variant> = []
+    let primary_arch: str = ""
     for v in all_variants {
         if v.os == c.target_os {
+            if primary_arch.len() == 0u64 {
+                primary_arch = v.arch.clone()
+            }
+            devs.push(v.clone())
+        }
+    }
+    let has32: bool = false
+    for dv in devs {
+        if arch_is32(dv.arch.clone()) {
+            has32 = true
+        }
+    }
+    let mode: str = compile_multilib_for(m, "android")
+    let dev_count: u64 = devs.len()
+    for v in devs {
+        let keep: bool = true
+        if mode == "first" {
+            keep = v.arch == primary_arch
+        } else if mode == "32" {
+            keep = arch_is32(v.arch.clone())
+        } else if mode == "64" {
+            keep = arch_is64(v.arch.clone())
+        } else if mode == "prefer32" {
+            if has32 {
+                keep = arch_is32(v.arch.clone())
+            } else {
+                keep = v.arch == primary_arch
+            }
+        } else if mode == "first_prefer32" {
+            keep = arch_is32(v.arch.clone()) || v.arch == primary_arch
+        }
+        if keep {
             out.push(v.clone())
         }
     }
-    let want_host: bool = m.kind.contains("library") || m.kind == "cc_test" || m.bool_prop("host_supported", false)
+    let want_host: bool = false
+    match host_supported {
+        .Some(b) => {
+            want_host = b
+        },
+        .None => {
+            want_host = m.kind.contains("library") || m.kind == "cc_test"
+        },
+    }
     if want_host {
         out.push(hostv.clone())
     }
-    if out.len() == 0 {
+    // Fallback only when no device variants are configured at all;
+    // a multilib filter that empties the device list legitimately
+    // yields zero device variants.
+    if out.len() == 0 && dev_count == 0 {
         out.push(Variant { os: c.target_os.clone(), arch: c.target_arch.clone() })
     }
     out
@@ -1790,10 +2071,10 @@ priv fn is_dep_prop(name: str) -> bool {
     if name.starts_with("exclude_") {
         return false
     }
-    if name == "deps" || name == "runtime_deps" || name == "required" || name == "libs" || name == "static_deps" || name == "proc_macro_deps" || name == "implementation_deps" || name == "imports" || name == "licenses" || name == "apexes" || name == "required_modules" || name == "dependencies" || name == "apps" || name == "binaries" || name == "prebuilts" || name == "tests" || name == "rros" || name == "plugins" {
+    if name == "deps" || name == "runtime_deps" || name == "required" || name == "libs" || name == "static_deps" || name == "proc_macro_deps" || name == "implementation_deps" || name == "imports" || name == "licenses" || name == "license_kinds" || name == "applicable_licenses" || name == "default_applicable_licenses" || name == "apexes" || name == "required_modules" || name == "dependencies" || name == "apps" || name == "binaries" || name == "prebuilts" || name == "tests" || name == "rros" || name == "plugins" || name == "kernel_modules" || name == "filesystems" || name == "bootclasspath_fragments" || name == "exported_bootclasspath_fragments" || name == "rustlibs" || name == "rlibs" || name == "stdlibs" || name == "proc_macros" || name == "no_std_rlibs" || name == "aconfig_declarations_groups" || name == "java_aconfig_libraries" || name == "cc_aconfig_libraries" || name == "rust_aconfig_libraries" {
         return true
     }
-    if name.ends_with("_libs") || name.ends_with("_deps") || name.ends_with("_required") || name.ends_with("_lib_headers") {
+    if name.ends_with("_libs") || name.ends_with("_deps") || name.ends_with("_required") || name.ends_with("_lib_headers") || name.ends_with("_fragments") {
         return true
     }
     name.starts_with("export_") && name.ends_with("_headers")
@@ -1801,7 +2082,7 @@ priv fn is_dep_prop(name: str) -> bool {
 
 /// Scalar string props that reference a single module.
 priv fn is_scalar_dep_prop(name: str) -> bool {
-    name == "key" || name == "certificate" || name == "base" || name == "src"
+    name == "key" || name == "certificate" || name == "base" || name == "src" || name == "aconfig_declarations"
 }
 
 /// Pushes every string leaf of `v` (recursing lists and structs)
@@ -1816,7 +2097,52 @@ priv fn collect_dep_strings(v: Value, mut out: Vec<str>) {
         },
         .Struct(fields) => {
             for f in fields {
+                if f.name.starts_with("exclude_") {
+                    continue
+                }
                 collect_dep_strings(f.value, mut out)
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Walks a (possibly nested struct) property value collecting dep
+/// refs under a field-name context: dep-bearing fields contribute
+/// every string leaf bare, scalar dep fields (`key`/`certificate`/
+/// `base`/`src`, with the `android_app_certificate` certificate
+/// exclusion) contribute when known, and other fields contribute
+/// only conditional refs (`:name`, known `//pkg:name`/`name:file`,
+/// bare known names for `generated_headers`/`generated_sources`/
+/// `tools`) plus `$(location ...)` labels. `exclude_*` fields are
+/// skipped at every nesting level (e.g. apex `multilib.first.*`
+/// payload lists such as `kernel_modules`/`filesystems`).
+priv fn collect_nested_dep_refs(v: Value, field: str, kind: str, known: Map<str, bool>, mut out: Vec<str>) {
+    match v {
+        .Str(s) => {
+            if is_dep_prop(field) {
+                push_dep(mut out, s.clone())
+            } else if is_scalar_dep_prop(field) && !(field == "certificate" && kind == "android_app_certificate") {
+                dep_consider_ref(mut out, s.clone(), true, known)
+            } else {
+                let bare_known: bool = field == "generated_headers" || field == "generated_sources" || field == "tools"
+                dep_consider_ref(mut out, s.clone(), bare_known, known)
+            }
+            if s.contains("\u{24}(location") {
+                collect_location_refs(s, known, mut out)
+            }
+        },
+        .List(items) => {
+            for it in items {
+                collect_nested_dep_refs(it, field.clone(), kind.clone(), known, mut out)
+            }
+        },
+        .Struct(fields) => {
+            for f in fields {
+                if f.name.starts_with("exclude_") {
+                    continue
+                }
+                collect_nested_dep_refs(f.value.clone(), f.name.clone(), kind.clone(), known, mut out)
             }
         },
         _ => (),
@@ -1903,28 +2229,12 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
         if p.name.starts_with("exclude_") {
             continue
         }
-        let bare_known: bool = p.name == "generated_headers" || p.name == "generated_sources" || p.name == "tools"
-        match p.value {
-            .List(items) => {
-                for it in items {
-                    if it is .Str(s) {
-                        dep_consider_ref(mut out, s, bare_known, known)
-                        if s.contains("\u{24}(location") {
-                            collect_location_refs(s, known, mut out)
-                        }
-                    }
-                }
-            },
-            .Str(s) => {
-                if is_scalar_dep_prop(p.name) {
-                    dep_consider_ref(mut out, s, true, known)
-                }
-                if s.contains("\u{24}(location") {
-                    collect_location_refs(s, known, mut out)
-                }
-            },
-            _ => (),
-        }
+        // `certificate:` on an android_app_certificate module names
+        // a keystore certificate, not a module dep (treating it as
+        // one creates a spurious cycle with the apex that references
+        // the certificate module); collect_nested_dep_refs preserves
+        // that exclusion at every nesting level.
+        collect_nested_dep_refs(p.value.clone(), p.name.clone(), m.kind.clone(), known, mut out)
     }
     out
 }
@@ -2075,6 +2385,113 @@ pub fn normalize_target(t: str) -> str {
     s
 }
 
+/// The module type a kind effectively is: a
+/// `soong_config_module_type`-generated kind's registered
+/// `module_type` when present, else the kind itself.
+priv fn effective_module_kind(kind: str, registry: Map<str, ConfigType>) -> str {
+    match registry.get_cloned(kind) {
+        .Some(ct) => {
+            if ct.module_type.len() > 0u64 {
+                ct.module_type.clone()
+            } else {
+                kind.clone()
+            }
+        },
+        .None => kind.clone(),
+    }
+}
+
+/// True for `override_*` kinds, including custom override types
+/// generated by a `soong_config_module_type` whose `module_type`
+/// is an `override_*` type.
+priv fn is_override_kind(kind: str, registry: Map<str, ConfigType>) -> bool {
+    effective_module_kind(kind, registry).starts_with("override_")
+}
+
+/// The plain module name of an override `base` ref (`:name`,
+/// `name:file`, `//pkg:name[:file|{tag}]` all reduce to `name`).
+priv fn override_base_plain(b: str) -> str {
+    let s: str = b.clone()
+    let start: u64 = if s.starts_with("//") {
+        let ci: u64 = colon_index(s)
+        if ci < s.len() { ci + 1u64 } else { 0u64 }
+    } else if s.starts_with(":") {
+        1u64
+    } else {
+        0u64
+    };
+    let end: u64 = s.len()
+    let i: u64 = start
+    while i < s.len() {
+        let ch: u8 = s.byte(i)
+        if ch == ':' || ch == '{' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    if end < s.len() {
+        s[start..end].clone()
+    } else {
+        s[start..end].clone()
+    }
+}
+
+/// The merged module for the override at `idx`: its `base` module
+/// (resolved recursively through override chains) with the
+/// override's props merged over it (`merge_props` with over=true,
+/// excluding `name`/`base`). The result keeps the base module's
+/// kind/dir; its name is the override module's name (the `name`
+/// prop too, when one is present). None when a base in the chain
+/// is missing/empty or the chain is cyclic/too deep.
+priv fn resolve_override_module(raw: Vec<Module>, index: Map<str, u64>, registry: Map<str, ConfigType>, idx: u64, depth: u64) -> Option<Module> {
+    if depth > 64u64 || idx >= raw.len() {
+        return .None
+    }
+    let m: Module = raw[idx].clone()
+    if m.name.len() == 0u64 || m.kind.len() == 0u64 {
+        return .None
+    }
+    if !is_override_kind(m.kind.clone(), registry) {
+        return .Some(m)
+    }
+    let bplain: str = override_base_plain(m.str_prop("base", ""))
+    if bplain.len() == 0u64 {
+        return .None
+    }
+    let bidx_opt: Option<u64> = index.lookup(bplain)
+    match bidx_opt {
+        .None => .None,
+        .Some(bidx) => {
+            match resolve_override_module(raw, index, registry, bidx, depth + 1u64) {
+                .None => .None,
+                .Some(merged_in) => {
+                    let merged: Module = merged_in
+                    let props: Vec<Prop> = Vec.with_capacity(m.props.len())
+                    for p in m.props {
+                        if p.name != "name" && p.name != "base" {
+                            props.push(p.clone())
+                        }
+                    }
+                    merge_props(mut merged, move props, true)
+                    merged.name = m.name.clone()
+                    let i: u64 = 0
+                    while i < merged.props.len() {
+                        if merged.props[i].name == "name" {
+                            if merged.props[i].value is .Str(_) {
+                                merged.props[i].value = .Str(m.name.clone())
+                            }
+                            break
+                        }
+                        i += 1
+                    }
+                    .Some(merged)
+                },
+            }
+        },
+    }
+}
+
 /// Resolves the whole tree: defaults, variants, deps, order, closure.
 pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all: bool) -> Graph needs { std.tasks.Tasks } fails { Fault } {
     // Soong's platform_tools_version singleton always exists; synthesize
@@ -2121,7 +2538,13 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 // (partial trees collide across packages). The first
                 // definition wins name resolution either way.
                 if raw[existing].kind == raw[i].kind {
-                    if c.lenient {
+                    // Identical redefinitions (e.g. the same
+                    // soong_config_module_type registered from
+                    // several bionic packages) dedupe silently
+                    // even in strict mode; only differing
+                    // definitions conflict.
+                    let identical: bool = Value.render(.Struct(raw[existing].props.clone())) == Value.render(.Struct(raw[i].props.clone()))
+                    if c.lenient || identical {
                         let msg: str = "duplicate module name `$name` of kind ${raw[i].kind} in ${raw[i].dir} (first definition wins)"
                         if !dup_seen.contains(msg) {
                             dup_seen.insert(msg.clone(), true)
@@ -2150,6 +2573,39 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     for w in warnings {
         warning_seen.insert(w.clone(), true)
     }
+    // `override_*` transform: replace each override module in
+    // place with its base module cloned and the override's props
+    // merged over it (see `resolve_override_module`), so the
+    // instance loop below instances it under the override name
+    // with the base kind's variants, and by_name/by_key register
+    // the override name. A missing base warns and skips the
+    // override (lenient) or fails (strict), like unknown defaults
+    // but strict-visible.
+    let oi: u64 = 0
+    while oi < raw.len() {
+        if is_override_kind(raw[oi].kind.clone(), registry) {
+            let oname: str = raw[oi].name.clone()
+            let bplain: str = override_base_plain(raw[oi].str_prop("base", ""))
+            match resolve_override_module(raw, index, registry, oi, 0u64) {
+                .Some(merged) => {
+                    raw[oi] = merged
+                },
+                .None => {
+                    if c.lenient {
+                        let msg: str = "module $oname overrides unknown base module `$bplain` (skipped)"
+                        if !warning_seen.contains(msg) {
+                            warning_seen.insert(msg.clone(), true)
+                            warnings.push(msg)
+                        }
+                    } else {
+                        fail Fault { msg: "module $oname overrides unknown base module `$bplain`" }
+                    }
+                    raw[oi] = Module { kind: "", name: "", dir: "", props: [], from_mk: false }
+                },
+            }
+        }
+        oi += 1
+    }
     let defaults_cache: Map<u64, DefaultTemplate> = Map.new<u64, DefaultTemplate>()
     let all_variants: Vec<Variant> = c.variants()
     let hostv: Variant = Variant { os: c.host_os.clone(), arch: c.host_arch.clone() }
@@ -2164,7 +2620,10 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         } catch {
             std.NotFound { .. } => fail Fault { msg: "internal: missing module index $idx" },
         }
-        if raw_m.kind == "package" || raw_m.kind == "soong_namespace" || raw_m.kind == "license" || raw_m.kind.starts_with("soong_config_") {
+        if raw_m.kind.len() == 0u64 || raw_m.name.len() == 0u64 {
+            continue
+        }
+        if raw_m.kind == "package" || raw_m.kind == "soong_namespace" || raw_m.kind.starts_with("soong_config_") {
             continue
         }
         let base_pair: (Module, u64) = apply_defaults_for(raw, index, move raw_m, 0u64, mut warnings, mut warning_seen, mut defaults_cache)?
@@ -2175,6 +2634,9 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             let base_name: str = base.name.clone()
             let inst_m: Module = base
             apply_conditionals(mut inst_m, v0.clone(), c, registry)?
+            if !inst_m.bool_prop("enabled", true) {
+                continue
+            }
             instances.push(Instance {
                 module: move inst_m,
                 variant: v0,
@@ -2195,6 +2657,10 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 base.clone()
             }
             apply_conditionals(mut inst_m, v, c, registry)?
+            if !inst_m.bool_prop("enabled", true) {
+                vi += 1
+                continue
+            }
             instances.push(Instance {
                 module: move inst_m,
                 variant: move v,
@@ -2291,7 +2757,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     } else {
         capped_width
     }
-    let chunks: Vec<DepChunk> = std.tasks.for_n_bounded(num_chunks, max_conc, { ci => resolve_dep_chunk(instances, by_key, by_fullname, known, c, all_variants, hostv, ci * chunk_size, if (ci + 1u64) * chunk_size < instances.len() { (ci + 1u64) * chunk_size } else { instances.len() }) })
+    let chunks: Vec<DepChunk> = std.tasks.for_n_bounded(num_chunks, max_conc, { ci => resolve_dep_chunk(instances, by_key, by_fullname, known, c, hostv, ci * chunk_size, if (ci + 1u64) * chunk_size < instances.len() { (ci + 1u64) * chunk_size } else { instances.len() }) })
     let deps: Vec<Vec<u64>> = Vec.with_capacity(instances.len())
     let extern_libs: Vec<str> = []
     let extern_seen: Map<str, bool> = Map.new<str, bool>()
@@ -2408,7 +2874,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     }
 }
 
-priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_fullname: Map<str, u64>, known: Map<str, bool>, c: Config, all_variants: Vec<Variant>, hostv: Variant, start: u64, end: u64) -> DepChunk {
+priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_fullname: Map<str, u64>, known: Map<str, bool>, c: Config, hostv: Variant, start: u64, end: u64) -> DepChunk {
     let out_deps: Vec<Vec<u64>> = Vec.with_capacity(end - start)
     let out_externs: Vec<str> = []
     let out_warnings: Vec<str> = []
@@ -2424,7 +2890,7 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_fu
             if dname == instances[k].base {
                 continue
             }
-            let hit: Option<u64> = resolve_dep(by_key, by_fullname, instances[k].variant, dname, all_variants, hostv)
+            let hit: Option<u64> = resolve_dep(by_key, by_fullname, instances[k].variant, dname, hostv)
             match hit {
                 .Some(t) => {
                     if !edges.contains(t) {
@@ -2458,14 +2924,19 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_fu
     DepChunk { deps: move out_deps, externs: move out_externs, warnings: move out_warnings, err: move out_err, unknowns: move out_unknowns }
 }
 
-priv fn resolve_dep(by_key: Map<str, u64>, by_fullname: Map<str, u64>, from: Variant, name: str, all_variants: Vec<Variant>, hostv: Variant) -> Option<u64> {
+priv fn resolve_dep(by_key: Map<str, u64>, by_fullname: Map<str, u64>, from: Variant, name: str, hostv: Variant) -> Option<u64> {
     if name.starts_with("//") {
-        return lookup_priority(by_fullname, from, name, all_variants, hostv)
+        return lookup_priority(by_fullname, from, name, hostv)
     }
-    lookup_priority(by_key, from, name, all_variants, hostv)
+    lookup_priority(by_key, from, name, hostv)
 }
 
-priv fn lookup_priority(by_key: Map<str, u64>, from: Variant, name: str, all_variants: Vec<Variant>, hostv: Variant) -> Option<u64> {
+/// Strict variant priority: exact variant, then the plain
+/// (arch-less) variant, then the host variant. There is no
+/// any-variant fallback: a dep that exists only for another device
+/// arch is unresolved here (strict mode errors / lenient mode
+/// warns via the caller's deferred-unknowns path).
+priv fn lookup_priority(by_key: Map<str, u64>, from: Variant, name: str, hostv: Variant) -> Option<u64> {
     let exact: str = instance_key(from, name)
     if by_key.lookup(exact) is .Some(v) {
         return .Some(v)
@@ -2476,11 +2947,6 @@ priv fn lookup_priority(by_key: Map<str, u64>, from: Variant, name: str, all_var
     }
     if by_key.lookup(instance_key(hostv, name)) is .Some(v) {
         return .Some(v)
-    }
-    for v in all_variants {
-        if by_key.lookup(instance_key(v, name)) is .Some(found) {
-            return .Some(found)
-        }
     }
     .None
 }

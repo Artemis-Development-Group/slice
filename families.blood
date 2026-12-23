@@ -8,6 +8,9 @@ pub struct EmitStat {
     pub edges: u64,
     pub unknown: u64,
     pub dup_skipped: u64,
+    /// Modules emitted in a reduced form (e.g. java_sdk_library
+    /// without stubs/api generation, Kotlin sources skipped).
+    pub partial: u64,
 }
 
 /// Generates the full Ninja manifest at `tmp_path` (the driver
@@ -81,7 +84,7 @@ pub fn emit_graph(g: Graph, c: Config, tmp_path: str, targets: Vec<str>, mut lg:
 
 priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<str>, mut lg: Logger) -> EmitStat needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
     w.line(ninja_rules_text(c))?
-    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     let kept: Vec<u64> = []
     for idx in g.order.view_of() {
         if g.keep[idx] {
@@ -165,6 +168,7 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
         let one: EmitStat = emit_instance_c(mut w, g, idx, c, mut cache)?
         stat.edges += one.edges
         stat.unknown += one.unknown
+        stat.partial += one.partial
         if !is_ndk {
             for o in outs.view_of() {
                 emitted.insert(o.clone(), true)
@@ -480,8 +484,23 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
     let kind: str = m.kind.clone()
-    if kind == "cc_library" {
+    if kind == "cc_library" || kind == "cc_aconfig_library" {
         return [cc_shared_path(c, inst), cc_static_path(c, inst)]
+    }
+    if kind == "aconfig_declarations" {
+        return [aconfig_cache_path(c, inst), aconfig_flags_txt_path(c, inst)]
+    }
+    if kind == "aconfig_values" {
+        return src_files_c(m, c, mut cache)?
+    }
+    if kind == "aconfig_value_set" {
+        return aconfig_value_set_files_c(g, idx, "".clone(), c, mut cache)?
+    }
+    if kind == "aconfig_declarations_group" {
+        return aconfig_group_outputs_c(g, idx, c, mut cache)?
+    }
+    if kind == "all_aconfig_declarations" {
+        return all_aconfig_outputs(c, inst)
     }
     if kind == "cc_library_shared" || kind == "cc_prebuilt_library_shared" || kind == "cc_library_host_shared" {
         return [cc_shared_path(c, inst)]
@@ -512,7 +531,50 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
     if kind == "filegroup" {
         return filegroup_outputs_c(g, idx, c, mut cache)?
     }
-    if kind == "java_library" || kind == "java_library_host" || kind == "java_library_static" || kind == "java_binary" || kind == "java_binary_host" || kind == "android_app" || kind == "android_library" || kind == "java_test" || kind == "java_test_host" {
+    if kind == "aidl_library" {
+        // Generated-java srcjar over the expanded srcs+hdrs (the
+        // graph/emit tests pin this canonical gen-dir shape);
+        // dependents also get include dirs via
+        // `aidl_include_dirs_c`, independent of this output.
+        let files: Vec<str> = aidl_library_outputs_c(g, idx, c, mut cache)?
+        if files.len() == 0 {
+            let empty4: Vec<str> = []
+            return empty4
+        }
+        return ["${gen_dir(c, inst)}/${inst.base}.srcjar"]
+    }
+    if kind == "aidl_interface" {
+        return aidl_interface_outputs_c(g, idx, c, mut cache)?
+    }
+    if kind == "license" {
+        return license_text_outputs_c(g, idx, c, mut cache)?
+    }
+    if kind == "license_kind" {
+        let empty3: Vec<str> = []
+        return empty3
+    }
+    if kind == "sdk" || kind == "module_exports" {
+        return [sdk_zip_path(c, inst)]
+    }
+    if kind == "sdk_snapshot" || kind == "module_exports_snapshot" {
+        return sdk_snapshot_outputs_c(g, idx, c, mut cache)?
+    }
+    if kind == "java_sdk_library" {
+        return [java_jar_path(c, inst), "${gen_dir(c, inst)}/${inst.base}-stubs.srcjar"]
+    }
+    if kind == "java_sdk_library_import" {
+        return sdk_library_import_outputs(m)
+    }
+    if kind == "android_library" {
+        return ["${gen_dir(c, inst)}/${inst.base}.aar"]
+    }
+    if kind == "android_app" {
+        return ["${gen_dir(c, inst)}/${inst.base}.apk"]
+    }
+    if kind == "java_aconfig_library" {
+        return [java_jar_path(c, inst)]
+    }
+    if kind == "java_library" || kind == "java_library_host" || kind == "java_library_static" || kind == "java_binary" || kind == "java_binary_host" || kind == "java_test" || kind == "java_test_host" {
         return [java_jar_path(c, inst)]
     }
     if kind == "java_import" || kind == "java_import_host" {
@@ -531,29 +593,40 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
     if kind.starts_with("rust_") {
         return [rust_output(c, inst)]
     }
+    if kind == "android_library_import" {
+        let outs3: Vec<str> = []
+        for j3 in m.list_prop("aars") {
+            outs3.push(join_fs(m.dir, j3))
+        }
+        if outs3.len() == 0 {
+            let s3: str = m.str_prop("aar", "")
+            if s3.len() > 0 {
+                outs3.push(join_fs(m.dir, s3))
+            }
+        }
+        return outs3
+    }
+    if kind == "android_app_import" || kind == "android_test_import" {
+        let outs4: Vec<str> = []
+        let sapk: str = m.str_prop("apk", "")
+        if sapk.len() > 0 {
+            outs4.push(join_fs(m.dir, sapk))
+        }
+        if outs4.len() == 0 {
+            for j4 in m.list_prop("apks") {
+                outs4.push(join_fs(m.dir, j4))
+            }
+        }
+        return outs4
+    }
     if kind == "python_library" || kind == "python_library_host" {
-        return src_files_c(m, c, mut cache)?
+        return ["${gen_dir(c, inst)}/${python_library_zip_name(m, inst)}"]
     }
     if kind.starts_with("python_") {
-        let fname: str = m.str_prop("filename", "")
-        let out_name: str = if fname.len() > 0 {
-            fname
-        } else {
-            inst.base.clone()
-        }
-        return ["${gen_dir(c, inst)}/$out_name"]
+        return ["${gen_dir(c, inst)}/${python_out_name(m, inst)}"]
     }
     if kind.starts_with("sh_") {
-        let fname2: str = m.str_prop("filename", "")
-        let src2: str = m.str_prop("src", "")
-        let out_name2: str = if fname2.len() > 0 {
-            fname2
-        } else if src2.len() > 0 {
-            notdir_of(src2.clone())
-        } else {
-            inst.base.clone()
-        }
-        return ["${gen_dir(c, inst)}/$out_name2"]
+        return [sh_out_path(c, inst)]
     }
     if kind == "ndk_library" {
         return companion_cc_outputs_c(g, idx, c, mut cache)?
@@ -571,6 +644,385 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
     }
     let empty2: Vec<str> = []
     empty2
+}
+
+/// Expanded files of one list prop: plain entries are glob-expanded
+/// against the module dir, `:name`/`name:file` refs resolve to the
+/// referenced module's outputs. Deduped in first-occurrence order.
+priv fn expanded_prop_files_c(g: Graph, idx: u64, key: str, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for pat in inst.module.list_prop(key) {
+        if pat.starts_with(":") || pat.contains(":") {
+            for o in ref_outputs_c(g, inst.variant, pat.clone(), c, mut cache)? {
+                if !seen.contains(o) {
+                    seen.insert(o.clone(), true)
+                    out.push(o.clone())
+                }
+            }
+        } else {
+            for f in expand_pattern_c(inst.module.dir, pat.clone(), mut cache)? {
+                if !seen.contains(f) {
+                    seen.insert(f.clone(), true)
+                    out.push(f.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn aidl_library_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<str> = expanded_prop_files_c(g, idx, "srcs", c, mut cache)?
+    for f in expanded_prop_files_c(g, idx, "hdrs", c, mut cache)? {
+        if !out.contains(f.clone()) {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+priv fn license_text_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<str> = expanded_prop_files_c(g, idx, "license_text", c, mut cache)?
+    for f in expanded_prop_files_c(g, idx, "license_texts", c, mut cache)? {
+        if !out.contains(f.clone()) {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+/// `f` relative to its module dir with the module's
+/// `strip_import_prefix` removed (the package path aidl sees).
+priv fn aidl_rel(m: Module, f: str) -> str {
+    let rel: str = module_rel(m.dir, f.clone())
+    let prefix: str = m.str_prop("strip_import_prefix", "")
+    if prefix.len() == 0 {
+        return rel
+    }
+    let pfx: str = if prefix.ends_with("/") {
+        prefix.clone()
+    } else {
+        "$prefix/"
+    }
+    if rel.starts_with(pfx.clone()) {
+        return rel[pfx.len()..rel.len()].clone()
+    }
+    if rel == prefix {
+        return rel.clone()
+    }
+    rel
+}
+
+priv fn value_strings(v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Str(s) => out.push(s.clone()),
+        .List(items) => {
+            for it in items {
+                match it {
+                    .Str(s) => out.push(s.clone()),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// True when a backend struct/bool value enables the backend
+/// (`{ enabled: true }`, bare `true`, or no `enabled` field).
+priv fn value_enabled(v: Value) -> bool {
+    match v {
+        .Bool(b) => b,
+        .Struct(fields) => {
+            for f in fields {
+                if f.name == "enabled" {
+                    match f.value {
+                        .Bool(b) => return b,
+                        _ => (),
+                    }
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+/// (enabled backend names, any backend explicitly specified).
+/// Recognises `backend: { cpp: {enabled: true}, ... }`, flat
+/// `cpp: {...}`/`java: {...}`/`ndk: {...}` props, and an explicit
+/// `enabled_backends`/`backends` list.
+priv fn aidl_backends(m: Module) -> (Vec<str>, bool) {
+    let listed: Vec<str> = m.list_prop("enabled_backends")
+    let listed2: Vec<str> = if listed.len() > 0 {
+        listed.clone()
+    } else {
+        m.list_prop("backends")
+    }
+    if listed2.len() > 0 {
+        return (dedup_strs(listed2), true)
+    }
+    let out: Vec<str> = []
+    let specified: bool = false
+    for p in m.props.view_of() {
+        if p.name == "backend" {
+            match p.value {
+                .Struct(fields) => {
+                    for f in fields.view_of() {
+                        specified = true
+                        if value_enabled(f.value.clone()) && !out.contains(f.name.clone()) {
+                            out.push(f.name.clone())
+                        }
+                    }
+                },
+                _ => (),
+            }
+        } else if p.name == "cpp" || p.name == "java" || p.name == "ndk" || p.name == "rust" {
+            specified = true
+            if value_enabled(p.value.clone()) && !out.contains(p.name.clone()) {
+                out.push(p.name.clone())
+            }
+        }
+    }
+    (out, specified)
+}
+
+priv fn aidl_versions(m: Module) -> Vec<str> {
+    let vers: Vec<str> = []
+    for v in m.list_prop("versions") {
+        let t: str = v.trim()
+        if t.len() > 0 && !vers.contains(t.clone()) {
+            vers.push(t.clone())
+        }
+    }
+    if vers.len() == 0 {
+        vers.push("")
+    }
+    vers
+}
+
+priv fn aidl_interface_srcs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let all: Vec<str> = expanded_prop_files_c(g, idx, "srcs", c, mut cache)?
+    let out: Vec<str> = []
+    for f in all {
+        if f.ends_with(".aidl") {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+priv fn aidl_version_dir(gd: str, ver: str) -> str {
+    if ver.len() == 0 {
+        gd.clone()
+    } else {
+        "$gd/v$ver"
+    }
+}
+
+priv fn aidl_interface_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let (backends, specified) = aidl_backends(m)
+    let use_backends: Vec<str> = if specified {
+        backends.clone()
+    } else {
+        ["java".clone()]
+    }
+    let srcs: Vec<str> = aidl_interface_srcs_c(g, idx, c, mut cache)?
+    let gd: str = gen_dir(c, inst)
+    let out: Vec<str> = []
+    for ver in aidl_versions(m) {
+        let vd: str = aidl_version_dir(gd.clone(), ver.clone())
+        for b in use_backends.view_of() {
+            if b == "cpp" {
+                for f in srcs.view_of() {
+                    let rel: str = strip_extension(aidl_rel(m, f.clone()))
+                    push_unique_str(mut out, "$vd/cpp/$rel.cpp")
+                    push_unique_str(mut out, "$vd/cpp/$rel.h")
+                }
+            } else if b == "ndk" {
+                for f in srcs.view_of() {
+                    let rel2: str = strip_extension(aidl_rel(m, f.clone()))
+                    push_unique_str(mut out, "$vd/ndk/$rel2.h")
+                }
+            } else if b == "java" {
+                push_unique_str(mut out, "$vd/${inst.base}.srcjar")
+            }
+        }
+    }
+    out
+}
+
+/// Transitive aidl include dirs for instance `idx`: its own dir
+/// (with `strip_import_prefix` applied when it is an aidl module)
+/// plus, walking `g.deps` transitively, every `aidl_library`/
+/// `aidl_interface` dependency's include dir. Also folds in
+/// `local_include_dirs` props (top-level and nested `aidl {}`).
+priv fn aidl_include_dirs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let out: Vec<str> = []
+    if m.kind == "aidl_library" || m.kind == "aidl_interface" {
+        let strip: str = m.str_prop("strip_import_prefix", "")
+        push_unique_str(mut out, if strip.len() > 0 {
+            join_fs(m.dir, strip)
+        } else {
+            m.dir.clone()
+        })
+    }
+    for d in m.list_prop("local_include_dirs") {
+        push_unique_str(mut out, join_fs(m.dir, d.clone()))
+    }
+    for f in m.struct_prop("aidl") {
+        if f.name == "local_include_dirs" {
+            for s in value_strings(f.value.clone()) {
+                push_unique_str(mut out, join_fs(m.dir, s.clone()))
+            }
+        }
+    }
+    let visited: Map<u64, bool> = Map.new<u64, bool>()
+    visited.insert(idx, true)
+    for d in g.deps[idx].view_of() {
+        collect_aidl_dirs_c(g, d, c, mut out, mut visited, mut cache)?
+    }
+    out
+}
+
+priv fn collect_aidl_dirs_c(g: Graph, dep_idx: u64, c: Config, mut out: Vec<str>, mut visited: Map<u64, bool>, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let empty: Vec<str> = []
+    if visited.contains(dep_idx) {
+        return empty
+    }
+    visited.insert(dep_idx, true)
+    let dep: Instance = g.instances[dep_idx]
+    if dep.module.kind == "aidl_library" || dep.module.kind == "aidl_interface" {
+        let strip: str = dep.module.str_prop("strip_import_prefix", "")
+        push_unique_str(mut out, if strip.len() > 0 {
+            join_fs(dep.module.dir, strip)
+        } else {
+            dep.module.dir.clone()
+        })
+    }
+    for d in g.deps[dep_idx].view_of() {
+        collect_aidl_dirs_c(g, d, c, mut out, mut visited, mut cache)?
+    }
+    empty
+}
+
+pub fn sdk_zip_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/${inst.base}.zip"
+}
+
+/// Member outputs of an sdk/module_exports(-snapshot) module:
+/// entries of `srcs` and the `*_libraries`-style member lists that
+/// name a known module resolve to that module's outputs, `:refs`
+/// resolve via `ref_outputs_c`, and anything else is a plain file.
+priv fn sdk_member_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for key in ["srcs", "java_libraries", "java_library", "java_sdk_libs", "java_sdk_library", "core_libraries", "native_shared_libs", "native_static_libs", "cc_libraries", "headers", "prebuilts", "binaries", "apps", "tests", "libraries", "members"] {
+        for entry in m.list_prop(key) {
+            if entry.starts_with(":") || entry.contains(":") {
+                for o in ref_outputs_c(g, inst.variant, entry.clone(), c, mut cache)? {
+                    if !seen.contains(o) {
+                        seen.insert(o.clone(), true)
+                        out.push(o.clone())
+                    }
+                }
+                continue
+            }
+            let is_fileish: bool = entry.contains("/") || entry.ends_with(".jar") || entry.ends_with(".zip") || entry.ends_with(".so") || entry.ends_with(".aar") || entry.ends_with(".apk")
+            match find_inst(g, inst.variant, entry.clone(), c) {
+                .Some(midx) => {
+                    if midx != idx {
+                        for o in module_outputs_c(g, midx, c, mut cache)? {
+                            if !seen.contains(o) {
+                                seen.insert(o.clone(), true)
+                                out.push(o.clone())
+                            }
+                        }
+                    }
+                },
+                .None => {
+                    if is_fileish || key == "srcs" {
+                        for f in expand_pattern_c(m.dir, entry.clone(), mut cache)? {
+                            if !seen.contains(f) {
+                                seen.insert(f.clone(), true)
+                                out.push(f.clone())
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+    out
+}
+
+priv fn sdk_snapshot_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let snap: str = m.str_prop("snapshot_file", "")
+    if snap.len() > 0 {
+        if snap.starts_with(":") || snap.contains(":") {
+            let refs: Vec<str> = ref_outputs_c(g, inst.variant, snap.clone(), c, mut cache)?
+            if refs.len() > 0 {
+                return refs
+            }
+        } else {
+            return ["${gen_dir(c, inst)}/${inst.base}.sdk.zip"]
+        }
+    }
+    sdk_member_outputs_c(g, idx, c, mut cache)?
+}
+
+/// Per-scope prebuilt jars of a java_sdk_library_import: every
+/// nested scope struct's `jars` list (plus a flat `jars`/`jar`
+/// fallback, java_import style). Source-relative, deduped.
+priv fn sdk_library_import_outputs(m: Module) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in m.props.view_of() {
+        match p.value {
+            .Struct(fields) => {
+                for f in fields.view_of() {
+                    if f.name == "jars" {
+                        for s in value_strings(f.value.clone()) {
+                            push_unique_str(mut out, join_fs(m.dir, s.clone()))
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    if out.len() == 0 {
+        for j in m.list_prop("jars") {
+            push_unique_str(mut out, join_fs(m.dir, j.clone()))
+        }
+        let s: str = m.str_prop("jar", "")
+        if s.len() > 0 {
+            push_unique_str(mut out, join_fs(m.dir, s))
+        }
+    }
+    out
+}
+
+/// include-dir flags (`-I<dir> ...`) for aidl/protoc edges.
+priv fn include_flags_text(dirs: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for d in dirs.view_of() {
+        if d.len() > 0 {
+            parts.push("-I$d")
+        }
+    }
+    join_strs(dedup_strs(parts), " ")
 }
 
 /// Outputs of the same-named `cc_*` companion (ndk_library wraps one).
@@ -631,23 +1083,34 @@ pub fn rust_output(c: Config, inst: Instance) -> str {
     let kind: str = inst.module.kind.clone()
     let ct: str = crate_type_of(kind.clone())
     let dir: str = gen_dir(c, inst)
+    // Soong (rust/compiler.go getStem/getStemWithoutSuffix): the
+    // file stem is the `stem` prop when set, else the module name,
+    // plus the `suffix` prop; libraries then append their
+    // extension. The default library stem is `lib<crate_name>`
+    // (the module name with `-` -> `_`), which is what an unset
+    // stem validated against the crate name produces.
+    let stem: str = inst.module.str_prop("stem", "")
+    let suffix: str = inst.module.str_prop("suffix", "")
     if ct == "bin" {
-        let stem: str = inst.module.str_prop("stem", "")
         let name: str = if stem.len() > 0 {
-            stem
+            stem.clone()
         } else {
             inst.base.clone()
         }
-        return "$dir/$name"
+        return "$dir/$name$suffix"
     }
-    let crate_name: str = crate_name_of(inst)
+    let lib_stem: str = if stem.len() > 0 {
+        stem.clone()
+    } else {
+        "lib${crate_name_of(inst)}"
+    }
     if ct == "rlib" {
-        return "$dir/lib$crate_name.rlib"
+        return "$dir/$lib_stem$suffix.rlib"
     }
     if ct == "staticlib" {
-        return "$dir/lib$crate_name.a"
+        return "$dir/$lib_stem$suffix.a"
     }
-    "$dir/lib$crate_name.so"
+    "$dir/$lib_stem$suffix.so"
 }
 
 /// Glob-expanded crate root plus the other `.rs` sources:
@@ -660,15 +1123,68 @@ priv fn rust_root_c(m: Module, c: Config, mut cache: EmitCache) -> (str, Vec<str
             rs.push(f.clone())
         }
     }
+    let root: str = rust_heuristic_root_c(m, rs.clone())
+    let others: Vec<str> = []
+    for f in rs.view_of() {
+        if f != root {
+            others.push(f.clone())
+        }
+    }
+    (root, others)
+}
+
+priv fn rust_heuristic_root_c(m: Module, rs: Vec<str>) -> str {
     let root: str = ""
     for f in rs.view_of() {
         if f.ends_with("lib.rs") || f.ends_with("main.rs") {
-            root = f.clone()
-            break
+            return f.clone()
         }
     }
-    if root.len() == 0 && rs.len() > 0 {
-        root = rs[0].clone()
+    if rs.len() > 0 {
+        return rs[0].clone()
+    }
+    root
+}
+
+/// Crate root honouring `crate_root` (rust/compiler.go
+/// crateRootPath): a plain path is glob-expanded against the
+/// module dir, a `:name`/`name:file` reference resolves to the
+/// referenced module's outputs (first `.rs` wins). Other `.rs`
+/// srcs stay implicit. With no `crate_root`, the heuristic above.
+priv fn rust_root_g_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> (str, Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let files: Vec<str> = src_files_c(m, c, mut cache)?
+    let rs: Vec<str> = []
+    for f in files.view_of() {
+        if f.ends_with(".rs") {
+            rs.push(f.clone())
+        }
+    }
+    let cr: str = m.str_prop("crate_root", "")
+    let root: str = ""
+    if cr.len() > 0 {
+        if cr.starts_with(":") || cr.contains(":") {
+            for o in ref_outputs_c(g, inst.variant, cr.clone(), c, mut cache)? {
+                if o.ends_with(".rs") {
+                    root = o.clone()
+                    break
+                }
+                if root.len() == 0 {
+                    root = o.clone()
+                }
+            }
+        } else {
+            for f in expand_pattern_c(m.dir, cr.clone(), mut cache)? {
+                root = f.clone()
+                break
+            }
+        }
+        if root.len() == 0 {
+            root = join_fs(m.dir, cr.clone())
+        }
+    } else {
+        root = rust_heuristic_root_c(m, rs.clone())
     }
     let others: Vec<str> = []
     for f in rs.view_of() {
@@ -680,6 +1196,10 @@ priv fn rust_root_c(m: Module, c: Config, mut cache: EmitCache) -> (str, Vec<str
 }
 
 pub fn rust_root(m: Module) -> str {
+    let cr: str = m.str_prop("crate_root", "")
+    if cr.len() > 0 && !cr.starts_with(":") && !cr.contains("*") && !cr.contains("?") && !cr.contains("[") {
+        return join_fs(m.dir, cr)
+    }
     let fallback: str = ""
     for s in m.list_prop("srcs") {
         if s.ends_with(".rs") {
@@ -694,20 +1214,400 @@ pub fn rust_root(m: Module) -> str {
     fallback
 }
 
+// ---------------------------------------------------------------------
+// aconfig family (aconfig_declarations / *_aconfig_library / groups).
+// Rules (emit.blood ninja_rules_text contract):
+// slice_aconfig_create_cache (declarations -> cache.pb + flags.txt;
+// vars package/outdir/container-preformatted/declarations/values),
+// slice_aconfig_create_cpp_lib (-> <pkg_underscores>.cc/.h; vars
+// mode/outdir), slice_aconfig_create_java_lib (-> <name>.srcjar;
+// vars mode/allow_impl_interface_removal), slice_aconfig_create_
+// rust_lib (-> src/lib.rs; vars mode/outdir).
+
+pub fn aconfig_cache_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/aconfig-cache.pb"
+}
+
+pub fn aconfig_flags_txt_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/aconfig-flags.txt"
+}
+
+pub fn aconfig_java_srcjar_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/${inst.base}.srcjar"
+}
+
+pub fn aconfig_rust_lib_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/src/lib.rs"
+}
+
+pub fn all_aconfig_outputs(c: Config, inst: Instance) -> Vec<str> {
+    let gd: str = gen_dir(c, inst)
+    [
+        "$gd/all_aconfig_declarations.pb".clone(),
+        "$gd/all_aconfig_declarations.textproto".clone(),
+        "$gd/all_aconfig_declarations.package.map".clone(),
+        "$gd/all_aconfig_declarations.flag.map".clone(),
+        "$gd/all_aconfig_declarations.flag.info".clone(),
+        "$gd/all_aconfig_declarations.val".clone(),
+    ]
+}
+
+priv fn aconfig_mode(m: Module) -> str {
+    let mode: str = m.str_prop("mode", "")
+    if mode.len() > 0 {
+        mode
+    } else {
+        "production".clone()
+    }
+}
+
+priv fn aconfig_pkg_underscores(pkg: str, fallback_base: str) -> str {
+    if pkg.len() > 0 {
+        return replace_all(pkg.clone(), ".", "_")
+    }
+    let d: str = replace_all(fallback_base.clone(), ".", "_")
+    replace_all(d.clone(), "-", "_")
+}
+
+/// The `aconfig_declarations` instance named by module `m`'s
+/// scalar `aconfig_declarations` prop, if it resolves.
+priv fn aconfig_decl_idx(g: Graph, inst: Instance, c: Config) -> Option<u64> {
+    let name: str = inst.module.str_prop("aconfig_declarations", "")
+    if name.len() == 0 {
+        return .None
+    }
+    let bare: str = if name.starts_with(":") {
+        name[1..name.len()].clone()
+    } else {
+        name.clone()
+    }
+    find_inst(g, inst.variant, bare, c)
+}
+
+priv fn aconfig_package_of(g: Graph, inst: Instance, c: Config) -> str {
+    match aconfig_decl_idx(g, inst, c) {
+        .Some(didx) => g.instances[didx].module.str_prop("package", ""),
+        .None => "",
+    }
+}
+
+priv fn aconfig_cache_for_inst(g: Graph, inst: Instance, c: Config) -> str {
+    match aconfig_decl_idx(g, inst, c) {
+        .Some(didx) => aconfig_cache_path(c, g.instances[didx]),
+        .None => "",
+    }
+}
+
+/// (<pkg_underscores>.cc, include/<pkg_underscores>.h) generated
+/// by a cc_aconfig_library; empty when its declarations module
+/// does not resolve (see cc_aconfig_library.go GeneratorSources).
+priv fn aconfig_cc_paths(g: Graph, inst: Instance, c: Config) -> (str, str) {
+    match aconfig_decl_idx(g, inst, c) {
+        .Some(didx) => {
+            let pkg: str = g.instances[didx].module.str_prop("package", "")
+            let base: str = aconfig_pkg_underscores(pkg, inst.base.clone())
+            let gd: str = gen_dir(c, inst)
+            ("$gd/$base.cc".clone(), "$gd/include/$base.h".clone())
+        },
+        .None => ("".clone(), "".clone()),
+    }
+}
+
+priv fn aconfig_cc_artifacts(g: Graph, inst: Instance, c: Config) -> Vec<str> {
+    let (cpp, h) = aconfig_cc_paths(g, inst, c)
+    let out: Vec<str> = []
+    if cpp.len() > 0 {
+        out.push(cpp.clone())
+        out.push(h.clone())
+    }
+    out
+}
+
+/// Strips a leading `:` (and falls back to the head before `:`)
+/// from a dep entry for `find_inst` lookups.
+priv fn rust_dep_name(entry: str) -> str {
+    let bare: str = if entry.starts_with(":") {
+        entry[1..entry.len()].clone()
+    } else {
+        entry.clone()
+    }
+    bare
+}
+
+/// Values files of one `aconfig_value_set`: union of the expanded
+/// `srcs` of every module in its `values` list (plus the modules
+/// derived from its `srcs` paths per aconfig_value_set.go:
+/// `<name with aconfig_value_set->aconfig-values>-<subdir>-all`),
+/// optionally filtered to one declarations `package` (empty
+/// package = all). Deduped in first-occurrence order.
+priv fn aconfig_value_set_files_c(g: Graph, idx: u64, pkg: str, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let names: Vec<str> = m.list_prop("values")
+    let prefix: str = replace_all(inst.base.clone(), "aconfig_value_set", "aconfig-values")
+    for entry in m.list_prop("srcs") {
+        if !entry.starts_with(":") && entry.contains("/") {
+            let segs: Vec<str> = split_on(entry.clone(), "/")
+            if segs.len() > 1 && segs[0].len() > 0 {
+                names.push("${prefix}-${segs[0]}-all")
+            }
+        }
+    }
+    for name in names.view_of() {
+        match find_inst(g, inst.variant, rust_dep_name(name.clone()), c) {
+            .Some(didx) => {
+                let dep: Instance = g.instances[didx]
+                if pkg.len() == 0 || dep.module.str_prop("package", "") == pkg {
+                    for f in expanded_prop_files_c(g, didx, "srcs", c, mut cache)? {
+                        if !seen.contains(f) {
+                            seen.insert(f.clone(), true)
+                            out.push(f.clone())
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+/// One entry of `release_config_values[].values`: a `:ref` /
+/// `name:file` resolves via ref_outputs, a bare known module via
+/// its outputs, anything else is a module-relative glob/path.
+priv fn aconfig_rcv_entry_c(g: Graph, inst: Instance, entry: str, c: Config, mut out: Vec<str>, mut seen: Map<str, bool>, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let empty: Vec<str> = []
+    let files: Vec<str> = []
+    if entry.starts_with(":") {
+        for o in ref_outputs_c(g, inst.variant, entry.clone(), c, mut cache)? {
+            files.push(o.clone())
+        }
+    } else {
+        match find_inst(g, inst.variant, entry.clone(), c) {
+            .Some(didx) => {
+                for o in module_outputs_c(g, didx, c, mut cache)? {
+                    files.push(o.clone())
+                }
+            },
+            .None => {
+                if entry.contains(":") {
+                    for o in ref_outputs_c(g, inst.variant, entry.clone(), c, mut cache)? {
+                        files.push(o.clone())
+                    }
+                } else {
+                    for f in expand_pattern_c(inst.module.dir, entry.clone(), mut cache)? {
+                        files.push(f.clone())
+                    }
+                }
+            },
+        }
+    }
+    for f in files.view_of() {
+        if !seen.contains(f) {
+            seen.insert(f.clone(), true)
+            out.push(f.clone())
+        }
+    }
+    empty
+}
+
+priv fn aconfig_rcv_collect_c(g: Graph, inst: Instance, v: Value, c: Config, mut out: Vec<str>, mut seen: Map<str, bool>, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let empty: Vec<str> = []
+    match v {
+        .Str(s) => {
+            aconfig_rcv_entry_c(g, inst, s.clone(), c, mut out, mut seen, mut cache)?
+        },
+        .List(items) => {
+            for it in items {
+                aconfig_rcv_collect_c(g, inst, it.clone(), c, mut out, mut seen, mut cache)?
+            }
+        },
+        .Struct(fields) => {
+            for f in fields {
+                if f.name == "values" {
+                    aconfig_rcv_collect_c(g, inst, f.value.clone(), c, mut out, mut seen, mut cache)?
+                }
+            }
+        },
+        _ => (),
+    }
+    empty
+}
+
+/// Values files for a declarations module: its own
+/// `release_config_values` entries, plus (when the graph carries
+/// implicit deps) the files of any `aconfig_value_set` dep whose
+/// values modules match this declarations' `package`.
+priv fn aconfig_declarations_values_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for p in m.props.view_of() {
+        if p.name == "release_config_values" {
+            aconfig_rcv_collect_c(g, inst, p.value.clone(), c, mut out, mut seen, mut cache)?
+        }
+    }
+    let pkg: str = m.str_prop("package", "")
+    for d in g.deps[idx].view_of() {
+        if g.instances[d].module.kind == "aconfig_value_set" {
+            for f in aconfig_value_set_files_c(g, d, pkg.clone(), c, mut cache)? {
+                if !seen.contains(f) {
+                    seen.insert(f.clone(), true)
+                    out.push(f.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn aconfig_group_collect_c(g: Graph, idx: u64, c: Config, mut out: Vec<str>, mut seen: Map<str, bool>, mut visited: Map<u64, bool>, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let empty: Vec<str> = []
+    if visited.contains(idx) {
+        return empty
+    }
+    visited.insert(idx, true)
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    for key in ["aconfig_declarations", "aconfig_declarations_groups", "java_aconfig_libraries", "cc_aconfig_libraries", "rust_aconfig_libraries"] {
+        for name in m.list_prop(key) {
+            match find_inst(g, inst.variant, rust_dep_name(name.clone()), c) {
+                .Some(didx) => {
+                    let dep: Instance = g.instances[didx]
+                    if dep.module.kind == "aconfig_declarations" {
+                        let pth: str = aconfig_cache_path(c, dep)
+                        if !seen.contains(pth) {
+                            seen.insert(pth.clone(), true)
+                            out.push(pth)
+                        }
+                    } else if dep.module.kind == "aconfig_declarations_group" {
+                        aconfig_group_collect_c(g, didx, c, mut out, mut seen, mut visited, mut cache)?
+                    } else if dep.module.kind == "java_aconfig_library" {
+                        let pth2: str = aconfig_java_srcjar_path(c, dep)
+                        if !seen.contains(pth2) {
+                            seen.insert(pth2.clone(), true)
+                            out.push(pth2.clone())
+                        }
+                        let cache_p: str = aconfig_cache_for_inst(g, dep, c)
+                        if cache_p.len() > 0 && !seen.contains(cache_p) {
+                            seen.insert(cache_p.clone(), true)
+                            out.push(cache_p)
+                        }
+                    } else {
+                        let cache_p2: str = aconfig_cache_for_inst(g, dep, c)
+                        if cache_p2.len() > 0 && !seen.contains(cache_p2) {
+                            seen.insert(cache_p2.clone(), true)
+                            out.push(cache_p2)
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    empty
+}
+
+/// File outputs of an aconfig_declarations_group: the underlying
+/// declarations' cache files plus java libraries' srcjars
+/// (aconfig_declarations_group.go SetOutputFiles). The combined
+/// `<name>.pb` has no assigned rule yet and is deferred.
+priv fn aconfig_group_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let visited: Map<u64, bool> = Map.new<u64, bool>()
+    aconfig_group_collect_c(g, idx, c, mut out, mut seen, mut visited, mut cache)?
+    out
+}
+
 pub fn is_prebuilt_kind(kind: str) -> bool {
     kind.starts_with("prebuilt_") || kind == "prebuilt" || kind == "prebuilt_host" || kind.starts_with("cc_prebuilt")
+}
+
+/// All src files of a genrule/gensrcs: plain `srcs` plus the
+/// variant-spelled lists Soong honours (`device_first_srcs`,
+/// `device_common_srcs`, `common_os_srcs`, `host_first_srcs`,
+/// `host_second_srcs`), refs resolved, deduped in first-seen order.
+priv fn genrule_all_src_files_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let out: Vec<str> = src_files_c(inst.module, c, mut cache)?
+    for key in ["srcs", "device_first_srcs", "device_common_srcs", "common_os_srcs", "host_first_srcs", "host_second_srcs"] {
+        for f in expanded_prop_files_c(g, idx, key, c, mut cache)? {
+            if !out.contains(f.clone()) {
+                out.push(f.clone())
+            }
+        }
+    }
+    out
+}
+
+/// `path` with its final-element extension stripped (dot in a
+/// directory component does not count).
+pub fn strip_file_ext(path: str) -> str {
+    let slash: i64 = -1i64
+    let dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            slash = i.to_i64()
+        }
+        if path.byte(i) == '.' && i.to_i64() > slash {
+            dot = i.to_i64()
+        }
+        i += 1u64
+    }
+    if dot <= slash + 1i64 {
+        return path.clone()
+    }
+    path[0..dot.to_u64()].clone()
+}
+
+/// Gensrcs output path relative to the module gen dir: the
+/// `output` template (`$(in)`, `$(in:base)`, `$(in:relpath/base)`,
+/// `$(in:fullpath/base)`) when set, else the Soong default
+/// `$(in:fullpath/base)` plus `output_extension` (a leading `.`
+/// in the extension, as existing Slice modules use, is kept).
+pub fn gensrcs_out_rel(m: Module, f: str) -> str {
+    let template: str = m.str_prop("output", "")
+    let ext: str = m.str_prop("output_extension", "")
+    let rel_raw: str = ""
+    if template.len() > 0 {
+        rel_raw = template.clone()
+    } else if ext.len() > 0 {
+        let suffix: str = if ext.starts_with(".") {
+            ext.clone()
+        } else {
+            ".$ext"
+        }
+        rel_raw = "${strip_file_ext(f.clone())}$suffix"
+        return sanitize_rel(rel_raw.clone())
+    } else {
+        rel_raw = f.clone()
+    }
+    let full_base: str = strip_file_ext(f.clone())
+    let rel_base: str = strip_file_ext(module_rel(m.dir, f.clone()))
+    let base_base: str = strip_file_ext(notdir_of(f.clone()))
+    let expanded: str = replace_all(rel_raw.clone(), "$(in:fullpath/base)", full_base.clone())
+    let expanded2: str = replace_all(expanded.clone(), "$(in:relpath/base)", rel_base.clone())
+    let expanded3: str = replace_all(expanded2.clone(), "$(in:base)", base_base.clone())
+    let expanded4: str = replace_all(expanded3.clone(), "$(in)", f.clone())
+    sanitize_rel(expanded4)
 }
 
 priv fn gensrcs_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
-    let ext: str = m.str_prop("output_extension", "")
     let gd: str = gen_dir(c, inst)
     let outs: Vec<str> = []
-    for f in src_files_c(m, c, mut cache)? {
-        let bn: str = notdir_of(f.clone())
-        let stem: str = strip_extension(bn.clone())
-        outs.push("$gd/$stem$ext")
+    for f in genrule_all_src_files_c(g, idx, c, mut cache)? {
+        let rel: str = gensrcs_out_rel(m, f.clone())
+        let o: str = "$gd/$rel"
+        if !outs.contains(o.clone()) {
+            outs.push(o)
+        }
     }
     outs
 }
@@ -763,14 +1663,35 @@ pub fn prebuilt_dest(c: Config, inst: Instance) -> str {
         }
         return "${gen_dir(c, inst)}/$base_name"
     }
-    let install_root: str = std.path.join(c.out_dir, "slice/install")
-    let sub: str = first_nonempty(m.str_prop("relative_install_path", ""), first_nonempty(m.str_prop("sub_dir", ""), etc_subdir(kind)))
+    let src_prop: str = m.str_prop("src", "")
     let fname: str = if fname_prop.len() > 0 {
         fname_prop.clone()
+    } else if m.bool_prop("filename_from_src", false) && src_prop.len() > 0 {
+        notdir_of(src_prop.clone())
     } else {
-        notdir_of(m.str_prop("src", inst.base.clone()))
+        inst.base.clone()
     }
-    join_fs(join_fs(join_fs(install_root, partition_of(m)), sub), fname)
+    prebuilt_install_dest(c, inst, fname)
+}
+
+/// Install dir (partition + etc subdir/sub_dir) of a `prebuilt_*`
+/// module, without the file name.
+pub fn prebuilt_install_dir(c: Config, inst: Instance) -> str {
+    let m: Module = inst.module
+    let install_root: str = std.path.join(c.out_dir, "slice/install")
+    let sub: str = first_nonempty(m.str_prop("relative_install_path", ""), first_nonempty(m.str_prop("sub_dir", ""), etc_subdir(m.kind.clone())))
+    join_fs(join_fs(install_root, partition_of(m)), sub)
+}
+
+/// Full install destination for `fname`: under the install
+/// partition, or in the gen dir when `installable: false`
+/// (Soong still builds the file, it just is not installed).
+pub fn prebuilt_install_dest(c: Config, inst: Instance, fname: str) -> str {
+    if !inst.module.bool_prop("installable", true) {
+        return "${gen_dir(c, inst)}/$fname"
+    }
+    let dir: str = prebuilt_install_dir(c, inst)
+    join_fs(dir, fname)
 }
 
 /// Install partition from Soong's partition props.
@@ -792,6 +1713,9 @@ pub fn partition_of(m: Module) -> str {
     }
     if m.bool_prop("vendor_ramdisk", false) {
         return "vendor_ramdisk"
+    }
+    if m.bool_prop("proprietary", false) {
+        return "vendor"
     }
     if m.bool_prop("vendor", false) || m.bool_prop("soc_specific", false) {
         return "vendor"
@@ -942,6 +1866,16 @@ priv fn cc_compile_inputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache)
             }
         }
     }
+    // cc_aconfig_library: the generated .cc/.h from its
+    // aconfig_declarations module compile as generated inputs.
+    if m.kind == "cc_aconfig_library" {
+        for o in aconfig_cc_artifacts(g, inst, c) {
+            if !extra_seen.contains(o) {
+                extra_seen.insert(o.clone(), true)
+                extra.push(o.clone())
+            }
+        }
+    }
     (files, extra)
 }
 
@@ -1072,8 +2006,30 @@ priv fn collect_exported_c(g: Graph, dep_idx: u64, c: Config, mut dirs: Vec<str>
         .None => (),
     }
     let dep: Instance = g.instances[dep_idx]
+    // Genrule/gensrcs deps export dirs inside their gen dir
+    // (Soong: PathForModuleGen(subDir, dir) per entry, or the
+    // gen dir itself when `export_include_dirs` is unset), not
+    // dirs in the source tree.
+    let dep_kind: str = dep.module.kind.clone()
+    if dep_kind == "genrule" || dep_kind == "gensrcs" || dep_kind.ends_with("_genrule") {
+        let gd_dep: str = gen_dir(c, dep)
+        let exp_dirs: Vec<str> = dep.module.list_prop("export_include_dirs")
+        if exp_dirs.len() == 0 {
+            push_unique_str(mut dirs, gd_dep.clone())
+        }
+        for d in exp_dirs {
+            push_unique_str(mut dirs, join_fs(gd_dep.clone(), d.clone()))
+        }
+    }
     for d in dep.module.list_prop("export_include_dirs") {
+        if dep_kind == "genrule" || dep_kind == "gensrcs" || dep_kind.ends_with("_genrule") {
+            continue
+        }
         push_unique_str(mut dirs, join_fs(dep.module.dir, d.clone()))
+    }
+    // cc_aconfig_library re-exports its generated include dir.
+    if dep.module.kind == "cc_aconfig_library" {
+        push_unique_str(mut dirs, "${gen_dir(c, dep)}/include")
     }
     for pat in dep.module.list_prop("extra_export_include_dirs_deps") {
         push_unique_str(mut dirs, extra_deps_dir(dep.module.dir, pat.clone()))
@@ -1157,6 +2113,10 @@ priv fn include_flags_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitCa
                 push_unique_str(mut dirs, dir_part(o.clone()))
             }
         }
+    }
+    // cc_aconfig_library compiles against its own generated header.
+    if m.kind == "cc_aconfig_library" {
+        push_unique_str(mut dirs, "${gen_dir(c, inst)}/include")
     }
     // Header-only deps contribute their exported dirs (which for
     // header-only kinds are the directories of their headers),
@@ -1317,13 +2277,45 @@ priv fn emit_instance_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
     if kind == "cc_library_headers" || kind == "cc_prebuilt_library_headers" {
         let empty: Vec<str> = []
         write_edge(mut w, [headers_marker(c, inst)], "phony", empty, [])?
-        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64 }
+        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     }
     if kind.starts_with("cc_") && !kind.starts_with("cc_prebuilt") {
         return emit_cc_c(mut w, g, idx, c, mut cache)?
     }
     if kind.starts_with("cc_prebuilt") || is_prebuilt_kind(kind) {
         return emit_prebuilt(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "aidl_interface" {
+        return emit_aidl_interface_c(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "aidl_library" {
+        return emit_aidl_library_c(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "license" || kind == "license_kind" {
+        // Provider-only modules (Soong LicenseInfo /
+        // LicenseKindInfo): no build edges; license outputs name
+        // the license_text files consumers read.
+        return EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    }
+    if kind == "sdk" || kind == "sdk_snapshot" || kind == "module_exports" || kind == "module_exports_snapshot" {
+        return emit_sdk_c(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "aconfig_declarations" {
+        return emit_aconfig_declarations_c(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "aconfig_values" || kind == "aconfig_value_set" {
+        // Provider-only (aconfig_values.go / aconfig_value_set.go):
+        // file lists flow through module_outputs, no build edges.
+        return EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    }
+    if kind == "aconfig_declarations_group" {
+        return emit_aconfig_group_c(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "all_aconfig_declarations" {
+        return emit_all_aconfig_c(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "android_library" || kind == "android_app" {
+        return emit_android_c(mut w, g, idx, c, mut cache)?
     }
     if kind.starts_with("java_") || kind.starts_with("android_") {
         return emit_java_c(mut w, g, idx, c, mut cache)?
@@ -1334,7 +2326,7 @@ priv fn emit_instance_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
     if kind == "ndk_library" {
         let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
         write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.ndkstub"], "phony", outs, [])?
-        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64 }
+        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     }
     if kind.starts_with("rust_") {
         return emit_rust_c(mut w, g, idx, c, mut cache)?
@@ -1349,18 +2341,18 @@ priv fn emit_instance_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
         let files: Vec<str> = filegroup_outputs_c(g, idx, c, mut cache)?
         let marker: str = "${gen_dir(c, inst)}/${inst.base}.group"
         write_edge(mut w, [marker], "phony", files, [])?
-        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64 }
+        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     }
     if kind == "phony" {
         let ins: Vec<str> = dep_outputs_c(g, idx, c, mut cache)?
         write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.phony"], "phony", ins, [])?
-        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64 }
+        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     }
     // Unknown to Slice so far: keep the graph connected with a phony
     // edge over its resolved dependencies rather than failing.
     let ins2: Vec<str> = dep_outputs_c(g, idx, c, mut cache)?
     write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.unknown"], "phony", ins2, [])?
-    EmitStat { edges: 1u64, unknown: 1u64, dup_skipped: 0u64 }
+    EmitStat { edges: 1u64, unknown: 1u64, dup_skipped: 0u64, partial: 0u64 }
 }
 
 pub fn dep_outputs(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
@@ -1385,7 +2377,7 @@ priv fn dep_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Ve
 priv fn emit_cc_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
-    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     let incs: Vec<str> = include_flags_c(g, idx, c, mut cache)?
     let exp: Vec<str> = exported_cflags_c(g, idx, c, mut cache)
     // Soong supplies tree-wide defaults from product config; without
@@ -1463,6 +2455,22 @@ priv fn emit_cc_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: 
         }
     }
     let cc_target: str = c.cc_target(inst.variant)
+    // cc_aconfig_library: generate <pkg_underscores>.cc/.h from
+    // the declarations cache first; they enter the compile loop
+    // via cc_compile_inputs_c as generated inputs.
+    if m.kind == "cc_aconfig_library" {
+        let cache_p: str = aconfig_cache_for_inst(g, inst, c)
+        let (cpp_out, h_out) = aconfig_cc_paths(g, inst, c)
+        if cache_p.len() > 0 && cpp_out.len() > 0 {
+            write_edge(mut w, [cpp_out.clone(), h_out.clone()], "slice_aconfig_create_cpp_lib", [cache_p.clone()], [
+                Prop { name: "mode", value: .Str(aconfig_mode(m)) },
+                Prop { name: "outdir", value: .Str(gd.clone()) },
+            ])?
+            stat.edges += 1u64
+        } else {
+            stat.partial += 1u64
+        }
+    }
     let has_cpp: bool = false
     let own_rels: Map<str, bool> = Map.new<str, bool>()
     for src in all_srcs {
@@ -1536,7 +2544,7 @@ priv fn emit_cc_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: 
             }
         }
     }
-    if kind == "cc_library" || kind == "cc_library_shared" || kind == "cc_library_host_shared" {
+    if kind == "cc_library" || kind == "cc_library_shared" || kind == "cc_library_host_shared" || kind == "cc_aconfig_library" {
         let shared_out: str = cc_shared_path(c, inst)
         let ins: Vec<str> = []
         for o in objs.view_of() {
@@ -1562,7 +2570,7 @@ priv fn emit_cc_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: 
         ])?
         stat.edges += 1u64
     }
-    if kind == "cc_library" || kind == "cc_library_static" || kind == "cc_library_host_static" {
+    if kind == "cc_library" || kind == "cc_library_static" || kind == "cc_library_host_static" || kind == "cc_aconfig_library" {
         let static_out: str = cc_static_path(c, inst)
         let ar_ins: Vec<str> = []
         for o in objs.view_of() {
@@ -1801,20 +2809,138 @@ priv fn cc_link_dep(g: Graph, from: Instance, name: str, c: Config, mut shared_i
 priv fn emit_java_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
-    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
+    let stat0: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     let kind: str = m.kind.clone()
-    if kind == "java_import" || kind == "java_import_host" || kind == "android_library_import" || kind == "android_app_import" || kind == "android_test_import" {
+    if kind == "java_import" || kind == "java_import_host" || kind == "android_library_import" || kind == "android_app_import" || kind == "android_test_import" || kind == "java_sdk_library_import" {
         // Prebuilt jars/apks: expose the source files directly (no
         // generation edges; `module_outputs` names them).
         let _outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
-        return stat
+        return stat0
+    }
+    let (stat, _jar) = emit_java_jar_c(mut w, g, idx, c, mut cache, java_jar_path(c, inst))?
+    stat
+}
+
+/// Compiles a java-family module's sources into `jar_path`:
+/// partitions `srcs` by extension BEFORE the `.java` filter —
+/// `.aidl` via slice_aidl and `.proto` via slice_protoc into
+/// srcjars fed to javac, `.logtags` via slice_logtags into `.java`
+/// files, `.kt` counted partial (no kotlinc edge yet) — then the
+/// existing javac + jar edges. `java_sdk_library` additionally
+/// compiles `api_srcs` and is partial (no stubs/api generation).
+priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache, jar_path: str) -> (EmitStat, str) needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let kind: str = m.kind.clone()
+    if kind == "java_sdk_library" {
+        stat.partial += 1u64
     }
     let srcs_all: Vec<str> = src_files_c(m, c, mut cache)?
+    if kind == "java_sdk_library" {
+        for f in expanded_prop_files_c(g, idx, "api_srcs", c, mut cache)? {
+            if !srcs_all.contains(f.clone()) {
+                srcs_all.push(f.clone())
+            }
+        }
+    }
+    let gd0: str = gen_dir(c, inst)
     let javas: Vec<str> = []
-    for f in srcs_all {
-        if f.ends_with(".java") {
+    let aidls: Vec<str> = []
+    let protos: Vec<str> = []
+    let logtags_srcs: Vec<str> = []
+    let has_kt: bool = false
+    for f in srcs_all.view_of() {
+        if f.ends_with(".aidl") {
+            aidls.push(f.clone())
+        } else if f.ends_with(".proto") {
+            protos.push(f.clone())
+        } else if f.ends_with(".logtags") {
+            logtags_srcs.push(f.clone())
+        } else if f.ends_with(".kt") || f.ends_with(".kts") {
+            has_kt = true
+        } else if f.ends_with(".java") {
             javas.push(f.clone())
         }
+    }
+    let gen_inputs: Vec<str> = []
+    // java_aconfig_library: generated srcjar from the
+    // declarations cache is prepended to the javac inputs below.
+    let aconfig_srcjar: str = ""
+    if kind == "java_aconfig_library" {
+        let cache_p: str = aconfig_cache_for_inst(g, inst, c)
+        let sj: str = aconfig_java_srcjar_path(c, inst)
+        if cache_p.len() > 0 {
+            // allow_impl_interface_removal: Soong defaults it from
+            // RELEASE_ACONFIG_DEFAULT_ALLOW_JAVA_IMPL_INTERFACE_
+            // REMOVAL and forces false when
+            // preserve_legacy_impl_interface is set.
+            let allow_impl: str = if m.bool_prop("preserve_legacy_impl_interface", false) {
+                "false".clone()
+            } else {
+                "true".clone()
+            }
+            write_edge(mut w, [sj.clone()], "slice_aconfig_create_java_lib", [cache_p.clone()], [
+                Prop { name: "mode", value: .Str(aconfig_mode(m)) },
+                Prop { name: "allow_impl_interface_removal", value: .Str(allow_impl) },
+            ])?
+            stat.edges += 1u64
+            aconfig_srcjar = sj.clone()
+            gen_inputs.push(sj.clone())
+        } else {
+            stat.partial += 1u64
+        }
+    }
+    if aidls.len() > 0 {
+        let srcjar: str = "$gd0/${inst.base}-aidl.srcjar"
+        let dirs: Vec<str> = aidl_include_dirs_c(g, idx, c, mut cache)?
+        for f in aidls.view_of() {
+            push_unique_str(mut dirs, dir_part(f.clone()))
+        }
+        write_edge(mut w, [srcjar.clone()], "slice_aidl", aidls.clone(), [
+            Prop { name: "aidlflags", value: .Str(include_flags_text(dirs)) },
+            Prop { name: "lang", value: .Str("java") },
+            Prop { name: "outdir", value: .Str("$gd0/${inst.base}-aidl-gen") },
+        ])?
+        stat.edges += 1u64
+        gen_inputs.push(srcjar)
+    }
+    if protos.len() > 0 {
+        let srcjar2: str = "$gd0/${inst.base}-proto.srcjar"
+        let pdirs: Vec<str> = aidl_include_dirs_c(g, idx, c, mut cache)?
+        write_edge(mut w, [srcjar2.clone()], "slice_protoc", protos.clone(), [
+            Prop { name: "srcdir", value: .Str(m.dir.clone()) },
+            Prop { name: "outdir", value: .Str("$gd0/${inst.base}-proto-gen") },
+            Prop { name: "protocflags", value: .Str(include_flags_text(pdirs)) },
+        ])?
+        stat.edges += 1u64
+        gen_inputs.push(srcjar2)
+    }
+    for f in logtags_srcs.view_of() {
+        let rel: str = strip_extension(module_rel(m.dir, f.clone()))
+        let outjava: str = "$gd0/logtags/$rel.java"
+        write_edge(mut w, [outjava.clone()], "slice_logtags", [f.clone()], [
+            Prop { name: "logtagsflags", value: .Str("") },
+        ])?
+        stat.edges += 1u64
+        gen_inputs.push(outjava)
+    }
+    if has_kt {
+        stat.partial += 1u64
+    }
+    for f in gen_inputs.view_of() {
+        if !javas.contains(f.clone()) {
+            javas.push(f.clone())
+        }
+    }
+    if aconfig_srcjar.len() > 0 {
+        let prepended: Vec<str> = [aconfig_srcjar.clone()]
+        for f in javas.view_of() {
+            if f.clone() != aconfig_srcjar {
+                prepended.push(f.clone())
+            }
+        }
+        javas = prepended
     }
     // Classpath jars are the deps' real outputs (java_import
     // source jars included) and implicit inputs of the javac edge,
@@ -1824,6 +2950,20 @@ priv fn emit_java_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     let cp_parts: Vec<str> = []
     for key in ["libs", "static_libs"] {
         for name in m.list_prop(key) {
+            match find_inst(g, inst.variant, name.clone(), c) {
+                .Some(didx) => {
+                    for o in module_outputs_c(g, didx, c, mut cache)? {
+                        cp_parts.push(o.clone())
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    // java_aconfig_library auto-deps (codegen/java_aconfig_library.go),
+    // only when those modules exist in this tree.
+    if kind == "java_aconfig_library" {
+        for name in ["aconfig-annotations-lib", "aconfig_storage_stub"] {
             match find_inst(g, inst.variant, name.clone(), c) {
                 .Some(didx) => {
                     for o in module_outputs_c(g, didx, c, mut cache)? {
@@ -1848,57 +2988,443 @@ priv fn emit_java_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
         Prop { name: "classesdir", value: .Str(classesdir.clone()) },
     ])?
     stat.edges += 1u64
-    write_edge(mut w, [java_jar_path(c, inst)], "slice_jar", [stamp], [
-        Prop { name: "classesdir", value: .Str(classesdir) },
+    write_edge(mut w, [jar_path.clone()], "slice_jar", [stamp.clone()], [
+        Prop { name: "classesdir", value: .Str(classesdir.clone()) },
+    ])?
+    stat.edges += 1u64
+    if kind == "java_sdk_library" {
+        // Stubs srcjar published alongside the impl jar (same
+        // classes; real droidstubs/metalava API generation is the
+        // remaining partial part).
+        write_edge(mut w, ["$gd/${inst.base}-stubs.srcjar"], "slice_jar", [stamp], [
+            Prop { name: "classesdir", value: .Str(classesdir) },
+        ])?
+        stat.edges += 1u64
+    }
+    (stat, jar_path.clone())
+}
+
+/// aidl_library: one slice_aidl (lang=java) edge producing the
+/// generated-java srcjar dependents consume; include dirs for
+/// aidl compilation come from `aidl_include_dirs_c` (own
+/// strip_import_prefix dir plus transitive aidl_library deps).
+priv fn emit_aidl_library_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let files: Vec<str> = aidl_library_outputs_c(g, idx, c, mut cache)?
+    if files.len() == 0 {
+        return stat
+    }
+    let dirs: Vec<str> = aidl_include_dirs_c(g, idx, c, mut cache)?
+    let gd: str = gen_dir(c, inst)
+    write_edge(mut w, ["$gd/${inst.base}.srcjar"], "slice_aidl", files, [
+        Prop { name: "aidlflags", value: .Str(include_flags_text(dirs)) },
+        Prop { name: "lang", value: .Str("java") },
+        Prop { name: "outdir", value: .Str("$gd/${inst.base}-aidl-gen") },
     ])?
     stat.edges += 1u64
     stat
 }
 
+/// aidl_interface: per backend/version edges against slice_aidl
+/// (contract: vars `lang`/`outdir` required, `aidlflags` carries
+/// the preformatted `-I...` list). cpp/ndk are per-source (the
+/// aidl tool takes one input file); java is one srcjar edge per
+/// version over all srcs. Outputs match
+/// `aidl_interface_outputs_c` exactly. Backends slice does not
+/// generate (e.g. rust) count partial.
+priv fn emit_aidl_interface_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let (backends, specified) = aidl_backends(m)
+    let use_backends: Vec<str> = if specified {
+        backends.clone()
+    } else {
+        ["java".clone()]
+    }
+    let srcs: Vec<str> = aidl_interface_srcs_c(g, idx, c, mut cache)?
+    let dirs: Vec<str> = aidl_include_dirs_c(g, idx, c, mut cache)?
+    let flags: str = include_flags_text(dirs)
+    let gd: str = gen_dir(c, inst)
+    for ver in aidl_versions(m) {
+        let vd: str = aidl_version_dir(gd.clone(), ver.clone())
+        for b in use_backends.view_of() {
+            if b == "cpp" {
+                for f in srcs.view_of() {
+                    let rel: str = strip_extension(aidl_rel(m, f.clone()))
+                    write_edge(mut w, ["$vd/cpp/$rel.cpp".clone(), "$vd/cpp/$rel.h".clone()], "slice_aidl", [f.clone()], [
+                        Prop { name: "aidlflags", value: .Str(flags.clone()) },
+                        Prop { name: "lang", value: .Str("cpp") },
+                        Prop { name: "outdir", value: .Str("$vd/cpp") },
+                    ])?
+                    stat.edges += 1u64
+                }
+            } else if b == "ndk" {
+                for f in srcs.view_of() {
+                    let rel2: str = strip_extension(aidl_rel(m, f.clone()))
+                    write_edge(mut w, ["$vd/ndk/$rel2.h".clone()], "slice_aidl", [f.clone()], [
+                        Prop { name: "aidlflags", value: .Str(flags.clone()) },
+                        Prop { name: "lang", value: .Str("ndk") },
+                        Prop { name: "outdir", value: .Str("$vd/ndk") },
+                    ])?
+                    stat.edges += 1u64
+                }
+            } else if b == "java" {
+                write_edge(mut w, ["$vd/${inst.base}.srcjar".clone()], "slice_aidl", srcs.clone(), [
+                    Prop { name: "aidlflags", value: .Str(flags.clone()) },
+                    Prop { name: "lang", value: .Str("java") },
+                    Prop { name: "outdir", value: .Str("$vd/java-gen") },
+                ])?
+                stat.edges += 1u64
+            } else {
+                stat.partial += 1u64
+            }
+        }
+    }
+    stat
+}
+
+/// sdk / module_exports: one slice_soong_zip over the member
+/// outputs (contract: files are implicit deps enumerated in
+/// `zipflags` as `-f <file>` entries, `srcdir` is the `-C` root).
+/// Snapshots copy their `snapshot_file`, or pass member outputs
+/// through unchanged when they have none.
+priv fn emit_sdk_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let kind: str = m.kind.clone()
+    let gd: str = gen_dir(c, inst)
+    if kind == "sdk_snapshot" || kind == "module_exports_snapshot" {
+        let snap: str = m.str_prop("snapshot_file", "")
+        if snap.len() > 0 && !snap.starts_with(":") && !snap.contains(":") {
+            write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.sdk.zip"], "slice_copy", [join_fs(m.dir, snap)], [])?
+            stat.edges += 1u64
+        }
+        // Colon-ref snapshots pass the referenced outputs through;
+        // member-only snapshots likewise need no edge of their own.
+        return stat
+    }
+    let members: Vec<str> = sdk_member_outputs_c(g, idx, c, mut cache)?
+    let parts: Vec<str> = []
+    for f in members.view_of() {
+        parts.push("-f")
+        parts.push(f.clone())
+    }
+    write_edge_imp(mut w, [sdk_zip_path(c, inst)], "slice_soong_zip", [], members.clone(), [
+        Prop { name: "srcdir", value: .Str(".") },
+        Prop { name: "zipflags", value: .Str(join_strs(parts, " ")) },
+        Prop { name: "outdir", value: .Str(gd.clone()) },
+    ])?
+    stat.edges += 1u64
+    stat
+}
+
+/// android_library (.aar) / android_app (.apk): java compile to an
+/// internal classes jar, aapt2 compile+link (the link edge also
+/// declares the generated R.jar), d8 for apps, then apksigner.
+/// Signing is simplified (certificate prop name only, no
+/// android_app_certificate resolution), so apps count partial.
+priv fn emit_android_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let kind: str = m.kind.clone()
+    let gd: str = gen_dir(c, inst)
+    let classes_jar: str = "$gd/${inst.base}-classes.jar"
+    let (stat, _jar) = emit_java_jar_c(mut w, g, idx, c, mut cache, classes_jar.clone())?
+    let is_app: bool = kind == "android_app"
+    // Resources: `resource_dirs`/`res` entries are directories
+    // (expanded recursively so individual files are deps) or :refs.
+    let res_files: Vec<str> = []
+    let resdir: str = ""
+    for key in ["resource_dirs", "res", "resources"] {
+        for entry in m.list_prop(key) {
+            if entry.starts_with(":") || entry.contains(":") {
+                for o in ref_outputs_c(g, inst.variant, entry.clone(), c, mut cache)? {
+                    if !res_files.contains(o.clone()) {
+                        res_files.push(o.clone())
+                    }
+                }
+            } else {
+                let p: str = join_fs(m.dir, entry.clone())
+                if resdir.len() == 0 && !entry.contains("*") {
+                    resdir = p.clone()
+                }
+                let pat: str = if entry.contains("*") || entry.contains("?") {
+                    entry.clone()
+                } else if entry.ends_with(".xml") {
+                    entry.clone()
+                } else {
+                    "$entry/**"
+                }
+                let hits: Vec<str> = expand_pattern_c(m.dir, pat.clone(), mut cache)?
+                if hits.len() == 0 && !m.dir.starts_with("/") {
+                    // MemFs-backed trees spell dirs absolutely
+                    // ("/pkg/...") while modules carry relative
+                    // ones ("pkg"); retry absolute before giving up.
+                    hits = expand_pattern_c("/${m.dir}", pat.clone(), mut cache)?
+                }
+                for f in hits.view_of() {
+                    if !res_files.contains(f.clone()) {
+                        res_files.push(f.clone())
+                    }
+                }
+                if !res_files.contains(p.clone()) && entry.ends_with(".xml") {
+                    res_files.push(p.clone())
+                }
+            }
+        }
+    }
+    // JNI libraries packaged into the app by aapt2 link.
+    let jni_outs: Vec<str> = []
+    for entry in m.list_prop("jni_libs") {
+        match find_inst(g, inst.variant, entry.clone(), c) {
+            .Some(jidx) => {
+                for o in module_outputs_c(g, jidx, c, mut cache)? {
+                    if !jni_outs.contains(o.clone()) {
+                        jni_outs.push(o.clone())
+                    }
+                }
+            },
+            .None => {
+                let p2: str = if entry.starts_with(":") || entry.contains(":") {
+                    entry.clone()
+                } else {
+                    join_fs(m.dir, entry.clone())
+                }
+                if !jni_outs.contains(p2.clone()) {
+                    jni_outs.push(p2)
+                }
+            },
+        }
+    }
+    let manifest_prop: str = m.str_prop("manifest", "")
+    let manifest: str = if manifest_prop.len() > 0 {
+        if manifest_prop.starts_with(":") || manifest_prop.contains(":") {
+            manifest_prop.clone()
+        } else {
+            join_fs(m.dir, manifest_prop.clone())
+        }
+    } else {
+        join_fs(m.dir, "AndroidManifest.xml")
+    }
+    let reszip: str = "$gd/${inst.base}-res.zip"
+    let link_ins: Vec<str> = []
+    if res_files.len() > 0 {
+        write_edge_imp(mut w, [reszip.clone()], "slice_aapt2_compile", [], res_files.clone(), [
+            Prop { name: "resdir", value: .Str(if resdir.len() > 0 { resdir.clone() } else { m.dir.clone() }) },
+            Prop { name: "aapt2flags", value: .Str("") },
+        ])?
+        stat.edges += 1u64
+        link_ins.push(reszip.clone())
+    }
+    let implicit: Vec<str> = [classes_jar.clone()]
+    if !manifest.starts_with(":") {
+        implicit.push(manifest.clone())
+    }
+    for o in jni_outs.view_of() {
+        implicit.push(o.clone())
+    }
+    if is_app {
+        let dexzip: str = "$gd/${inst.base}-dex.zip"
+        write_edge(mut w, [dexzip.clone()], "slice_d8", [classes_jar.clone()], [
+            Prop { name: "d8flags", value: .Str("") },
+        ])?
+        stat.edges += 1u64
+        link_ins.push(dexzip)
+    }
+    let rjar: str = "$gd/${inst.base}-R.jar"
+    let unsigned: str = "$gd/${inst.base}-unsigned.apk"
+    let linked_out: str = if is_app {
+        unsigned.clone()
+    } else {
+        "${gen_dir(c, inst)}/${inst.base}.aar"
+    }
+    write_edge_imp(mut w, [linked_out.clone(), rjar.clone()], "slice_aapt2_link", link_ins.clone(), implicit, [
+        Prop { name: "manifest", value: .Str(manifest.clone()) },
+        Prop { name: "linkflags", value: .Str("--auto-add-overlay") },
+    ])?
+    stat.edges += 1u64
+    if is_app {
+        let cert_raw: str = m.str_prop("certificate", "platform")
+        let cert_name: str = if cert_raw.starts_with(":") {
+            cert_raw[1..cert_raw.len()].clone()
+        } else {
+            cert_raw.clone()
+        }
+        let key: str = m.str_prop("key", "")
+        let cert: str = m.str_prop("cert", "")
+        let keypath: str = if key.len() > 0 {
+            join_fs(m.dir, key)
+        } else {
+            join_fs(m.dir, "$cert_name.pk8")
+        }
+        let certpath: str = if cert.len() > 0 {
+            join_fs(m.dir, cert)
+        } else {
+            join_fs(m.dir, "$cert_name.x509.pem")
+        }
+        // Manifest, signing material and JNI libs are implicit deps
+        // of the signing edge so the .apk line names everything it
+        // packs (and Ninja builds them first).
+        let sign_implicit: Vec<str> = []
+        if !manifest.starts_with(":") {
+            sign_implicit.push(manifest.clone())
+        }
+        sign_implicit.push(keypath.clone())
+        sign_implicit.push(certpath.clone())
+        if cert_raw.starts_with(":") || cert_raw.contains(":") {
+            for o in ref_outputs_c(g, inst.variant, cert_raw.clone(), c, mut cache)? {
+                sign_implicit.push(o.clone())
+            }
+        }
+        for o in jni_outs.view_of() {
+            sign_implicit.push(o.clone())
+        }
+        write_edge_imp(mut w, ["${gen_dir(c, inst)}/${inst.base}.apk"], "slice_apksigner", [unsigned.clone()], dedup_strs(sign_implicit), [
+            Prop { name: "key", value: .Str(keypath) },
+            Prop { name: "cert", value: .Str(certpath) },
+            Prop { name: "apksignerflags", value: .Str("") },
+        ])?
+        stat.edges += 1u64
+        stat.partial += 1u64
+    }
+    stat
+}
+
+/// Paths for one `tools` entry: a `:name`/`name:file` ref, a
+/// module name, or a plain path under the module dir.
+priv fn genrule_tool_entry_c(g: Graph, inst: Instance, entry: str, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    if entry.starts_with(":") || entry.contains(":") {
+        return ref_outputs_c(g, inst.variant, entry.clone(), c, mut cache)?
+    }
+    match find_inst(g, inst.variant, entry.clone(), c) {
+        .Some(tidx) => return module_outputs_c(g, tidx, c, mut cache)?,
+        .None => return [join_fs(inst.module.dir, entry.clone())],
+    }
+}
+
+/// Paths for one plain-file entry (`srcs`/`tool_files`/`data`):
+/// refs resolve via `ref_outputs_c`, plain entries are
+/// glob-expanded under the module dir.
+priv fn genrule_plain_entry_c(g: Graph, inst: Instance, entry: str, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    if entry.starts_with(":") || entry.contains(":") {
+        return ref_outputs_c(g, inst.variant, entry.clone(), c, mut cache)?
+    }
+    expand_pattern_c(inst.module.dir, entry.clone(), mut cache)?
+}
+
+/// Ordered tool paths: every `tools` entry (in listed order),
+/// then every `tool_files` entry. `$(location)` with no label
+/// is the first of these (Soong G1).
+priv fn genrule_ordered_tools_c(g: Graph, inst: Instance, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<str> = []
+    for tname in inst.module.list_prop("tools") {
+        for o in genrule_tool_entry_c(g, inst, tname.clone(), c, mut cache)? {
+            out.push(o.clone())
+        }
+    }
+    for pat in inst.module.list_prop("tool_files") {
+        for o in genrule_plain_entry_c(g, inst, pat.clone(), c, mut cache)? {
+            out.push(o.clone())
+        }
+    }
+    out
+}
+
+/// Label spellings that should all hit one location-map entry.
+priv fn location_label_variants(label: str) -> Vec<str> {
+    let out: Vec<str> = [label.clone()]
+    if label.starts_with(":") {
+        out.push(label[1..label.len()].clone())
+    }
+    if label.starts_with("//") {
+        let i: u64 = 0u64
+        while i < label.len() {
+            if label.byte(i) == ':' {
+                out.push(label[(i + 1u64)..label.len()].clone())
+                break
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn add_location_label(mut map: Map<str, Vec<str>>, label: str, paths: Vec<str>) {
+    for v in location_label_variants(label.clone()) {
+        if v.len() > 0 && !map.contains(v.clone()) {
+            map.insert(v.clone(), paths.clone())
+        }
+    }
+}
+
+/// Soong's location-label map for one genrule/gensrcs command:
+/// `tools` and `tool_files` entries, every src list entry
+/// (plain file labels included, globs expanded), and each
+/// output under its gen-dir-relative path. First entry wins.
+priv fn genrule_label_map_c(g: Graph, inst: Instance, outs: [str], c: Config, mut cache: EmitCache) -> Map<str, Vec<str>> needs { std.sys.Fs } fails { Fault } {
+    let map: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for tname in inst.module.list_prop("tools") {
+        let paths: Vec<str> = genrule_tool_entry_c(g, inst, tname.clone(), c, mut cache)?
+        add_location_label(mut map, tname, paths)
+    }
+    for pat in inst.module.list_prop("tool_files") {
+        let paths2: Vec<str> = genrule_plain_entry_c(g, inst, pat.clone(), c, mut cache)?
+        add_location_label(mut map, pat, paths2)
+    }
+    for key in ["srcs", "device_first_srcs", "device_common_srcs", "common_os_srcs", "host_first_srcs", "host_second_srcs"] {
+        for entry in inst.module.list_prop(key) {
+            let paths3: Vec<str> = genrule_plain_entry_c(g, inst, entry.clone(), c, mut cache)?
+            add_location_label(mut map, entry, paths3)
+        }
+    }
+    let gd0: str = gen_dir(c, inst)
+    let prefix0: str = "$gd0/"
+    let oi: u64 = 0u64
+    while oi < outs.len() {
+        let o: str = outs[oi].clone()
+        oi += 1u64
+        let rel: str = if o.starts_with(prefix0.clone()) {
+            o[prefix0.len()..o.len()].clone()
+        } else {
+            o.clone()
+        }
+        add_location_label(mut map, rel.clone(), [o.clone()])
+        if !map.contains(o.clone()) {
+            map.insert(o.clone(), [o.clone()])
+        }
+    }
+    map
+}
+
 priv fn emit_genrule_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
-    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     let cmd_template: str = m.str_prop("cmd", "")
-    let files: Vec<str> = src_files_c(m, c, mut cache)?
+    let files: Vec<str> = genrule_all_src_files_c(g, idx, c, mut cache)?
     if m.kind.clone() == "gensrcs" {
         let ext: str = m.str_prop("output_extension", "")
         let gd: str = gen_dir(c, inst)
-        // Tools/tool_files and $(location) labels are implicit
+        // Tools/tool_files (ordered, for bare $(location)),
+        // `data` files, and $(location) labels are implicit
         // inputs of every per-file gensrcs edge.
-        let extra: Vec<str> = []
-        for pat in m.list_prop("tool_files") {
-            if pat.starts_with(":") || pat.contains(":") {
-                for o in ref_outputs_c(g, inst.variant, pat.clone(), c, mut cache)? {
+        let tools_list: Vec<str> = genrule_ordered_tools_c(g, inst, c, mut cache)?
+        let extra: Vec<str> = tools_list.clone()
+        for pat in m.list_prop("data") {
+            for o in genrule_plain_entry_c(g, inst, pat.clone(), c, mut cache)? {
+                if !extra.contains(o.clone()) {
                     extra.push(o.clone())
-                }
-            } else {
-                for f2 in expand_pattern_c(m.dir, pat.clone(), mut cache)? {
-                    extra.push(f2.clone())
                 }
             }
         }
-        for tname in m.list_prop("tools") {
-            if tname.starts_with(":") || tname.contains(":") {
-                for o in ref_outputs_c(g, inst.variant, tname.clone(), c, mut cache)? {
-                    extra.push(o.clone())
-                }
-            } else {
-                match find_inst(g, inst.variant, tname.clone(), c) {
-                    .Some(tidx) => {
-                        for o in module_outputs_c(g, tidx, c, mut cache)? {
-                            extra.push(o.clone())
-                        }
-                    },
-                    .None => extra.push(join_fs(m.dir, tname.clone())),
-                }
-            }
-        }
+        let _ext_unused: str = ext.clone()
         for f in move files {
-            let bn: str = strip_extension(notdir_of(f.clone()))
-            let out: str = "$gd/$bn$ext"
+            let out: str = "$gd/${gensrcs_out_rel(m, f.clone())}"
             let collected: Vec<str> = []
-            let cmd: str = substitute_genrule_cmd_c(cmd_template, g, inst, [f.clone()], [out.clone()], c, mut cache, mut collected)?
+            let cmd: str = substitute_genrule_cmd_c(cmd_template, g, inst, [f.clone()], [out.clone()], tools_list.view_of(), c, mut cache, mut collected)?
             let implicit: Vec<str> = extra.clone()
             for o in label_outputs_c(g, inst, collected, [f.clone(), out.clone()], c, mut cache)? {
                 implicit.push(o.clone())
@@ -1959,7 +3485,8 @@ priv fn emit_genrule_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
         return stat
     }
     let collected2: Vec<str> = []
-    let cmd2: str = substitute_genrule_cmd_c(cmd_template.clone(), g, inst, inputs.view_of(), outs.view_of(), c, mut cache, mut collected2)?
+    let tools_list2: Vec<str> = genrule_ordered_tools_c(g, inst, c, mut cache)?
+    let cmd2: str = substitute_genrule_cmd_c(cmd_template.clone(), g, inst, inputs.view_of(), outs.view_of(), tools_list2.view_of(), c, mut cache, mut collected2)?
     let mut_exclude: Vec<str> = inputs.clone()
     for o in outs.view_of() {
         mut_exclude.push(o.clone())
@@ -1979,7 +3506,8 @@ priv fn emit_genrule_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
 pub fn substitute_genrule_cmd(cmd: str, g: Graph, inst: Instance, inputs: [str], outs: [str], c: Config) -> str needs { std.sys.Fs } fails { Fault } {
     let cache: EmitCache = new_emit_cache()
     let collected: Vec<str> = []
-    substitute_genrule_cmd_c(cmd, g, inst, inputs, outs, c, mut cache, mut collected)?
+    let tools: Vec<str> = genrule_ordered_tools_c(g, inst, c, mut cache)?
+    substitute_genrule_cmd_c(cmd, g, inst, inputs, outs, tools.view_of(), c, mut cache, mut collected)?
 }
 
 /// Outputs of labels collected from `$(location)`/`$(locations)`
@@ -1995,32 +3523,65 @@ priv fn label_outputs_c(g: Graph, inst: Instance, labels: Vec<str>, exclude: Vec
     let out: Vec<str> = []
     let seen: Map<str, bool> = Map.new<str, bool>()
     for label in labels {
-        let norm: str = label.clone()
-        if norm.starts_with("//") {
-            let colon: i64 = -1i64
-            let i: u64 = 0
-            while i < norm.len() {
-                if colon < 0i64 && norm.byte(i) == ':' {
-                    colon = i.to_i64()
-                }
-                i += 1
+        // Try the label as written first (covers `:name`,
+        // `name:file` and plain module names), then the
+        // normalised spellings (`//pkg:name[:file]` -> `name[:file]`,
+        // `:name` -> `name`).
+        let hit_any: bool = false
+        for cand in location_label_variants(label.clone()) {
+            let outs_cand: Vec<str> = ref_outputs_c(g, inst.variant, cand.clone(), c, mut cache)?
+            if outs_cand.len() > 0 {
+                hit_any = true
             }
-            if colon >= 0i64 {
-                let stripped: str = norm[(colon.to_u64() + 1u64)..norm.len()].clone()
-                norm = stripped
+            for o in outs_cand {
+                if !excl.contains(o) && !seen.contains(o) {
+                    seen.insert(o.clone(), true)
+                    out.push(o.clone())
+                }
+            }
+            if hit_any {
+                break
             }
         }
-        for o in ref_outputs_c(g, inst.variant, norm.clone(), c, mut cache)? {
-            if !excl.contains(o) && !seen.contains(o) {
-                seen.insert(o.clone(), true)
-                out.push(o.clone())
+        // Plain-file and output-relative labels resolve through
+        // the location map's expansion instead.
+        if !hit_any {
+            let mapped: Vec<str> = genrule_plain_entry_c(g, inst, label.clone(), c, mut cache)?
+            for o in mapped {
+                // Output-relative labels expand to a nonexistent
+                // source path here; only real files are deps.
+                if exists_f(o.clone()) && !excl.contains(o) && !seen.contains(o) {
+                    seen.insert(o.clone(), true)
+                    out.push(o.clone())
+                }
             }
         }
     }
     out
 }
 
-priv fn substitute_genrule_cmd_c(cmd: str, g: Graph, inst: Instance, inputs: [str], outs: [str], c: Config, mut cache: EmitCache, mut collected: Vec<str>) -> str needs { std.sys.Fs } fails { Fault } {
+/// Label resolution for `$(location X)`/`$(locations X)`: the
+/// genrule location map first (tools, tool_files, src lists
+/// incl. plain files, output relpaths), then the generic
+/// `ref_outputs_c` resolution (`name:file` file-part included).
+priv fn resolve_label_map_c(g: Graph, inst: Instance, label: str, map: Map<str, Vec<str>>, c: Config, mut cache: EmitCache) -> str needs { std.sys.Fs } fails { Fault } {
+    match map.lookup(label.clone()) {
+        .Some(paths) => return join_paths_ninja(paths),
+        .None => (),
+    }
+    for cand in location_label_variants(label.clone()) {
+        match map.lookup(cand.clone()) {
+            .Some(paths2) => return join_paths_ninja(paths2),
+            .None => (),
+        }
+    }
+    resolve_label_c(g, inst, label.clone(), c, mut cache)?
+}
+
+priv fn substitute_genrule_cmd_c(cmd: str, g: Graph, inst: Instance, inputs: [str], outs: [str], tools: [str], c: Config, mut cache: EmitCache, mut collected: Vec<str>) -> str needs { std.sys.Fs } fails { Fault } {
+    // Label -> paths map (tools/tool_files/srcs/outputs), built
+    // once per command; bare $(location) uses `tools[0]` below.
+    let loc_map: Map<str, Vec<str>> = genrule_label_map_c(g, inst, outs, c, mut cache)?
     // Protect original `$$`, escape remaining `$` for Ninja, then
     // substitute macros (now spelled `$$(...)`), then restore.
     let dd: str = "\u{24}\u{24}"
@@ -2037,7 +3598,7 @@ priv fn substitute_genrule_cmd_c(cmd: str, g: Graph, inst: Instance, inputs: [st
                         let repl_parts: Vec<str> = []
                         for label in split_words(inside) {
                             collected.push(label.clone())
-                            repl_parts.push(resolve_label_c(g, inst, label, c, mut cache)?)
+                            repl_parts.push(resolve_label_map_c(g, inst, label, loc_map.clone(), c, mut cache)?)
                         }
                         let repl: str = join_strs(repl_parts, " ")
                         out = "${out[0..start]}$repl${out[(end + 1)..out.len()]}"
@@ -2057,7 +3618,7 @@ priv fn substitute_genrule_cmd_c(cmd: str, g: Graph, inst: Instance, inputs: [st
                     .Some(end) => {
                         let name: str = trim(out[after..end].clone())
                         collected.push(name.clone())
-                        let repl: str = resolve_label_c(g, inst, name, c, mut cache)?
+                        let repl: str = resolve_label_map_c(g, inst, name, loc_map.clone(), c, mut cache)?
                         out = "${out[0..start]}$repl${out[(end + 1)..out.len()]}"
                     },
                     .None => break,
@@ -2066,8 +3627,9 @@ priv fn substitute_genrule_cmd_c(cmd: str, g: Graph, inst: Instance, inputs: [st
             .None => break,
         }
     }
-    out = replace_all(out.clone(), "\u{24}\u{24}(location)", if inputs.len() > 0 {
-        ninja_escape(inputs[0].clone())
+    // Bare $(location): first tool/tool_file, never a src.
+    out = replace_all(out.clone(), "\u{24}\u{24}(location)", if tools.len() > 0 {
+        ninja_escape(tools[0].clone())
     } else {
         ""
     })
@@ -2085,6 +3647,15 @@ pub fn resolve_label(g: Graph, inst: Instance, label: str, c: Config) -> str nee
 }
 
 priv fn resolve_label_c(g: Graph, inst: Instance, label: str, c: Config, mut cache: EmitCache) -> str needs { std.sys.Fs } fails { Fault } {
+    // `ref_outputs_c` handles `:name`, plain module names and
+    // the `name:file` file-part (gen_dir/<file>); try the label
+    // as written, then its normalised spellings.
+    for cand in location_label_variants(label.clone()) {
+        let outs_cand: Vec<str> = ref_outputs_c(g, inst.variant, cand.clone(), c, mut cache)?
+        if outs_cand.len() > 0 {
+            return join_paths_ninja(outs_cand)
+        }
+    }
     let name: str = label.clone()
     if name.starts_with("//") {
         let last_colon: i64 = -1i64
@@ -2121,6 +3692,45 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
     let gd: str = gen_dir(c, inst)
     let pairs: Vec<(str, str)> = []
     let seen_dest: Map<str, bool> = Map.new<str, bool>()
+    // Arch-specific prebuilt src (`arch.<arch>.src`, the normal
+    // prebuilt_apex form): pick this variant's arch, falling back
+    // riscv64 -> arm64. Top-level `src` remains the fallback below.
+    let arch_fields: Vec<Prop> = m.struct_prop("arch")
+    let mut_arch_src: str = ""
+    let arch_try: Vec<str> = [inst.variant.arch.clone(), "arm64".clone()]
+    let ai: u64 = 0u64
+    while ai < arch_try.len() {
+        if ai == 1u64 && inst.variant.arch != "riscv64" {
+            break
+        }
+        for af in arch_fields {
+            if af.name == arch_try[ai] {
+                if af.value is .Struct(subf) {
+                    for sf in subf {
+                        if sf.name == "src" {
+                            mut_arch_src = sf.value.str_or("")
+                        }
+                    }
+                }
+            }
+        }
+        if mut_arch_src.len() > 0u64 {
+            break
+        }
+        ai += 1
+    }
+    if mut_arch_src.len() > 0u64 {
+        let fname2: str = m.str_prop("filename", "")
+        let dest_name: str = if fname2.len() > 0u64 {
+            fname2
+        } else if m.bool_prop("filename_from_src", false) {
+            notdir_of(mut_arch_src.clone())
+        } else {
+            inst.base.clone()
+        }
+        pairs.push((join_fs(m.dir, mut_arch_src), "$gd/$dest_name"))
+        return pairs
+    }
     let src: str = m.str_prop("src", "")
     if src.len() > 0 {
         if src.starts_with(":") || src.contains(":") {
@@ -2136,10 +3746,41 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
         }
         return pairs
     }
+    // srcs-style dests: `prebuilt_*` kinds install under
+    // <partition>/<sub_dir> (honouring the parallel `dsts`
+    // mapping and implicit filename_from_src), cc_prebuilts
+    // keep the gen-dir dest. Uninstallable prebuilts stay in
+    // the gen dir either way.
+    let kind0: str = m.kind.clone()
+    let is_cc_pre: bool = kind0.starts_with("cc_prebuilt")
+    let is_generic_pre: bool = (kind0.starts_with("prebuilt_") || kind0 == "prebuilt" || kind0 == "prebuilt_host") && !is_cc_pre
+    let dsts: Vec<str> = m.list_prop("dsts")
+    let installable0: bool = m.bool_prop("installable", true)
+    let dst_idx: u64 = 0u64
     for pat in m.list_prop("srcs") {
         if pat.starts_with(":") || pat.contains(":") {
             for o in ref_outputs_c(g, inst.variant, pat.clone(), c, mut cache)? {
-                let d2: str = "$gd/${sanitize_rel(o.clone())}"
+                let d2: str = ""
+                if is_generic_pre {
+                    let dst_entry: str = if dst_idx < dsts.len() {
+                        dsts[dst_idx].clone()
+                    } else {
+                        ""
+                    }
+                    let fname_part: str = if dst_entry.len() > 0 {
+                        dst_entry.clone()
+                    } else {
+                        notdir_of(o.clone())
+                    }
+                    if installable0 {
+                        d2 = join_fs(prebuilt_install_dir(c, inst), fname_part.clone())
+                    } else {
+                        d2 = "$gd/${sanitize_rel(fname_part.clone())}"
+                    }
+                } else {
+                    d2 = "$gd/${sanitize_rel(o.clone())}"
+                }
+                dst_idx += 1u64
                 if !seen_dest.contains(d2) {
                     seen_dest.insert(d2.clone(), true)
                     pairs.push((o.clone(), d2))
@@ -2147,7 +3788,27 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
             }
         } else {
             for f in expand_pattern_c(m.dir, pat.clone(), mut cache)? {
-                let d3: str = "$gd/${sanitize_rel(module_rel(m.dir, f.clone()))}"
+                let d3: str = ""
+                if is_generic_pre {
+                    let dst_entry2: str = if dst_idx < dsts.len() {
+                        dsts[dst_idx].clone()
+                    } else {
+                        ""
+                    }
+                    let fname_part2: str = if dst_entry2.len() > 0 {
+                        dst_entry2.clone()
+                    } else {
+                        notdir_of(f.clone())
+                    }
+                    if installable0 {
+                        d3 = join_fs(prebuilt_install_dir(c, inst), fname_part2.clone())
+                    } else {
+                        d3 = "$gd/${sanitize_rel(fname_part2.clone())}"
+                    }
+                } else {
+                    d3 = "$gd/${sanitize_rel(module_rel(m.dir, f.clone()))}"
+                }
+                dst_idx += 1u64
                 if !seen_dest.contains(d3) {
                     seen_dest.insert(d3.clone(), true)
                     pairs.push((f.clone(), d3))
@@ -2159,7 +3820,7 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
 }
 
 priv fn emit_prebuilt(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
-    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     for pr in prebuilt_src_dests_c(g, idx, c, mut cache)? {
         write_edge(mut w, [pr.1.clone()], "slice_copy", [pr.0.clone()], [])?
         stat.edges += 1u64
@@ -2173,47 +3834,142 @@ priv fn emit_prebuilt(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cac
 priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
-    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
-    // Expand `srcs` globs first (`src/**/*.rs` is the norm);
-    // the raw-pattern `rust_root` fallback only sees literals.
-    let (root, other_rs) = rust_root_c(m, c, mut cache)?
+    let kind: str = m.kind.clone()
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let gd: str = gen_dir(c, inst)
+    // Expand `srcs` globs first (`src/**/*.rs` is the norm); the
+    // raw-pattern `rust_root` fallback only sees literals.
+    // rust_aconfig_library has no srcs: its crate root is the
+    // generated src/lib.rs, generated just below.
+    let (root, other_rs) = if kind == "rust_aconfig_library" {
+        let no_rs: Vec<str> = src_files_c(m, c, mut cache)?
+        let others: Vec<str> = []
+        for f in no_rs.view_of() {
+            if f.ends_with(".rs") {
+                others.push(f.clone())
+            }
+        }
+        (aconfig_rust_lib_path(c, inst), others)
+    } else {
+        rust_root_g_c(g, idx, c, mut cache)?
+    }
     if root.len() == 0 {
         stat.unknown += 1u64
         return stat
     }
+    if kind == "rust_aconfig_library" {
+        let cache_p: str = aconfig_cache_for_inst(g, inst, c)
+        if cache_p.len() > 0 {
+            write_edge(mut w, [root.clone()], "slice_aconfig_create_rust_lib", [cache_p.clone()], [
+                Prop { name: "mode", value: .Str(aconfig_mode(m)) },
+                Prop { name: "outdir", value: .Str(gd.clone()) },
+            ])?
+            stat.edges += 1u64
+        } else {
+            stat.partial += 1u64
+        }
+    }
+    // Extern crates come from the rust dep props (rust/compiler.go
+    // compilerDeps): rustlibs, proc_macros, rlibs, stdlibs,
+    // no_std_rlibs. (`deps`/`static_deps`/`proc_macro_deps` are
+    // not Soong rust props and are intentionally not read here.)
     let externs: Vec<str> = []
+    let extern_seen: Map<str, bool> = Map.new<str, bool>()
     let implicit: Vec<str> = []
-    for key in ["deps", "static_deps", "proc_macro_deps"] {
+    let dep_keys: Vec<str> = ["rustlibs", "proc_macros", "rlibs", "stdlibs", "no_std_rlibs"]
+    for key in dep_keys.view_of() {
         for dep_name in m.list_prop(key) {
-            match find_inst(g, inst.variant, dep_name.clone(), c) {
+            match find_inst(g, inst.variant, rust_dep_name(dep_name.clone()), c) {
                 .Some(didx) => {
                     let dep: Instance = g.instances[didx]
                     let crate_name: str = crate_name_of(dep)
-                    let path: str = rust_output(c, dep)
-                    externs.push("--extern $crate_name=$path")
-                    implicit.push(path.clone())
+                    if !extern_seen.contains(crate_name.clone()) {
+                        extern_seen.insert(crate_name.clone(), true)
+                        let path: str = rust_output(c, dep)
+                        externs.push("--extern $crate_name=$path")
+                        implicit.push(path.clone())
+                    }
                 },
                 .None => (),
             }
         }
     }
-    // $in is the crate root only; sibling sources and shared-lib
+    // rust_aconfig_library auto rustlibs (codegen/
+    // rust_aconfig_library.go SourceProviderDeps), when present.
+    if kind == "rust_aconfig_library" {
+        for dep_name in ["libaconfig_storage_read_api", "liblazy_static", "liblogger", "liblog_rust"] {
+            match find_inst(g, inst.variant, dep_name.clone(), c) {
+                .Some(didx) => {
+                    let dep: Instance = g.instances[didx]
+                    let crate_name: str = crate_name_of(dep)
+                    if !extern_seen.contains(crate_name.clone()) {
+                        extern_seen.insert(crate_name.clone(), true)
+                        let path: str = rust_output(c, dep)
+                        externs.push("--extern $crate_name=$path")
+                        implicit.push(path.clone())
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    // $in is the crate root only; sibling sources and native-lib
     // outputs are implicit deps (ordering, not positional input).
+    // Native deps also contribute `-L native=<dir>` (and, for
+    // static archives, a `-C link-args=<archive>`), folded into
+    // the $rustflags var because slice_rustc has no link-args var.
     let ins: Vec<str> = [root.clone()]
     for f in other_rs.view_of() {
         implicit.push(f.clone())
     }
+    let extra_flags: Vec<str> = []
     for dep_name in m.list_prop("shared_libs") {
-        match find_inst(g, inst.variant, dep_name.clone(), c) {
+        match find_inst(g, inst.variant, rust_dep_name(dep_name.clone()), c) {
             .Some(didx) => {
                 for o in module_outputs_c(g, didx, c, mut cache)? {
                     implicit.push(o.clone())
+                    extra_flags.push("-L native=${dir_part(o.clone())}")
                 }
             },
             .None => (),
         }
     }
+    for key in ["static_libs", "whole_static_libs"] {
+        for dep_name in m.list_prop(key) {
+            match find_inst(g, inst.variant, rust_dep_name(dep_name.clone()), c) {
+                .Some(didx) => {
+                    for o in module_outputs_c(g, didx, c, mut cache)? {
+                        implicit.push(o.clone())
+                        extra_flags.push("-L native=${dir_part(o.clone())}")
+                        extra_flags.push("-C link-args=$o")
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
     implicit = dedup_strs(implicit)
+    // rustflags: features/cfgs as --cfg (compiler.go
+    // featuresToFlags/cfgsToFlags, Soong single-quoting), the
+    // `flags` prop (NOT `rustflags`), native-link additions,
+    // then `ld_flags` as -C link-args (compiler.go compilerFlags
+    // folds Ld_flags into link flags, which rustc takes here).
+    let rustflags: Vec<str> = []
+    for f in m.list_prop("features") {
+        rustflags.push("--cfg 'feature=\"${f.clone()}\"'")
+    }
+    for cfgv in m.list_prop("cfgs") {
+        rustflags.push("--cfg '${cfgv.clone()}'")
+    }
+    for f in m.list_prop("flags") {
+        rustflags.push(f.clone())
+    }
+    for f in extra_flags.view_of() {
+        rustflags.push(f.clone())
+    }
+    for f in m.list_prop("ld_flags") {
+        rustflags.push("-C link-args=${f.clone()}")
+    }
     let edition: str = m.str_prop("edition", "2021")
     let opt_level: str = m.str_prop("opt_level", "2")
     let out: str = rust_output(c, inst)
@@ -2221,7 +3977,7 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
         Prop { name: "edition", value: .Str(edition) },
         Prop { name: "crate_type", value: .Str(crate_type_of(m.kind.clone())) },
         Prop { name: "crate_name", value: .Str(crate_name_of(inst)) },
-        Prop { name: "rustflags", value: .Str(join_strs(m.list_prop("rustflags"), " ")) },
+        Prop { name: "rustflags", value: .Str(join_strs(dedup_strs(rustflags), " ")) },
         Prop { name: "opt_level", value: .Str(opt_level) },
         Prop { name: "externs", value: .Str(join_strs(externs, " ")) },
     ])?
@@ -2229,58 +3985,336 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     stat
 }
 
+// ---------------------------------------------------------------------
+// aconfig emitters (rule names/vars: see the note above
+// aconfig_cache_path).
+
+/// aconfig_declarations: one slice_aconfig_create_cache edge over
+/// the expanded `srcs` producing both aconfig-cache.pb and
+/// aconfig-flags.txt. Values files (release_config_values and/or
+/// value-set deps matching `package`) ride in $in and are also
+/// spelled out as `--values` in the $values rsp fragment.
+priv fn emit_aconfig_declarations_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let srcs: Vec<str> = expanded_prop_files_c(g, idx, "srcs", c, mut cache)?
+    let values: Vec<str> = aconfig_declarations_values_c(g, idx, c, mut cache)?
+    let pkg: str = m.str_prop("package", "")
+    let container: str = m.str_prop("container", "")
+    // emit.blood contract for slice_aconfig_create_cache:
+    // $in = srcs + values files; `container` is the preformatted
+    // "--container <name>" fragment (or empty); `declarations` /
+    // `values` are the rsp fragments. `exportable` has no
+    // create-cache flag in Soong (provider-only), so it is not
+    // passed to the rule.
+    let ins: Vec<str> = srcs.clone()
+    for v in values.view_of() {
+        if !ins.contains(v.clone()) {
+            ins.push(v.clone())
+        }
+    }
+    let decl_frag: Vec<str> = []
+    for s in srcs.view_of() {
+        decl_frag.push("--declarations ${s.clone()}")
+    }
+    let values_frag: Vec<str> = []
+    for v in values.view_of() {
+        values_frag.push("--values ${v.clone()}")
+    }
+    let container_frag: str = if container.len() > 0 {
+        "--container $container"
+    } else {
+        "".clone()
+    }
+    let gd: str = gen_dir(c, inst)
+    write_edge(mut w, [aconfig_cache_path(c, inst), aconfig_flags_txt_path(c, inst)], "slice_aconfig_create_cache", ins, [
+        Prop { name: "package", value: .Str(pkg.clone()) },
+        Prop { name: "outdir", value: .Str(gd.clone()) },
+        Prop { name: "container", value: .Str(container_frag) },
+        Prop { name: "declarations", value: .Str(join_strs(decl_frag, " ")) },
+        Prop { name: "values", value: .Str(join_strs(values_frag, " ")) },
+    ])?
+    stat.edges += 1u64
+    stat
+}
+
+/// aconfig_declarations_group: phony marker over the group's
+/// cache/srcjar outputs (module_outputs names the real files).
+priv fn emit_aconfig_group_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let outs: Vec<str> = aconfig_group_outputs_c(g, idx, c, mut cache)?
+    let marker: str = "${gen_dir(c, inst)}/${inst.base}.group"
+    write_edge(mut w, [marker], "phony", outs, [])?
+    stat.edges += 1u64
+    stat
+}
+
+/// all_aconfig_declarations: phony edge producing the provider
+/// output names over every aconfig_declarations cache in the
+/// graph (the singleton's storage/textproto rules in
+/// all_aconfig_declarations.go have no assigned slice rule yet).
+priv fn emit_all_aconfig_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let caches: Vec<str> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for i in 0..g.instances.len() {
+        if g.instances[i].module.kind == "aconfig_declarations" {
+            let pth: str = aconfig_cache_path(c, g.instances[i])
+            if !seen.contains(pth) {
+                seen.insert(pth.clone(), true)
+                caches.push(pth)
+            }
+        }
+    }
+    write_edge(mut w, all_aconfig_outputs(c, inst), "phony", caches, [])?
+    stat.edges += 1u64
+    stat
+}
+
+/// Output file name of a non-library python module: explicit
+/// `filename`, else (`stem` or module name) + `suffix`.
+pub fn python_out_name(m: Module, inst: Instance) -> str {
+    let fname: str = m.str_prop("filename", "")
+    if fname.len() > 0 {
+        return fname
+    }
+    let stem: str = m.str_prop("stem", "")
+    let base_name: str = if stem.len() > 0 {
+        stem
+    } else {
+        inst.base.clone()
+    }
+    let suffix: str = m.str_prop("suffix", "")
+    "$base_name$suffix"
+}
+
+/// Zip file name advertised and emitted for a python library.
+pub fn python_library_zip_name(m: Module, inst: Instance) -> str {
+    let n: str = python_out_name(m, inst)
+    if n.ends_with(".zip") {
+        n
+    } else {
+        "$n.zip"
+    }
+}
+
+/// Staging prefix from `pkg_path` (cleaned; `is_internal`
+/// modules stage under `internal/` first, as in Soong).
+pub fn python_pkg_prefix(m: Module) -> str {
+    let raw: str = m.str_prop("pkg_path", "")
+    let cleaned: str = ""
+    let end: u64 = 0u64
+    while end < raw.len() && raw.byte(raw.len() - 1u64 - end) == '/' {
+        end += 1u64
+    }
+    if end > 0u64 && end < raw.len() {
+        cleaned = raw[0..(raw.len() - end)].clone()
+    } else {
+        cleaned = raw.clone()
+    }
+    let base_pkg: str = if cleaned == "." || cleaned == "/" {
+        ""
+    } else {
+        cleaned.clone()
+    }
+    if m.bool_prop("is_internal", false) {
+        if base_pkg.len() > 0 {
+            return "internal/$base_pkg"
+        }
+        return "internal"
+    }
+    base_pkg
+}
+
+priv fn python_stage_dest(stagedir: str, pkg: str, rel: str) -> str {
+    if pkg.len() > 0 {
+        return "$stagedir/$pkg/$rel"
+    }
+    "$stagedir/$rel"
+}
+
+/// Data files of a python module: `data`,
+/// `device_common_data`, `device_first_data` (files/globs/refs)
+/// plus `java_data` module outputs, deduped in listed order.
+priv fn python_data_files_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let out: Vec<str> = []
+    for key in ["data", "device_common_data", "device_first_data"] {
+        for f in expanded_prop_files_c(g, idx, key, c, mut cache)? {
+            if !out.contains(f.clone()) {
+                out.push(f.clone())
+            }
+        }
+    }
+    for entry in inst.module.list_prop("java_data") {
+        let files_j: Vec<str> = []
+        if entry.starts_with(":") || entry.contains(":") {
+            files_j = ref_outputs_c(g, inst.variant, entry.clone(), c, mut cache)?
+        } else {
+            match find_inst(g, inst.variant, entry.clone(), c) {
+                .Some(jidx) => {
+                    files_j = module_outputs_c(g, jidx, c, mut cache)?
+                },
+                .None => {
+                    files_j = expand_pattern_c(inst.module.dir, entry.clone(), mut cache)?
+                },
+            }
+        }
+        for f2 in files_j {
+            if !out.contains(f2.clone()) {
+                out.push(f2.clone())
+            }
+        }
+    }
+    out
+}
+
 priv fn emit_python_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
-    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
-    if m.kind.clone() == "python_library" || m.kind.clone() == "python_library_host" {
-        let files: Vec<str> = src_files_c(m, c, mut cache)?
-        write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.pylib"], "phony", files, [])?
-        stat.edges += 1u64
-        return stat
-    }
-    // Stage sources preserving module-relative layout (packages).
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let is_library: bool = m.kind.clone() == "python_library" || m.kind.clone() == "python_library_host"
+    // Stage sources preserving module-relative layout (packages):
+    // own srcs/data under this module's pkg_path, dependency
+    // srcs/data (transitively through `libs`) under each dep's
+    // own pkg_path.
     let stagedir: str = "${gen_dir(c, inst)}/pyroot"
-    let files: Vec<str> = src_files_c(m, c, mut cache)?
+    let pkg: str = python_pkg_prefix(m)
+    let files: Vec<str> = expanded_prop_files_c(g, idx, "srcs", c, mut cache)?
     let ins: Vec<str> = []
     for f in files.view_of() {
         let rel: str = module_rel(m.dir, f)
-        let dest: str = "$stagedir/$rel"
+        let dest: str = python_stage_dest(stagedir.clone(), pkg.clone(), rel)
         write_edge(mut w, [dest.clone()], "slice_copy", [f.clone()], [])?
         stat.edges += 1u64
         if !ins.contains(dest.clone()) {
             ins.push(dest)
         }
     }
+    for f in python_data_files_c(g, idx, c, mut cache)? {
+        let rel_d: str = module_rel(m.dir, f.clone())
+        let dest_d: str = python_stage_dest(stagedir.clone(), pkg.clone(), rel_d)
+        if ins.contains(dest_d.clone()) {
+            continue
+        }
+        write_edge(mut w, [dest_d.clone()], "slice_copy", [f.clone()], [])?
+        stat.edges += 1u64
+        ins.push(dest_d)
+    }
+    if is_library {
+        // Real zip output, matching `module_outputs`.
+        let zip_name: str = python_library_zip_name(m, inst)
+        write_edge(mut w, ["${gen_dir(c, inst)}/$zip_name"], "slice_python_zip", ins, [
+            Prop { name: "main_py", value: .Str("") },
+            Prop { name: "srcdir", value: .Str(stagedir.clone()) },
+        ])?
+        stat.edges += 1u64
+        return stat
+    }
+    // Transitive `libs` deps, each staged under its own pkg_path.
+    let work: Vec<u64> = []
+    let seen_deps: Map<u64, bool> = Map.new<u64, bool>()
+    seen_deps.insert(idx, true)
     for dep_name in m.list_prop("libs") {
         match find_inst(g, inst.variant, dep_name.clone(), c) {
-            .Some(didx) => {
-                let dep: Instance = g.instances[didx]
-                for o in module_outputs_c(g, didx, c, mut cache)? {
-                    let rel2: str = module_rel(dep.module.dir.clone(), o.clone())
-                    let dest2: str = "$stagedir/$rel2"
-                    write_edge(mut w, [dest2.clone()], "slice_copy", [o.clone()], [])?
-                    stat.edges += 1u64
-                    if !ins.contains(dest2.clone()) {
-                        ins.push(dest2)
-                    }
+            .Some(d0) => {
+                if !seen_deps.contains(d0) {
+                    seen_deps.insert(d0, true)
+                    work.push(d0)
                 }
             },
             .None => (),
         }
     }
-    let fname: str = m.str_prop("filename", "")
-    let out_name: str = if fname.len() > 0 {
-        fname
-    } else {
-        inst.base.clone()
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let didx: u64 = work[wi]
+        wi += 1u64
+        let dep: Instance = g.instances[didx]
+        let dep_pkg: str = python_pkg_prefix(dep.module)
+        let dep_is_py: bool = dep.module.kind.clone().starts_with("python_")
+        let dep_files: Vec<str> = []
+        if dep_is_py {
+            for f3 in expanded_prop_files_c(g, didx, "srcs", c, mut cache)? {
+                if !dep_files.contains(f3.clone()) {
+                    dep_files.push(f3.clone())
+                }
+            }
+            for f4 in python_data_files_c(g, didx, c, mut cache)? {
+                if !dep_files.contains(f4.clone()) {
+                    dep_files.push(f4.clone())
+                }
+            }
+        } else {
+            dep_files = module_outputs_c(g, didx, c, mut cache)?
+        }
+        for o in dep_files {
+            let rel2: str = module_rel(dep.module.dir.clone(), o.clone())
+            let dest2: str = python_stage_dest(stagedir.clone(), dep_pkg.clone(), rel2)
+            if ins.contains(dest2.clone()) {
+                continue
+            }
+            write_edge(mut w, [dest2.clone()], "slice_copy", [o.clone()], [])?
+            stat.edges += 1u64
+            ins.push(dest2)
+        }
+        for sub_name in dep.module.list_prop("libs") {
+            match find_inst(g, dep.variant, sub_name.clone(), c) {
+                .Some(sidx) => {
+                    if !seen_deps.contains(sidx) {
+                        seen_deps.insert(sidx, true)
+                        work.push(sidx)
+                    }
+                },
+                .None => (),
+            }
+        }
     }
-    let main_name: str = m.str_prop("main", "")
+    let out_name: str = python_out_name(m, inst)
+    // Main entry point: `main` prop, else <module>.py; matched
+    // against staged srcs by module-relative path (basename
+    // fallback kept). Missing main is a partial build.
     let main_py: str = ""
-    for f in files.view_of() {
-        let bn: str = notdir_of(f.clone())
-        if bn == main_name || bn == "$main_name.py" {
-            main_py = module_rel(m.dir, f)
+    if m.bool_prop("autorun", true) {
+        let main_name: str = m.str_prop("main", "")
+        let desired: str = if main_name.len() > 0 {
+            main_name.clone()
+        } else {
+            "${inst.base}.py"
+        }
+        let found_rel: str = ""
+        for f in files.view_of() {
+            let rel3: str = module_rel(m.dir, f)
+            let bn3: str = notdir_of(f.clone())
+            if rel3 == desired || bn3 == desired || rel3 == "$desired.py" || bn3 == "$desired.py" {
+                found_rel = rel3.clone()
+            }
+        }
+        if found_rel.len() > 0 {
+            let staged_rel: str = if pkg.len() > 0 {
+                "$pkg/$found_rel"
+            } else {
+                found_rel.clone()
+            }
+            // slice_python_zip copies $srcdir/$main_py to
+            // $srcdir/__main__.py; when the staged main already
+            // is __main__.py at the root that copy is a
+            // same-file no-op error, so skip it (zipapp finds
+            // the staged __main__.py itself).
+            if staged_rel == "__main__.py" {
+                main_py = ""
+            } else {
+                main_py = if pkg.len() > 0 {
+                    "$pkg/$found_rel"
+                } else {
+                    found_rel.clone()
+                }
+            }
+        } else {
+            stat.partial += 1u64
         }
     }
     write_edge(mut w, ["${gen_dir(c, inst)}/$out_name"], "slice_python_zip", ins, [
@@ -2302,23 +4336,50 @@ pub fn module_rel(m_dir: str, f: str) -> str {
 
 
 
+/// Output file name of an `sh_*` module: explicit `filename`,
+/// else the source basename when `filename_from_src`, else the
+/// module name.
+pub fn sh_out_name(m: Module, inst: Instance) -> str {
+    let fname: str = m.str_prop("filename", "")
+    if fname.len() > 0 {
+        return fname
+    }
+    let src: str = m.str_prop("src", "")
+    if m.bool_prop("filename_from_src", false) && src.len() > 0 {
+        return notdir_of(src)
+    }
+    inst.base.clone()
+}
+
+/// Full output path of an `sh_*` module, honouring `sub_dir`.
+pub fn sh_out_path(c: Config, inst: Instance) -> str {
+    let gd: str = gen_dir(c, inst)
+    let name: str = sh_out_name(inst.module, inst)
+    let sub: str = inst.module.str_prop("sub_dir", "")
+    if sub.len() > 0 {
+        return "$gd/$sub/$name"
+    }
+    "$gd/$name"
+}
+
 priv fn emit_sh(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
-    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     let src: str = m.str_prop("src", "")
     if src.len() == 0 {
         stat.unknown += 1u64
         return stat
     }
-    let fname: str = m.str_prop("filename", "")
-    let out_name: str = if fname.len() > 0 {
-        fname
-    } else {
-        notdir_of(src.clone())
-    }
-    write_edge(mut w, ["${gen_dir(c, inst)}/$out_name"], "slice_copy_exec", [join_fs(m.dir, src)], [])?
+    write_edge(mut w, [sh_out_path(c, inst)], "slice_copy_exec", [join_fs(m.dir, src)], [])?
     stat.edges += 1u64
+    // `init_rc` files install alongside init scripts; stage a
+    // copy under gen_dir/init/<basename> so dependents see them.
+    for rc in m.list_prop("init_rc") {
+        let dest_rc: str = "${gen_dir(c, inst)}/init/${notdir_of(rc.clone())}"
+        write_edge(mut w, [dest_rc], "slice_copy", [join_fs(m.dir, rc)], [])?
+        stat.edges += 1u64
+    }
     stat
 }
 
@@ -2498,3 +4559,4 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
     w.buf.push_str("]}\n")
     count
 }
+

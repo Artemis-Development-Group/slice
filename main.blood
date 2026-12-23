@@ -46,7 +46,7 @@ priv struct Logger {
     pub verbose: bool,
 }
 
-priv fn Logger.open(path: str, verbose: bool) -> Logger needs { std.sys.Fs } fails { Fault } {
+pub fn Logger.open(path: str, verbose: bool) -> Logger needs { std.sys.Fs } fails { Fault } {
     if path.len() == 0 {
         return Logger { fd: .None, buf: std.bytes.Bytes.new(), verbose: verbose }
     }
@@ -172,6 +172,90 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std
             let cfg_val2: Value = parse_json(cfg_bytes2, auto_cfg)?
             c.apply_json(cfg_val2)
         }
+        // Kati-generated variables under the output dir, applied
+        // after the top copy so out wins over top (CLI flags and
+        // `--config` above still win: they apply after this block,
+        // and `--config` suppresses this read entirely). Real Soong
+        // writes `<out>/soong/soong.variables` (product-suffixed
+        // `soong.<product>.variables`); we also honour the plain
+        // `<out>/soong.variables` spelling. The effective out dir
+        // is resolved here (before `apply_opts`/`apply_env`) from
+        // `--out`, else `SLICE_OUT`, else the default.
+        let eff_out: str = if opts.out_dir.len() > 0 {
+            opts.out_dir.clone()
+        } else {
+            match std.sys.Env.var("SLICE_OUT") {
+                .Some(v) => if v.len() > 0 { v } else { "out" },
+                .None => "out",
+            }
+        }
+        let out_root: str = if eff_out.starts_with("/") {
+            eff_out.clone()
+        } else {
+            join_fs(c.top, eff_out.clone())
+        }
+        let out_candidates: Vec<str> = [
+            join_fs(out_root.clone(), "soong.variables"),
+            join_fs(join_fs(out_root.clone(), "soong"), "soong.variables"),
+        ]
+        for out_cfg in out_candidates {
+            if exists_f(out_cfg.clone()) {
+                let cfg_bytes3: Vec<u8> = read_bytes_f(out_cfg.clone())?
+                let cfg_val3: Value = parse_json(cfg_bytes3, out_cfg.clone())?
+                c.apply_json(cfg_val3)
+            }
+        }
+        // Product-suffixed variables Soong actually writes:
+        // `<out>/soong/soong.<product>.variables` plus its
+        // `soong.<product>.extra.variables` sidecar. Pick the file
+        // for the requested product (`--product`, else the config's)
+        // when known; with no product match, use the file only when
+        // exactly one candidate exists (never guess among several).
+        // The sidecar applies after the main file, in addition to
+        // the top-level/plain reads above.
+        let want_product: str = if opts.product.len() > 0 {
+            opts.product.clone()
+        } else {
+            c.product.clone()
+        }
+        let soong_dir: str = join_fs(out_root.clone(), "soong")
+        let soong_entries: Vec<std.sys.DirEntry> = try {
+            list_f(soong_dir.clone())?
+        } catch {
+            Fault { .. } => []
+        }
+        let var_files: Vec<str> = []
+        for entry in soong_entries {
+            let ename: str = entry.name.clone()
+            if ename.starts_with("soong.") && ename.ends_with(".variables") && !ename.ends_with(".extra.variables") {
+                var_files.push(ename)
+            }
+        }
+        let chosen_var: str = ""
+        if want_product.len() > 0u64 {
+            let want_name: str = "soong.$want_product.variables"
+            for vf in var_files.clone() {
+                if vf == want_name {
+                    chosen_var = vf.clone()
+                }
+            }
+        }
+        if chosen_var.len() == 0u64 && var_files.len() == 1u64 {
+            chosen_var = var_files[0].clone()
+        }
+        if chosen_var.len() > 0u64 {
+            let chosen_path: str = join_fs(soong_dir.clone(), chosen_var.clone())
+            let cfg_bytes4: Vec<u8> = read_bytes_f(chosen_path)?
+            let cfg_val4: Value = parse_json(cfg_bytes4, chosen_path)?
+            c.apply_json(cfg_val4)
+            let extra_name: str = "${chosen_var[0..(chosen_var.len() - 10u64)].clone()}.extra.variables"
+            let extra_path: str = join_fs(soong_dir.clone(), extra_name)
+            if exists_f(extra_path.clone()) {
+                let cfg_bytes5: Vec<u8> = read_bytes_f(extra_path.clone())?
+                let cfg_val5: Value = parse_json(cfg_bytes5, extra_path)?
+                c.apply_json(cfg_val5)
+            }
+        }
     }
     apply_opts(mut c, opts)
     apply_env(mut c)?
@@ -232,7 +316,9 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     let stub_path: str = join_fs(slice_dir, stub_name(c))
     let makevars_path: str = join_fs(slice_dir, makevars_name(c))
     let minfo_path: str = std.path.join(slice_dir, "module-info.json")
-    if !opts.force && stored == fp && exists_f(ninja_path) && exists_f(stub_path) && exists_f(makevars_path) && exists_f(minfo_path) {
+    let combined_path: str = join_fs(c.out_dir, combined_ninja_name(c))
+    let soong_ninja_path: str = join_fs(join_fs(c.out_dir, "soong"), "build.ninja")
+    if !opts.force && stored == fp && exists_f(ninja_path) && exists_f(stub_path) && exists_f(makevars_path) && exists_f(minfo_path) && exists_f(combined_path) && exists_f(soong_ninja_path) {
         std.sys.Stdio.eprintln("slice: up to date (no generation work)")
         lg.flush_quiet()
         if opts.run {
@@ -242,9 +328,9 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     }
 
     status(mut lg, "slice: loading modules (parse cache: $cache_dir)")
-    let modules: Vec<Module> = load_modules(mut lg, c, bp_files, mk_files, cache_dir)?
-    status(mut lg, "slice: loaded ${modules.len()} modules")
     let emit_all: bool = opts.all || opts.targets.len() == 0
+    let modules: Vec<Module> = load_modules(mut lg, c, bp_files, mk_files, cache_dir, emit_all)?
+    status(mut lg, "slice: loaded ${modules.len()} modules")
     status(mut lg, "slice: resolving module graph (lenient=${c.lenient})")
     let graph: Graph = build_graph(move modules, c, opts.targets, emit_all)?
     status(mut lg, "slice: graph ready (${graph.instances.len()} instances, ${graph.warnings.len()} warnings)")
@@ -258,6 +344,7 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     status(mut lg, "slice: emitting Ninja manifest")
     let stat: EmitStat = emit_graph(graph, c, tmp_path, opts.targets, mut lg)?
     rename_f(tmp_path, ninja_path)?
+    write_soong_wrappers(c)?
     status(mut lg, "slice: emitted ${stat.edges} graph edges")
 
     let stubs: u64 = emit_mk_stubs(graph, c, stub_path)?
@@ -271,8 +358,11 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     if stat.unknown > 0u64 {
         warn(mut lg, "slice: ${stat.unknown} module(s) use types Slice does not fully implement yet (emitted as phony stubs; see docs/ROADMAP.md)")
     }
+    if stat.partial > 0u64 {
+        warn(mut lg, "slice: ${stat.partial} module(s) emitted in reduced form (partial implementations; see docs/ROADMAP.md)")
+    }
     status(mut lg, "slice: emitted make stubs ($stubs) and module-info ($minfo entries)")
-    warn(mut lg, "slice: wrote $ninja_path (${stat.edges} edges, $stubs make-stub modules, $minfo module-info entries)")
+    warn(mut lg, "slice: wrote $ninja_path (${stat.edges} edges, $stubs make-stub modules, $minfo module-info entries) and Soong-compat wrappers $combined_path + $soong_ninja_path")
     if opts.run {
         return run_ninja(c, opts)?
     }
@@ -508,13 +598,8 @@ priv fn dir_visited_key(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn visited_contains(visited: Vec<str>, key: str) -> bool {
-    for v in visited {
-        if v == key {
-            return true
-        }
-    }
-    false
+priv fn visited_contains(visited: Map<str, bool>, key: str) -> bool {
+    visited.contains(key)
 }
 
 /// BoardConfig seeding (config side of P0-2): an explicit
@@ -594,6 +679,87 @@ priv fn makevars_name(c: Config) -> str {
     }
 }
 
+priv fn combined_ninja_name(c: Config) -> str {
+    if c.product.len() > 0 {
+        "build-${c.product}.ninja"
+    } else {
+        "build-default.ninja"
+    }
+}
+
+/// Drops `subninja` lines pointing at a Soong/Slice manifest, for
+/// preserving a pre-existing Kati `build<suffix>.ninja` (which would
+/// otherwise re-include the manifest Slice is about to wrap).
+priv fn strip_soong_subninjas(text: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let t: str = trim(line.clone())
+        let is_soong_sub: bool = t.starts_with("subninja ") && (t.contains("soong/build.ninja") || t.contains("slice/build.ninja") || t.contains("combined"))
+        if !is_soong_sub {
+            b.push_str(line)
+            b.push_byte('\n')
+        }
+    }
+    bytes_to_str(b)
+}
+
+/// Soong-compat output layout (drop-in): the canonical manifest
+/// stays `<out>/slice/build.ninja`, and two thin wrappers are
+/// written beside it — `<out>/build-<product|default>.ninja`
+/// (the combined file build systems look for; real Soong names
+/// this `combined<suffix>.ninja`, see `ui/build/build.go`) and
+/// `<out>/soong/build.ninja` (Soong's own manifest location).
+/// Both are tiny `subninja` wrappers rather than copies (a copy
+/// of a multi-GB manifest would be pure waste). Ninja resolves
+/// `subninja` paths against the invocation cwd, so the target is
+/// spelled top-relative (or absolute when the out dir is), exactly
+/// like Soong's combined template — invoke from the top:
+/// `ninja -f <out>/build-<product>.ninja`. No `builddir` line is
+/// emitted here: `slice/build.ninja` sets it itself. A
+/// pre-existing non-Slice `build<suffix>.ninja` is Kati output:
+/// it is preserved (Soong subninja lines stripped) as
+/// `build<suffix>.kati.ninja` and included first — the same
+/// kati-before-soong order as Soong's combined template — as is
+/// `build<suffix>-package.ninja` when present.
+priv fn write_soong_wrappers(c: Config) -> () needs { std.sys.Fs } fails { Fault } {
+    let suffix: str = if c.product.len() > 0 { "-${c.product}" } else { "" }
+    let combined_path: str = join_fs(c.out_dir, combined_ninja_name(c))
+    let kati_copy_name: str = if c.product.len() > 0 { "build-${c.product}.kati.ninja" } else { "build-default.kati.ninja" }
+    let kati_copy_path: str = join_fs(c.out_dir, kati_copy_name.clone())
+    if exists_f(combined_path.clone()) {
+        let prev: str = read_text_f(combined_path.clone())?
+        if !prev.contains("Generated by Slice") {
+            write_text_atomic_f(kati_copy_path.clone(), strip_soong_subninjas(prev))?
+        }
+    }
+    let slice_ninja: str = join_fs(c.out_dir, "slice/build.ninja")
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("# Generated by Slice. Soong-compat combined wrapper; invoke ninja from the top directory.\n")
+    if exists_f(kati_copy_path.clone()) {
+        b.push_str("subninja ")
+        b.push_str(join_fs(c.out_dir, kati_copy_name.clone()))
+        b.push_byte('\n')
+    }
+    let package_path: str = join_fs(c.out_dir, "build${suffix}-package.ninja")
+    if exists_f(package_path.clone()) {
+        b.push_str("subninja ")
+        b.push_str(package_path)
+        b.push_byte('\n')
+    }
+    b.push_str("subninja ")
+    b.push_str(slice_ninja.clone())
+    b.push_byte('\n')
+    write_text_atomic_f(combined_path.clone(), bytes_to_str(b))?
+    let soong_dir: str = join_fs(c.out_dir, "soong")
+    make_dir_all_f(soong_dir.clone())?
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("# Generated by Slice. Soong-compat wrapper for ../slice/build.ninja; invoke ninja from the top directory.\n")
+    sb.push_str("subninja ")
+    sb.push_str(slice_ninja)
+    sb.push_byte('\n')
+    write_text_atomic_f(join_fs(soong_dir, "build.ninja"), bytes_to_str(sb))?
+}
+
 priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.sys.Fs } fails { Fault } {
     let bp: Vec<FileHash> = Vec.with_capacity(4096u64)
     let mk: Vec<FileHash> = []
@@ -611,8 +777,8 @@ priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.s
     // each joined candidate path. Basename-only pruning at any depth
     // would silently skip real `out/` directories inside the tree.
     let out_abs: str = normalize_path(join_fs(top, c.out_dir))
-    let visited: Vec<str> = []
-    visited.push(dir_visited_key(top))
+    let visited: Map<str, bool> = Map.new<str, bool>()
+    visited.insert(dir_visited_key(top), true)
     walk_dir(top, out_abs, 0u64, mut visited, mut bp, mut mk, mut files)?
     sort_file_hashes(mut bp)
     sort_file_hashes(mut mk)
@@ -655,7 +821,7 @@ priv fn join_walk(dir: str, name: str) -> str {
 /// output directory (`out_abs`, `<top>/<out_dir>` normalized) is
 /// pruned by path; a nested slice run's output is pruned only when
 /// the directory carries both its fingerprint and its manifest.
-priv fn walk_dir(dir: str, out_abs: str, depth: u64, mut visited: Vec<str>, mut bp: Vec<FileHash>, mut mk: Vec<FileHash>, mut files: Vec<str>) needs { std.sys.Fs } fails { Fault } {
+priv fn walk_dir(dir: str, out_abs: str, depth: u64, mut visited: Map<str, bool>, mut bp: Vec<FileHash>, mut mk: Vec<FileHash>, mut files: Vec<str>) needs { std.sys.Fs } fails { Fault } {
     let entries: Vec<std.sys.DirEntry> = try {
         list_f(dir)?
     } catch {
@@ -689,7 +855,7 @@ priv fn walk_dir(dir: str, out_abs: str, depth: u64, mut visited: Vec<str>, mut 
                 if visited_contains(visited, key) {
                     continue
                 }
-                visited.push(key)
+                visited.insert(key, true)
                 walk_dir(p, out_abs, depth + 1u64, mut visited, mut bp, mut mk, mut files)?
             },
             .File => {
@@ -708,6 +874,34 @@ priv fn walk_dir(dir: str, out_abs: str, depth: u64, mut visited: Vec<str>, mut 
             },
             _ => (),
         }
+    }
+}
+
+test "soong wrappers written and pre-existing kati file preserved" {
+    provide { std.sys.MemFs } {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    c.out_dir = "out"
+    let setup_ok: bool = try {
+        std.sys.Fs.make_dir_all("out")?
+        std.sys.write_text("out/build-default.ninja", "subninja out/soong/build.ninja\nbuild kati.txt: gen\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    assert setup_ok
+    write_soong_wrappers(c)?
+    let combined: str = read_text_f("out/build-default.ninja")?
+    assert combined.contains("subninja out/build-default.kati.ninja")
+    assert combined.contains("subninja out/slice/build.ninja")
+    let kati_copy: str = read_text_f("out/build-default.kati.ninja")?
+    assert kati_copy.contains("build kati.txt: gen")
+    assert !kati_copy.contains("subninja")
+    let soong_wrap: str = read_text_f("out/soong/build.ninja")?
+    assert soong_wrap.contains("subninja out/slice/build.ninja")
+    // Second call: combined is now ours, kati copy must persist.
+    write_soong_wrappers(c)?
+    let combined2: str = read_text_f("out/build-default.ninja")?
+    assert combined2.contains("build-default.kati.ninja")
     }
 }
 
@@ -938,7 +1132,7 @@ priv fn load_bp_chunk(c: Config, cache_dir: str, bp_files: Vec<FileHash>, inheri
     out
 }
 
-priv fn load_modules(mut lg: Logger, c: Config, bp_files: Vec<FileHash>, mk_files: Vec<FileHash>, cache_dir: str) -> Vec<Module> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+priv fn load_modules(mut lg: Logger, c: Config, bp_files: Vec<FileHash>, mk_files: Vec<FileHash>, cache_dir: str, emit_all: bool) -> Vec<Module> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Fault } {
     let modules: Vec<Module> = []
     let chunk_size: u64 = 64u64
     let width: u64 = std.tasks.Tasks.width()
@@ -1012,8 +1206,12 @@ priv fn load_modules(mut lg: Logger, c: Config, bp_files: Vec<FileHash>, mk_file
     for r in move slot_results {
         let err_msg: str = r.err.clone()
         if err_msg.len() > 0 {
-            lg.flush_quiet()
-            fail Fault { msg: err_msg }
+            if c.lenient {
+                warn(mut lg, "slice: warning: skipping $err_msg")
+            } else {
+                lg.flush_quiet()
+                fail Fault { msg: err_msg }
+            }
         }
         let ms: Vec<Module> = move r.mods
         modules.append_move(move ms)
@@ -1021,15 +1219,32 @@ priv fn load_modules(mut lg: Logger, c: Config, bp_files: Vec<FileHash>, mk_file
     lg.flush_quiet()
     let unsupported_all: Vec<str> = []
     status(mut lg, "slice: evaluating ${mk_files.len()} Android.mk")
+    // Parent-first order on ONE shared MkState (Kati single
+    // namespace): ancestors' globals/helpers propagate to
+    // descendants; per file only LOCAL_PATH is re-set (by
+    // `eval_mk`), and `LOCAL_*` resets happen at each file's own
+    // `include $(CLEAR_VARS)`. Same-depth files keep path order.
+    let sorted_mk: Vec<FileHash> = mk_files.clone()
+    sorted_mk.sort_by { a, b => bp_dir_depth(module_dir(a.path)).cmp(bp_dir_depth(module_dir(b.path))).then(std.text.cmp(a.path, b.path)) }
+    let state: MkState = MkState.new(c)
+    let sorted_mk_len: u64 = sorted_mk.len()
     let mk_done: u64 = 0
-    for f in mk_files {
+    for f in sorted_mk {
         mk_done += 1
-        if mk_done % 100u64 == 0u64 || mk_done == mk_files.len() {
-            status(mut lg, "slice: evaluated Android.mk $mk_done/${mk_files.len()}")
+        if mk_done % 100u64 == 0u64 || mk_done == sorted_mk_len {
+            status(mut lg, "slice: evaluated Android.mk $mk_done/$sorted_mk_len")
         }
         let dir2: str = module_dir(f.path)
         let text: str = read_text_f(f.path)?
-        let state: MkState = MkState.new(c)
+        // Per-call accumulators reset (previous file's results were
+        // already harvested); vars/helpers deliberately carry over.
+        // A faulting file may leave vars partially mutated — in
+        // lenient mode we continue with that state (Kati would have
+        // stopped the whole evaluation; note and move on).
+        state.modules.clear()
+        state.unsupported.clear()
+        state.pending.clear()
+        state.include_stack.clear()
         let outcome: Result<(Vec<Module>, Vec<str>), Fault> = try {
             .Ok(eval_mk(mut state, text, f.path, dir2, true)?)
         } catch {
@@ -1056,6 +1271,17 @@ priv fn load_modules(mut lg: Logger, c: Config, bp_files: Vec<FileHash>, mk_file
         if c.lenient {
             for u in unsupported_all {
                 warn(mut lg, "slice: warning: $u (skipped in lenient mode)")
+            }
+        } else if !emit_all {
+            // Target-directed run: an unsupported construct in some
+            // unrelated Android.mk must not abort before resolve.
+            // Downgrade to warnings (like the graph's deferred
+            // unknown deps); if a needed module is actually missing
+            // because of it, strict mode fails later at resolve with
+            // the unknown-dependency error. Emit-all strict runs
+            // keep failing on the first unsupported construct below.
+            for u in unsupported_all {
+                warn(mut lg, "slice: warning: $u (deferred in target-directed mode)")
             }
         } else if c.kati_mode != "off" && kati_found() {
             warn(mut lg, "slice: ${unsupported_lines(unsupported_all)} Android.mk construct(s) outside the native subset; delegating to Kati")

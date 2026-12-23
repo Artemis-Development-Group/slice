@@ -1,5 +1,7 @@
 /// A tiny JSON reader for Slice's config file, producing the same
-/// `Value` tree the `.bp` parser produces. Only what configuration
+/// `Value` tree the `.bp` parser produces. JSON strings are always
+/// literals (`.Str`), never `.Var` — JSON has no bare identifiers.
+/// Only what configuration
 /// needs: objects, arrays, strings, integers, booleans and `null`
 /// (read as an empty string). Fractional numbers are rejected rather
 /// than silently rounded.

@@ -1,0 +1,2 @@
+// logtags fixture: <tag> <name> <level> <description>
+100001 mini_event MESSAGE "mini fixture event"

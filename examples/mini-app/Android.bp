@@ -1,0 +1,34 @@
+// A tiny tree exercising the app family: an android_library with a
+// manifest and resources, an android_app_certificate key, a stub JNI
+// shared library, and an android_app wired to all of them
+// (certificate + jni_libs). Generation-only fixture (aapt2/d8 and
+// the signing tools need not exist to generate the manifest):
+//   ../../slice --top .   (from this dir: slice --top . --sysroot <ndk-sysroot>)
+
+android_app_certificate {
+    name: "minicert",
+    certificate: "platform",
+}
+
+cc_library {
+    name: "libmini_jni",
+    srcs: ["jni/mini_jni.c"],
+    host_supported: false,
+}
+
+android_library {
+    name: "minilib",
+    srcs: ["src/com/example/Lib.java"],
+    manifest: "AndroidManifest.xml",
+    resource_dirs: ["res"],
+}
+
+android_app {
+    name: "miniapp",
+    srcs: ["src/com/example/MainActivity.java"],
+    libs: ["minilib"],
+    manifest: "AndroidManifest.xml",
+    resource_dirs: ["res"],
+    certificate: ":minicert",
+    jni_libs: ["libmini_jni"],
+}

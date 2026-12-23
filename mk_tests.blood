@@ -407,6 +407,69 @@ test "unknown function names degrade to unsupported" {
     }
 }
 
+test "shared state propagates parent globals and helpers to child files" {
+    provide { std.sys.SystemFs } {
+    // One MkState shared across two eval_mk calls, parent first (as
+    // the driver now does): the child sees the parent's plain
+    // variable and `define` template, gets its own LOCAL_PATH, and
+    // each call returns only its own file's module.
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let state: MkState = MkState.new(c)
+    let parent: str = "LOCAL_PATH := $(call my-dir)\nSHARED_SRC := shared.c\ndefine shared_obj\n$(1).o\nendef\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := parent_mod\nLOCAL_SRC_FILES := $(SHARED_SRC)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (pmods, puns) = eval_mk(mut state, parent.clone(), "pkg/Android.mk", "pkg", false)?
+    assert puns.len() == 0u64
+    assert pmods.len() == 1u64
+    assert pmods[0].name == "parent_mod"
+    assert pmods[0].list_prop("srcs")[0] == "shared.c"
+    let child: str = "LOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := child_mod\nLOCAL_SRC_FILES := $(SHARED_SRC) $(call shared_obj,child) $(LOCAL_PATH)/kid.c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (cmods, cuns) = eval_mk(mut state, child.clone(), "pkg/sub/Android.mk", "pkg/sub", false)?
+    assert cuns.len() == 0u64
+    assert cmods.len() == 1u64
+    assert cmods[0].name == "child_mod"
+    assert cmods[0].dir == "pkg/sub"
+    let srcs: Vec<str> = cmods[0].list_prop("srcs")
+    assert srcs.len() == 3u64
+    assert srcs[0] == "shared.c"
+    assert srcs[1] == "child.o"
+    assert srcs[2] == "pkg/sub/kid.c"
+    }
+}
+
+test "shared MkState carries vars and templates across eval_mk calls" {
+    provide { std.sys.SystemFs } {
+    // Parent/child pattern: the driver reuses one MkState across
+    // .mk files, so a helper variable and a `define` template from
+    // the parent file must be visible in the child (including
+    // after CLEAR_VARS), and a variable the child defines must be
+    // visible to a later sibling eval on the same state.
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let state: MkState = MkState.new(c)
+    let parent: str = "LOCAL_PATH := $(call my-dir)\nHELPER_SRC := helper.c\ndefine add_helper\nLOCAL_SRC_FILES += $(HELPER_SRC)\nendef\n"
+    let (pmods, puns) = eval_mk(mut state, parent.clone(), "pkg/Android.mk", "pkg", false)?
+    assert pmods.len() == 0u64
+    assert puns.len() == 0u64
+    let child: str = "include $(CLEAR_VARS)\nLOCAL_MODULE := childmod\nLOCAL_SRC_FILES := main.c\n$(eval $(call add_helper))\nCHILD_SRC := child.c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval_mk(mut state, child.clone(), "pkg/sub/Android.mk", "pkg/sub", false)?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    assert mods[0].name == "childmod"
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 2u64
+    assert srcs[0] == "main.c"
+    assert srcs[1] == "helper.c"
+    // A later eval on the same state sees the child's variable.
+    let sibling: str = "include $(CLEAR_VARS)\nLOCAL_MODULE := sibmod\nLOCAL_SRC_FILES := $(CHILD_SRC) $(HELPER_SRC)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods2, unsupported2) = eval_mk(mut state, sibling.clone(), "pkg/sub2/Android.mk", "pkg/sub2", false)?
+    assert unsupported2.len() == 0u64
+    assert mods2.len() == 1u64
+    assert mods2[0].name == "sibmod"
+    let srcs2: Vec<str> = mods2[0].list_prop("srcs")
+    assert srcs2.len() == 2u64
+    assert srcs2[0] == "child.c"
+    assert srcs2[1] == "helper.c"
+    }
+}
+
 test "ifdef expands its name argument and malformed conditions are recorded" {
     provide { std.sys.SystemFs } {
     let text: str = "LOCAL_PATH := $(call my-dir)\nNAME_VAR := LOCAL_PATH\nifdef $(NAME_VAR)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := right\nLOCAL_SRC_FILES := right.c\ninclude $(BUILD_EXECUTABLE)\nendif\nifndef $(NAME_VAR)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := wrong\nLOCAL_SRC_FILES := wrong.c\ninclude $(BUILD_EXECUTABLE)\nendif\nifdef\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := also_wrong\nLOCAL_SRC_FILES := wrong.c\ninclude $(BUILD_EXECUTABLE)\nendif\n"

@@ -1,0 +1,9 @@
+name: "com.example.miniflags"
+container: "com.android.mini"
+
+flag {
+  name: "mini_feature_enabled"
+  namespace: "mini"
+  description: "Enables the mini example feature."
+  enabled: true
+}

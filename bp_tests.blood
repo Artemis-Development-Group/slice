@@ -246,13 +246,19 @@ test "variables inherit through intermediate directories that add their own" {
     assert mods2[0].list_prop("srcs")[1] == "gp.c"
 }
 
-test "assigning to an inherited variable is rejected" {
+test "assigning to an inherited variable shadows it locally" {
     let parent: Map<str, Value> = root_scope("shared = [\"a\"]\n")?
-    let msg: str = bp_err_inherited("shared = [\"b\"]\nm { name: \"n\" }\n", parent.clone())
-    assert msg.contains("already set in inherited scope")
-    // Reading it in the same file is fine.
-    let (mods, _e): (Vec<Module>, Map<str, Value>) = bp_inherited("m { name: \"n\", srcs: shared }\n", parent)?
-    assert mods[0].list_prop("srcs")[0] == "a"
+    // Child assignment shadows the inherited binding for this subtree
+    // (real trees redefine e.g. `subdirs` per directory).
+    let (mods, exported): (Vec<Module>, Map<str, Value>) = bp_inherited("shared = [\"b\"]\nm { name: \"n\", srcs: shared }\n", parent.clone())?
+    assert mods[0].list_prop("srcs")[0] == "b"
+    match exported.get_cloned("shared") {
+        .Some(.List(items)) => assert items.len() == 1u64,
+        _ => assert false,
+    }
+    // Reading it without assignment still yields the inherited value.
+    let (mods2, _e): (Vec<Module>, Map<str, Value>) = bp_inherited("m { name: \"n\", srcs: shared }\n", parent)?
+    assert mods2[0].list_prop("srcs")[0] == "a"
 }
 
 test "+= on an inherited variable is rejected as non-local" {
@@ -354,6 +360,31 @@ test "parse-cache footer round-trips the exported scope" {
         .Some(_) => assert false,
         .None => (),
     }
+}
+
+test "aidl sdk and app fixture module shapes parse" {
+    let text: str = "aidl_library {\n    name: \"bar\",\n    srcs: [\"x/y/Bar.aidl\"],\n    strip_import_prefix: \"x\",\n}\naidl_library {\n    name: \"foo\",\n    srcs: [\"com/example/IFoo.aidl\"],\n    deps: [\":bar\"],\n}\njava_library {\n    name: \"javlib\",\n    srcs: [\"src/com/example/Main.java\", \"src/com/example/IBarUser.aidl\", \"src/com/example/data.proto\", \"src/com/example/events.logtags\"],\n}\njava_sdk_library {\n    name: \"minisdkjava\",\n    srcs: [\"src/com/example/MiniSdk.java\"],\n    sdk_version: \"current\",\n}\nsdk {\n    name: \"mini_sdk\",\n    java_sdk_libs: [\"minisdkjava\"],\n}\nsdk_snapshot {\n    name: \"mini_sdk_snapshot\",\n    java_sdk_libs: [\"minisdkjava\"],\n}\nandroid_library {\n    name: \"minilib\",\n    srcs: [\"src/com/example/Lib.java\"],\n    manifest: \"AndroidManifest.xml\",\n    resource_dirs: [\"res\"],\n}\nandroid_app {\n    name: \"miniapp\",\n    srcs: [\"src/com/example/MainActivity.java\"],\n    manifest: \"AndroidManifest.xml\",\n    resource_dirs: [\"res\"],\n    certificate: \":minicert\",\n    jni_libs: [\"libmini_jni\"],\n}\n"
+    let mods: Vec<Module> = bp(text)?
+    assert mods.len() == 8u64
+    assert mods[0].kind == "aidl_library" && mods[0].name == "bar"
+    assert mods[0].str_prop("strip_import_prefix", "") == "x"
+    assert mods[0].list_prop("srcs")[0] == "x/y/Bar.aidl"
+    assert mods[1].kind == "aidl_library" && mods[1].name == "foo"
+    assert mods[1].list_prop("deps")[0] == ":bar"
+    assert mods[2].kind == "java_library" && mods[2].name == "javlib"
+    assert mods[2].list_prop("srcs").len() == 4u64
+    assert mods[2].list_prop("srcs")[3].ends_with(".logtags")
+    assert mods[3].kind == "java_sdk_library" && mods[3].name == "minisdkjava"
+    assert mods[3].str_prop("sdk_version", "") == "current"
+    assert mods[4].kind == "sdk" && mods[4].name == "mini_sdk"
+    assert mods[4].list_prop("java_sdk_libs")[0] == "minisdkjava"
+    assert mods[5].kind == "sdk_snapshot" && mods[5].name == "mini_sdk_snapshot"
+    assert mods[6].kind == "android_library"
+    assert mods[6].str_prop("manifest", "") == "AndroidManifest.xml"
+    assert mods[6].list_prop("resource_dirs")[0] == "res"
+    assert mods[7].kind == "android_app" && mods[7].name == "miniapp"
+    assert mods[7].str_prop("certificate", "") == ":minicert"
+    assert mods[7].list_prop("jni_libs")[0] == "libmini_jni"
 }
 
 test "parse_bp borrows the caller's buffer" {

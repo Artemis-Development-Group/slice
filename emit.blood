@@ -338,6 +338,28 @@ pub fn ninja_rules_text(c: Config) -> str {
     b.push_str("jar = ${c.jar}\n")
     b.push_str("rustc = ${c.rustc}\n")
     b.push_str("python3 = ${c.python3}\n")
+    b.push_str("aapt2 = ${c.aapt2}\n")
+    b.push_str("aidl = ${c.aidl}\n")
+    b.push_str("protoc = ${c.protoc}\n")
+    b.push_str("d8 = ${c.d8}\n")
+    b.push_str("r8 = ${c.r8}\n")
+    b.push_str("apksigner = ${c.apksigner}\n")
+    b.push_str("signapk = ${c.signapk}\n")
+    b.push_str("soong_zip = ${c.soong_zip}\n")
+    b.push_str("merge_zips = ${c.merge_zips}\n")
+    b.push_str("apexer = ${c.apexer}\n")
+    b.push_str("avbtool = ${c.avbtool}\n")
+    b.push_str("mkfs_erofs = ${c.mkfs_erofs}\n")
+    b.push_str("e2fsdroid = ${c.e2fsdroid}\n")
+    b.push_str("metalava = ${c.metalava}\n")
+    b.push_str("droidstubs = ${c.droidstubs}\n")
+    b.push_str("hidlc = ${c.hidlc}\n")
+    b.push_str("kotlinc = ${c.kotlinc}\n")
+    b.push_str("logtags = ${c.logtags}\n")
+    b.push_str("aconfig = ${c.aconfig}\n")
+    // No Config field for deapexer (not in the config tool list); the
+    // top-level var still keeps it overridable at the Ninja level.
+    b.push_str("deapexer = deapexer\n")
     // Soong's noOverrideGlobalCflags (build/soong/cc/config/global.go),
     // hoisted to one top-level variable instead of repeating the 47
     // flags on every cc compile edge. Keep this list in sync with
@@ -393,6 +415,149 @@ pub fn ninja_rules_text(c: Config) -> str {
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_genrule\n")
     b.push_str("    command = \u{24}cmd\n")
+    b.push_str("    restat = 1\n")
+    // Families contract for the rules below (edge vars; "opt" = may be
+    // unset/empty, every other var listed is required on the edge).
+    // All tools are invoked via their top-level vars ($aidl, $protoc,
+    // ...), never bare names, so config overrides take effect.
+    //   slice_aidl:         $in=.aidl srcs; aidlflags=preformatted "-I<dir> ..." (opt),
+    //                       lang=required (e.g. java/cpp/ndk), outdir=required
+    //   slice_protoc:       $in=.proto srcs; srcdir=required (-I root), outdir=required,
+    //                       protocflags=opt extra outs/flags (e.g. --cpp_out=$outdir)
+    //   slice_logtags:      $in=.logtags srcs; logtagsflags=opt (e.g. -t <tag>)
+    //   slice_aapt2_compile:$in usually empty (res files = implicit deps);
+    //                       resdir=required (--dir), aapt2flags=opt
+    //   slice_aapt2_link:   $in=compiled .flat/res zips; manifest=required, linkflags=opt
+    //   slice_d8:           $in=class/jar inputs; d8flags=opt (e.g. --min-api N --lib X)
+    //   slice_r8:           $in=class/jar inputs; r8flags=opt
+    //   slice_apksigner:    $in=unsigned apk (exactly one); key=, cert= required,
+    //                       apksignerflags=opt
+    //   slice_signapk:      $in=unsigned apk (exactly one); key= (.x509), cert= (.pk8)
+    //                       required, signapkflags=opt
+    //   slice_metalava:     metalavaflags carries the full arg list incl. its own
+    //                       output path; outdir=required (mkdir), $out touched after
+    //   slice_apexer:       apexerflags=opt/typical (--pubkey/--manifest/--key/...);
+    //                       $in=staged contents (may be empty; prefer implicit deps)
+    //   slice_avb_apex:     $in=exactly one unsigned apex/image file owned by this
+    //                       edge; partition_name=, partition_size= required,
+    //                       avbflags=opt (--key/--algorithm/--salt/...)
+    //   slice_soong_zip:    srcdir=required (-C root, "." for none); zipflags carry
+    //                       -f/-l/-D entries (soong_zip rejects bare file args, so
+    //                       files MUST be implicit deps, enumerated in zipflags)
+    //   slice_merge_zips:   $in=zips to merge (positional, after $out); mergezipsflags=opt
+    //   slice_deapexer:     $in=exactly one .apex; outdir=required (extract dir),
+    //                       deapexerflags=opt global opts BEFORE `extract`
+    //                       (e.g. --debugfs_path X --fsckerofs_path Y);
+    //                       $out is a stamp touched after extraction (may
+    //                       coincide with an extracted file)
+    //   slice_aconfig_create_cache: mirrors Soong's `aconfig` rule
+    //                       (aconfig/init.go) + `aconfig_text` dump in one
+    //                       edge. Declare TWO outputs: <outdir>/
+    //                       aconfig-cache.pb first, <outdir>/
+    //                       aconfig-flags.txt second. The command NEVER
+    //                       consumes $out (Ninja expands $out to ALL
+    //                       outputs, which would corrupt @$out.rsp and
+    //                       --cache $out); both file paths are derived
+    //                       from $outdir instead, and $outdir is mkdir'd.
+    //                       $in=all .aconfig srcs + aconfig
+    //                       values files (deps only; the command reaches
+    //                       them via @$outdir/aconfig-cache.pb.rsp). Edge vars: package=
+    //                       required plain name; outdir=required (dir of
+    //                       $out, mkdir'd); container=opt PREFORMATTED
+    //                       fragment "--container <name>" or empty (NOT a
+    //                       bare name — empty would orphan the flag);
+    //                       declarations=required rsp fragment
+    //                       "--declarations <f> --declarations <f> ...";
+    //                       values=opt rsp fragment "--values <f> ..."
+    //                       (empty ok); create_cache_flags=opt preformatted
+    //                       fragments e.g. "--default-permission <p>",
+    //                       "--allow-read-write <bool>", "--force-read-only
+    //                       <bool>", "--mainline-beta-namespace-config <f>".
+    //                       One edge per release config (families suffix
+    //                       the output names -<config> as Soong's
+    //                       assembleFileName does); there is deliberately
+    //                       no --release_config_values flag (the real tool
+    //                       has none — per-config values ride in $values).
+    //   slice_aconfig_create_cpp_lib: mirrors Soong ccRule. $in=exactly
+    //                       one aconfig-cache.pb (--cache). $out=<outdir>/
+    //                       <package with '.'->'_'>.cc; families MUST also
+    //                       declare <outdir>/include/<same>.h output.
+    //                       mode=required (production/test/exported/
+    //                       force-read-only), outdir=required (module-
+    //                       private gen dir, mkdir'd; aconfig writes the
+    //                       .cc + include/<pkg>.h under it).
+    //   slice_aconfig_create_java_lib: mirrors Soong javaRule. $in=
+    //                       exactly one cache.pb. $out=srcjar. Work dir is
+    //                       $out.tmp (rm -rf'd before/after). mode=
+    //                       required, allow_impl_interface_removal=
+    //                       required ("true"/"false" plain), aconfigflags=
+    //                       opt preformatted extra create-java-lib flags
+    //                       (e.g. exported-mode fragments). Zips with
+    //                       $soong_zip -write_if_changed -jar -C $out.tmp
+    //                       -D $out.tmp (Soong's exact invocation).
+    //   slice_aconfig_create_rust_lib: mirrors Soong rustRule. $in=
+    //                       exactly one cache.pb. $out=<outdir>/src/lib.rs.
+    //                       mode=required, outdir=required (mkdir'd;
+    //                       aconfig writes src/lib.rs under it).
+    b.push_str("# slice_extra/tool rules: see emit.blood ninja_rules_text contract comment\n")
+    b.push_str("rule slice_aidl\n")
+    b.push_str("    command = mkdir -p \u{24}outdir && \u{24}aidl \u{24}aidlflags --lang=\u{24}lang -o \u{24}outdir \u{24}in\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_protoc\n")
+    b.push_str("    command = mkdir -p \u{24}outdir && \u{24}protoc -I\u{24}srcdir --java_out=\u{24}outdir \u{24}protocflags \u{24}in\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_logtags\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}logtags -o \u{24}out \u{24}logtagsflags \u{24}in\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_aapt2_compile\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}aapt2 compile --dir \u{24}resdir -o \u{24}out \u{24}aapt2flags \u{24}in\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_aapt2_link\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}aapt2 link --manifest \u{24}manifest -o \u{24}out \u{24}in \u{24}linkflags\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_d8\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}d8 --output \u{24}out \u{24}in \u{24}d8flags\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_r8\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}r8 --output \u{24}out \u{24}in \u{24}r8flags\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_apksigner\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}apksigner sign --key \u{24}key --cert \u{24}cert -o \u{24}out \u{24}in \u{24}apksignerflags\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_signapk\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}signapk \u{24}key \u{24}cert \u{24}in \u{24}out \u{24}signapkflags\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_metalava\n")
+    b.push_str("    command = mkdir -p \u{24}outdir \u{24}\u{24}(dirname \u{24}out) && \u{24}metalava \u{24}metalavaflags \u{24}in && touch \u{24}out\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_apexer\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}apexer \u{24}apexerflags -o \u{24}out \u{24}in\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_avb_apex\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}avbtool add_hashtree_footer --image \u{24}in --output \u{24}out --partition_name \u{24}partition_name --partition_size \u{24}partition_size \u{24}avbflags\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_soong_zip\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}soong_zip -o \u{24}out -C \u{24}srcdir \u{24}zipflags\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_merge_zips\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}merge_zips \u{24}mergezipsflags \u{24}out \u{24}in\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_deapexer\n")
+    b.push_str("    command = mkdir -p \u{24}outdir && \u{24}deapexer \u{24}deapexerflags extract \u{24}in \u{24}outdir && touch \u{24}out\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_aconfig_create_cache\n")
+    b.push_str("    command = mkdir -p \u{24}outdir && \u{24}aconfig create-cache --package \u{24}package \u{24}container @\u{24}outdir/aconfig-cache.pb.rsp \u{24}create_cache_flags --cache \u{24}outdir/aconfig-cache.pb && \u{24}aconfig dump-cache --dedup --format='{fully_qualified_name}:{permission}={state:bool}' --cache \u{24}outdir/aconfig-cache.pb --out \u{24}outdir/aconfig-flags.txt\n")
+    b.push_str("    rspfile = \u{24}outdir/aconfig-cache.pb.rsp\n")
+    b.push_str("    rspfile_content = \u{24}declarations \u{24}values\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_aconfig_create_cpp_lib\n")
+    b.push_str("    command = mkdir -p \u{24}outdir && \u{24}aconfig create-cpp-lib --mode \u{24}mode --cache \u{24}in --out \u{24}outdir\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_aconfig_create_java_lib\n")
+    b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && rm -rf \u{24}out.tmp && mkdir -p \u{24}out.tmp && \u{24}aconfig create-java-lib --mode \u{24}mode --allow-impl-interface-removal \u{24}allow_impl_interface_removal --cache \u{24}in \u{24}aconfigflags --out \u{24}out.tmp && \u{24}soong_zip -write_if_changed -jar -o \u{24}out -C \u{24}out.tmp -D \u{24}out.tmp && rm -rf \u{24}out.tmp\n")
+    b.push_str("    restat = 1\n")
+    b.push_str("rule slice_aconfig_create_rust_lib\n")
+    b.push_str("    command = mkdir -p \u{24}outdir && \u{24}aconfig create-rust-lib --mode \u{24}mode --cache \u{24}in --out \u{24}outdir\n")
     b.push_str("    restat = 1\n")
     bytes_to_str(b)
 }

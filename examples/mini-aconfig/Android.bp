@@ -1,0 +1,28 @@
+// A tiny tree exercising the aconfig family: one
+// aconfig_declarations module consumed by cc_, java_ and rust
+// aconfig libraries. Generation-only fixture (the aconfig tool need
+// not exist to generate the manifest):
+//   ../../slice --top .   (from this dir: slice --top .)
+
+aconfig_declarations {
+    name: "mini_aconfig_declarations",
+    package: "com.example.miniflags",
+    container: "com.android.mini",
+    srcs: ["mini.aconfig"],
+}
+
+cc_aconfig_library {
+    name: "libmini_cc_aconfig",
+    aconfig_declarations: "mini_aconfig_declarations",
+}
+
+java_aconfig_library {
+    name: "mini_java_aconfig",
+    aconfig_declarations: "mini_aconfig_declarations",
+}
+
+rust_aconfig_library {
+    name: "libmini_rust_aconfig",
+    crate_name: "mini_rust_aconfig",
+    aconfig_declarations: "mini_aconfig_declarations",
+}

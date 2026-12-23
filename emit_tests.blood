@@ -440,3 +440,433 @@ test "glob unterminated bracket is a literal" {
     assert !glob_match("a[.c", "ax.c")
     assert glob_match("x[]]y", "x]y")
 }
+
+// ---------------------------------------------------------------------
+// Generation-only coverage for in-flight families fixes (aidl/proto/
+// logtags srcjar inputs for java_library; android_app/apk packaging
+// with manifest, res, certificate and jni libs). Helpers prefixed
+// et_. These assert the INTENDED emitted text; see the handoff
+// report for the fix each blocked test waits on.
+// ---------------------------------------------------------------------
+
+priv fn et_line_containing(text: str, needle: str) -> str {
+    for line in split_on(text, "\n") {
+        if line.contains(needle.clone()) {
+            return line.clone()
+        }
+    }
+    ""
+}
+
+priv fn et_emit_graph_text(text_bp: str, out_path: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text_bp), "Android.bp", "pkg")?
+    let g: Graph = build_graph(move mods, c.clone(), [], true)?
+    let lg: Logger = Logger { fd: .None, buf: std.bytes.Bytes.new(), verbose: false }
+    let res: Result<u64, Fault> = try {
+        .Ok(emit_graph(g, c, out_path.clone(), [], mut lg)?.edges)
+    } catch {
+        Fault { msg } => .Err(Fault { msg: msg.clone() }),
+    }
+    let Logger { fd: lg_fd, buf: _lg_buf, .. } = move lg
+    match move lg_fd {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => (),
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(err) => fail err,
+    }
+    let out_text: str = try {
+        std.sys.Fs.read_text(out_path)?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { msg: "cannot read $out_path" },
+        _ => fail Fault { msg: "cannot read $out_path" },
+    }
+    out_text
+}
+
+test "java_library aidl proto and logtags srcs reach emitted edges as srcjars" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg/src/com/example")?
+        std.sys.write_text("/pkg/src/com/example/Main.java", "")?
+        std.sys.write_text("/pkg/src/com/example/IBarUser.aidl", "")?
+        std.sys.write_text("/pkg/src/com/example/data.proto", "")?
+        std.sys.write_text("/pkg/src/com/example/events.logtags", "")?
+        std.sys.Fs.make_dir_all("/pkg/x/y")?
+        std.sys.write_text("/pkg/x/y/Bar.aidl", "")?
+        std.sys.Fs.make_dir_all("/pkg/com/example")?
+        std.sys.write_text("/pkg/com/example/IFoo.aidl", "")?
+        let text_bp: str = "aidl_library {\n    name: \"bar\",\n    srcs: [\"x/y/Bar.aidl\"],\n    strip_import_prefix: \"x\",\n}\naidl_library {\n    name: \"foo\",\n    srcs: [\"com/example/IFoo.aidl\"],\n    deps: [\":bar\"],\n}\njava_library {\n    name: \"javlib\",\n    srcs: [\"src/com/example/Main.java\", \"src/com/example/IBarUser.aidl\", \"src/com/example/data.proto\", \"src/com/example/events.logtags\"],\n    libs: [\"foo\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-aidl.ninja")?
+        // The aidl_library strip prefix and sources are consumed.
+        assert text.contains("x/y/Bar.aidl")
+        assert text.contains("bar.srcjar")
+        assert text.contains("foo.srcjar")
+        // Every non-.java source flavour of javlib appears as an
+        // input somewhere, and the javac edge for javlib receives
+        // generated srcjar(s) on its input line.
+        assert text.contains("IBarUser.aidl")
+        assert text.contains("data.proto")
+        assert text.contains("events.logtags")
+        let javac_line: str = et_line_containing(text.clone(), "javlib.classes.stamp:")
+        assert javac_line.contains("srcjar")
+    }
+}
+
+test "android_app emits an apk edge naming manifest res certificate and jni libs" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg/src/com/example")?
+        std.sys.write_text("/pkg/src/com/example/Lib.java", "")?
+        std.sys.write_text("/pkg/src/com/example/MainActivity.java", "")?
+        std.sys.write_text("/pkg/AndroidManifest.xml", "")?
+        std.sys.Fs.make_dir_all("/pkg/res/values")?
+        std.sys.write_text("/pkg/res/values/strings.xml", "")?
+        std.sys.Fs.make_dir_all("/pkg/jni")?
+        std.sys.write_text("/pkg/jni/mini_jni.c", "")?
+        let text_bp: str = "android_app_certificate {\n    name: \"minicert\",\n    certificate: \"platform\",\n}\ncc_library {\n    name: \"libmini_jni\",\n    srcs: [\"jni/mini_jni.c\"],\n}\nandroid_library {\n    name: \"minilib\",\n    srcs: [\"src/com/example/Lib.java\"],\n    manifest: \"AndroidManifest.xml\",\n    resource_dirs: [\"res\"],\n}\nandroid_app {\n    name: \"miniapp\",\n    srcs: [\"src/com/example/MainActivity.java\"],\n    libs: [\"minilib\"],\n    manifest: \"AndroidManifest.xml\",\n    resource_dirs: [\"res\"],\n    certificate: \":minicert\",\n    jni_libs: [\"libmini_jni\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-app.ninja")?
+        // The android_library's manifest/res are not dropped.
+        assert text.contains("AndroidManifest.xml")
+        assert text.contains("strings.xml")
+        // The app has an .apk output whose edge packs the manifest,
+        // the signing certificate and the JNI library.
+        let apk_line: str = et_first_starting(text.clone(), "build out/slice/gen/common/miniapp/miniapp.apk:")
+        assert apk_line.len() > 0u64
+        assert apk_line.contains("AndroidManifest.xml")
+        assert apk_line.contains("minicert")
+        assert apk_line.contains("libmini_jni")
+    }
+}
+
+test "rules text exposes new tool top-level vars with defaults" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    assert c.aapt2 == "aapt2"
+    assert c.aidl == "aidl"
+    assert c.protoc == "protoc"
+    assert c.d8 == "d8"
+    assert c.r8 == "r8"
+    assert c.apksigner == "apksigner"
+    assert c.signapk == "signapk"
+    assert c.soong_zip == "soong_zip"
+    assert c.merge_zips == "merge_zips"
+    assert c.apexer == "apexer"
+    assert c.avbtool == "avbtool"
+    assert c.mkfs_erofs == "mkfs_erofs"
+    assert c.e2fsdroid == "e2fsdroid"
+    assert c.metalava == "metalava"
+    assert c.droidstubs == "droidstubs"
+    assert c.hidlc == "hidlc"
+    assert c.kotlinc == "kotlinc"
+    assert c.logtags == "logtags"
+    assert c.aconfig == "aconfig"
+    let text: str = ninja_rules_text(c)
+    assert text.contains("aapt2 = aapt2\n")
+    assert text.contains("aidl = aidl\n")
+    assert text.contains("protoc = protoc\n")
+    assert text.contains("d8 = d8\n")
+    assert text.contains("r8 = r8\n")
+    assert text.contains("apksigner = apksigner\n")
+    assert text.contains("signapk = signapk\n")
+    assert text.contains("soong_zip = soong_zip\n")
+    assert text.contains("merge_zips = merge_zips\n")
+    assert text.contains("apexer = apexer\n")
+    assert text.contains("avbtool = avbtool\n")
+    assert text.contains("mkfs_erofs = mkfs_erofs\n")
+    assert text.contains("e2fsdroid = e2fsdroid\n")
+    assert text.contains("metalava = metalava\n")
+    assert text.contains("droidstubs = droidstubs\n")
+    assert text.contains("hidlc = hidlc\n")
+    assert text.contains("kotlinc = kotlinc\n")
+    assert text.contains("logtags = logtags\n")
+    assert text.contains("aconfig = aconfig\n")
+    assert text.contains("deapexer = deapexer\n")
+}
+
+test "rules text defines extra tool rules using tool vars" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let text: str = ninja_rules_text(c)
+    let d: str = "\u{24}"
+    assert text.contains("rule slice_aidl\n")
+    assert text.contains("${d}aidl ${d}aidlflags --lang=${d}lang -o ${d}outdir ${d}in\n")
+    assert text.contains("rule slice_protoc\n")
+    assert text.contains("${d}protoc -I${d}srcdir --java_out=${d}outdir ${d}protocflags ${d}in\n")
+    assert text.contains("rule slice_logtags\n")
+    assert text.contains("${d}logtags -o ${d}out ${d}logtagsflags ${d}in\n")
+    assert text.contains("rule slice_aapt2_compile\n")
+    assert text.contains("${d}aapt2 compile --dir ${d}resdir -o ${d}out ${d}aapt2flags ${d}in\n")
+    assert text.contains("rule slice_aapt2_link\n")
+    assert text.contains("${d}aapt2 link --manifest ${d}manifest -o ${d}out ${d}in ${d}linkflags\n")
+    assert text.contains("rule slice_d8\n")
+    assert text.contains("${d}d8 --output ${d}out ${d}in ${d}d8flags\n")
+    assert text.contains("rule slice_r8\n")
+    assert text.contains("${d}r8 --output ${d}out ${d}in ${d}r8flags\n")
+    assert text.contains("rule slice_apksigner\n")
+    assert text.contains("${d}apksigner sign --key ${d}key --cert ${d}cert -o ${d}out ${d}in ${d}apksignerflags\n")
+    assert text.contains("rule slice_signapk\n")
+    assert text.contains("${d}signapk ${d}key ${d}cert ${d}in ${d}out ${d}signapkflags\n")
+    assert text.contains("rule slice_metalava\n")
+    assert text.contains("${d}metalava ${d}metalavaflags ${d}in && touch ${d}out\n")
+    assert text.contains("rule slice_apexer\n")
+    assert text.contains("${d}apexer ${d}apexerflags -o ${d}out ${d}in\n")
+    assert text.contains("rule slice_avb_apex\n")
+    assert text.contains("${d}avbtool add_hashtree_footer --image ${d}in --output ${d}out --partition_name ${d}partition_name --partition_size ${d}partition_size ${d}avbflags\n")
+    assert text.contains("rule slice_soong_zip\n")
+    assert text.contains("${d}soong_zip -o ${d}out -C ${d}srcdir ${d}zipflags\n")
+    assert text.contains("rule slice_merge_zips\n")
+    assert text.contains("${d}merge_zips ${d}mergezipsflags ${d}out ${d}in\n")
+    assert text.contains("rule slice_deapexer\n")
+    assert text.contains("${d}deapexer ${d}deapexerflags extract ${d}in ${d}outdir && touch ${d}out\n")
+}
+
+test "rules text defines aconfig rules using aconfig tool var" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let text: str = ninja_rules_text(c)
+    let d: str = "\u{24}"
+    assert text.contains("aconfig = aconfig\n")
+    assert text.contains("rule slice_aconfig_create_cache\n")
+    assert text.contains("${d}aconfig create-cache --package ${d}package ${d}container @${d}outdir/aconfig-cache.pb.rsp ${d}create_cache_flags --cache ${d}outdir/aconfig-cache.pb && ${d}aconfig dump-cache --dedup --format='{fully_qualified_name}:{permission}={state:bool}' --cache ${d}outdir/aconfig-cache.pb --out ${d}outdir/aconfig-flags.txt\n")
+    assert text.contains("    rspfile = ${d}outdir/aconfig-cache.pb.rsp\n")
+    assert text.contains("    rspfile_content = ${d}declarations ${d}values\n")
+    assert text.contains("rule slice_aconfig_create_cpp_lib\n")
+    assert text.contains("${d}aconfig create-cpp-lib --mode ${d}mode --cache ${d}in --out ${d}outdir\n")
+    assert text.contains("rule slice_aconfig_create_java_lib\n")
+    assert text.contains("${d}aconfig create-java-lib --mode ${d}mode --allow-impl-interface-removal ${d}allow_impl_interface_removal --cache ${d}in ${d}aconfigflags --out ${d}out.tmp && ${d}soong_zip -write_if_changed -jar -o ${d}out -C ${d}out.tmp -D ${d}out.tmp && rm -rf ${d}out.tmp\n")
+    assert text.contains("rule slice_aconfig_create_rust_lib\n")
+    assert text.contains("${d}aconfig create-rust-lib --mode ${d}mode --cache ${d}in --out ${d}outdir\n")
+    // Every aconfig rule carries restat (4 rules).
+    let n: u64 = 0u64
+    for line in split_on(text.clone(), "rule slice_aconfig_") {
+        n += 1u64
+    }
+    assert n == 5u64
+}
+
+test "aconfig config override flows to rules text and canonical" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let before: str = c.canonical()
+    c.aconfig = "/opt/custom/aconfig"
+    let after: str = c.canonical()
+    assert before != after
+    assert after.contains("/opt/custom/aconfig")
+    assert ninja_rules_text(c).contains("aconfig = /opt/custom/aconfig\n")
+}
+
+test "aconfig config json lowercase and pascalcase keys apply" {
+    let c1: Config = Config.defaults(".", "linux", "x86_64")
+    c1.apply_json(.Struct([
+        Prop { name: "aconfig", value: .Str("/lower/aconfig") },
+    ]))
+    assert c1.aconfig == "/lower/aconfig"
+    assert c1.canonical().contains("/lower/aconfig")
+    assert ninja_rules_text(c1).contains("aconfig = /lower/aconfig\n")
+    let c2: Config = Config.defaults(".", "linux", "x86_64")
+    c2.apply_json(.Struct([
+        Prop { name: "Aconfig", value: .Str("/pascal/Aconfig") },
+    ]))
+    assert c2.aconfig == "/pascal/Aconfig"
+    let c3: Config = Config.defaults(".", "linux", "x86_64")
+    c3.apply_json(.Struct([
+        Prop { name: "ACONFIG", value: .Str("/upper/ACONFIG") },
+    ]))
+    assert c3.aconfig == "/upper/ACONFIG"
+    assert c3.canonical().contains("/upper/ACONFIG")
+}
+
+test "tool config overrides flow to rules text and canonical" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let before: str = c.canonical()
+    c.aidl = "/opt/custom/aidl"
+    c.aapt2 = "/opt/custom/aapt2"
+    c.protoc = "/opt/custom/protoc-bin"
+    c.logtags = "/opt/custom/logtags"
+    let after: str = c.canonical()
+    assert before != after
+    assert after.contains("/opt/custom/aidl")
+    assert after.contains("/opt/custom/aapt2")
+    assert after.contains("/opt/custom/protoc-bin")
+    assert after.contains("/opt/custom/logtags")
+    let text: str = ninja_rules_text(c)
+    assert text.contains("aidl = /opt/custom/aidl\n")
+    assert text.contains("aapt2 = /opt/custom/aapt2\n")
+    assert text.contains("protoc = /opt/custom/protoc-bin\n")
+    assert text.contains("logtags = /opt/custom/logtags\n")
+}
+
+test "tool config json lowercase and pascalcase keys apply" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    c.apply_json(.Struct([
+        Prop { name: "aidl", value: .Str("/lower/aidl") },
+        Prop { name: "soong_zip", value: .Str("/lower/soong_zip") },
+        Prop { name: "Aapt2", value: .Str("/pascal/aapt2") },
+        Prop { name: "ApkSigner", value: .Str("/pascal/apksigner") },
+        Prop { name: "AvbTool", value: .Str("/pascal/avbtool") },
+        Prop { name: "DroidStubs", value: .Str("/pascal/droidstubs") },
+        Prop { name: "LogTags", value: .Str("/pascal/logtags") },
+        Prop { name: "MergeZips", value: .Str("/pascal/merge_zips") },
+        Prop { name: "MkfsErofs", value: .Str("/pascal/mkfs_erofs") },
+    ]))
+    assert c.aidl == "/lower/aidl"
+    assert c.soong_zip == "/lower/soong_zip"
+    assert c.aapt2 == "/pascal/aapt2"
+    assert c.apksigner == "/pascal/apksigner"
+    assert c.avbtool == "/pascal/avbtool"
+    assert c.droidstubs == "/pascal/droidstubs"
+    assert c.logtags == "/pascal/logtags"
+    assert c.merge_zips == "/pascal/merge_zips"
+    assert c.mkfs_erofs == "/pascal/mkfs_erofs"
+    assert c.canonical().contains("/pascal/apksigner")
+    assert ninja_rules_text(c).contains("apksigner = /pascal/apksigner\n")
+}
+
+// ---------------------------------------------------------------------
+// Generation coverage for in-flight fixes (aconfig family, rust
+// externs prop names, python pkg_path staging, sh/prebuilt filename
+// rules, genrule bare $(location)). Helpers prefixed et_. These
+// assert the INTENDED emitted text; see the handoff report for which
+// concurrent fix each blocked test waits on.
+// ---------------------------------------------------------------------
+
+/// The build line containing `needle` plus the following indented
+/// edge-variable lines (Ninja puts vars after the build line).
+priv fn et_edge_context(text: str, needle: str) -> str {
+    let lines: Vec<str> = split_on(text, "\n")
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if lines[i].contains(needle.clone()) {
+            let out: str = lines[i].clone()
+            let j: u64 = i + 1u64
+            while j < lines.len() && j < i + 9u64 {
+                out = "$out\n${lines[j]}"
+                j += 1u64
+            }
+            return out
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn et_line_with2(text: str, a: str, b: str) -> str {
+    for line in split_on(text, "\n") {
+        if line.contains(a.clone()) && line.contains(b.clone()) {
+            return line.clone()
+        }
+    }
+    ""
+}
+
+test "aconfig_declarations cache edge and cc_aconfig_library cc input edge" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/foo.aconfig", "")?
+        let text_bp: str = "aconfig_declarations {\n    name: \"my_aconfig_declarations\",\n    package: \"com.example.package\",\n    container: \"com.android.foo\",\n    srcs: [\"foo.aconfig\"],\n}\ncc_aconfig_library {\n    name: \"my_cc_aconfig_library\",\n    aconfig_declarations: \"my_aconfig_declarations\",\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-cc-aconfig.ninja")?
+        // The declarations module produces the aconfig cache from
+        // its .aconfig sources.
+        assert text.contains("aconfig-cache.pb")
+        assert et_line_with2(text.clone(), "aconfig-cache", "foo.aconfig").len() > 0u64
+        // The cc library compiles a generated .cc input named for
+        // the module.
+        assert et_line_with2(text.clone(), "my_cc_aconfig_library", ".cc").len() > 0u64
+    }
+}
+
+test "java_aconfig_library srcjar reaches the javac edge inputs" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/foo.aconfig", "")?
+        let text_bp: str = "aconfig_declarations {\n    name: \"my_aconfig_declarations\",\n    package: \"com.example.package\",\n    container: \"com.android.foo\",\n    srcs: [\"foo.aconfig\"],\n}\njava_aconfig_library {\n    name: \"my_java_aconfig_library\",\n    aconfig_declarations: \"my_aconfig_declarations\",\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-java-aconfig.ninja")?
+        assert text.contains("aconfig-cache.pb")
+        // The javac edge for the java aconfig library consumes the
+        // generated srcjar(s) on its input/implicit lines.
+        let ctx: str = et_edge_context(text.clone(), "my_java_aconfig_library.classes.stamp:")
+        assert ctx.len() > 0u64
+        assert ctx.contains("srcjar")
+    }
+}
+
+test "rustlibs and proc_macros props reach the rustc edge externs" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/rustdep.rs", "")?
+        std.sys.write_text("/pkg/procdep.rs", "")?
+        std.sys.write_text("/pkg/mainlib.rs", "")?
+        // Soong builds proc macros for the host arch too (compiler
+        // plugins: AddFarVariationDependencies to the host target),
+        // expressed here with host_supported so both variants exist.
+        let text_bp: str = "rust_library {\n    name: \"rustdep\",\n    srcs: [\"rustdep.rs\"],\n}\nrust_proc_macro {\n    name: \"procdep\",\n    srcs: [\"procdep.rs\"],\n    host_supported: true,\n}\nrust_library {\n    name: \"mainlib\",\n    srcs: [\"mainlib.rs\"],\n    crate_root: \"mainlib.rs\",\n    rustlibs: [\"rustdep\"],\n    proc_macros: [\"procdep\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-rust-externs.ninja")?
+        // The rustc edge for mainlib carries --extern entries for
+        // both the rustlibs and the proc_macros prop values.
+        let ctx: str = et_edge_context(text.clone(), "libmainlib.rlib:")
+        assert ctx.len() > 0u64
+        assert ctx.contains("externs")
+        assert ctx.contains("--extern rustdep")
+        assert ctx.contains("--extern procdep")
+    }
+}
+
+test "python pkg_path stages sources under the pkg_path in zipapp inputs" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/main.py", "")?
+        let text_bp: str = "python_binary {\n    name: \"pybin\",\n    main: \"main\",\n    srcs: [\"main.py\"],\n    pkg_path: \"mylib/subpackage\",\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-python-pkgpath.ninja")?
+        // The staged copy lands under pyroot/<pkg_path>/ and the
+        // zipapp edge consumes that staged path.
+        assert text.contains("pyroot/mylib/subpackage/main.py")
+        let ctx: str = et_edge_context(text.clone(), "build out/slice/gen/common/pybin/pybin:")
+        assert ctx.len() > 0u64
+        assert ctx.contains("mylib/subpackage/main.py")
+    }
+}
+
+test "sh_binary filename_from_src uses the src basename, otherwise the module name" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg/scripts")?
+        std.sys.write_text("/pkg/scripts/alpha.sh", "")?
+        std.sys.write_text("/pkg/scripts/beta.sh", "")?
+        let text_bp: str = "sh_binary {\n    name: \"alpha\",\n    src: \"scripts/alpha.sh\",\n    filename_from_src: true,\n}\nsh_binary {\n    name: \"beta\",\n    src: \"scripts/beta.sh\",\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-sh-binary.ninja")?
+        let alpha_line: str = et_first_starting(text.clone(), "build out/slice/gen/common/alpha/alpha.sh:")
+        assert alpha_line.len() > 0u64
+        assert alpha_line.contains("scripts/alpha.sh")
+        let beta_line: str = et_first_starting(text.clone(), "build out/slice/gen/common/beta/beta:")
+        assert beta_line.len() > 0u64
+        assert beta_line.contains("scripts/beta.sh")
+        assert !text.contains("beta/beta.sh")
+    }
+}
+
+test "prebuilt_etc installable false dest lands under the gen dir" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/myetc.cfg", "")?
+        let text_bp: str = "prebuilt_etc {\n    name: \"myetc\",\n    src: \"myetc.cfg\",\n    installable: false,\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-prebuilt-etc.ninja")?
+        let line: str = et_first_starting(text.clone(), "build out/slice/gen/common/myetc/")
+        assert line.len() > 0u64
+        assert line.contains("myetc.cfg")
+        assert !text.contains("slice/install")
+    }
+}
+
+test "genrule bare location resolves to the first tool" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/in.txt", "")?
+        let d: str = "\u{24}"
+        let text_bp: str = "genrule {\n    name: \"toolone\",\n    out: [\"one.bin\"],\n    cmd: \"echo one > ${d}(out)\",\n}\ngenrule {\n    name: \"toolsecond\",\n    out: [\"two.bin\"],\n    cmd: \"echo two > ${d}(out)\",\n}\ngenrule {\n    name: \"gentool\",\n    srcs: [\"in.txt\"],\n    tools: [\":toolone\", \":toolsecond\"],\n    out: [\"main.out\"],\n    cmd: \"${d}(location) < ${d}(in) > ${d}(out)\",\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-genrule-location.ninja")?
+        let ctx: str = et_edge_context(text.clone(), "build out/slice/gen/common/gentool/main.out:")
+        assert ctx.len() > 0u64
+        let cmd_line: str = et_line_containing(ctx.clone(), "cmd =")
+        assert cmd_line.len() > 0u64
+        // Bare $(location) is the first tool's output, not the
+        // first src input and not left unsubstituted.
+        assert cmd_line.contains("toolone/one.bin")
+        assert !cmd_line.contains("(location)")
+    }
+}

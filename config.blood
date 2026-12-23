@@ -27,6 +27,31 @@ pub struct Config {
     pub rustc: str,
     pub python3: str,
     pub ninja: str,
+    /// Host/Android tool paths (defaults: bare tool names, resolved
+    /// via PATH by Ninja). Overridable via config JSON lowercase keys
+    /// (`aapt2`, ...) and PascalCase soong.variables names (`Aapt2`,
+    /// `ApkSigner`, ...); every value feeds `canonical` (fingerprint)
+    /// and is exposed as a same-named top-level Ninja variable in
+    /// `ninja_rules_text` (emit.blood).
+    pub aapt2: str,
+    pub aidl: str,
+    pub protoc: str,
+    pub d8: str,
+    pub r8: str,
+    pub apksigner: str,
+    pub signapk: str,
+    pub soong_zip: str,
+    pub merge_zips: str,
+    pub apexer: str,
+    pub avbtool: str,
+    pub mkfs_erofs: str,
+    pub e2fsdroid: str,
+    pub metalava: str,
+    pub droidstubs: str,
+    pub hidlc: str,
+    pub kotlinc: str,
+    pub logtags: str,
+    pub aconfig: str,
     pub kati_mode: str,
     pub android_sysroot: str,
     pub android_cc: str,
@@ -77,6 +102,25 @@ pub fn Config.defaults(top: str, host_os: str, host_arch: str) -> Config {
         rustc: "rustc",
         python3: "python3",
         ninja: "ninja",
+        aapt2: "aapt2",
+        aidl: "aidl",
+        protoc: "protoc",
+        d8: "d8",
+        r8: "r8",
+        apksigner: "apksigner",
+        signapk: "signapk",
+        soong_zip: "soong_zip",
+        merge_zips: "merge_zips",
+        apexer: "apexer",
+        avbtool: "avbtool",
+        mkfs_erofs: "mkfs_erofs",
+        e2fsdroid: "e2fsdroid",
+        metalava: "metalava",
+        droidstubs: "droidstubs",
+        hidlc: "hidlc",
+        kotlinc: "kotlinc",
+        logtags: "logtags",
+        aconfig: "aconfig",
         kati_mode: "auto",
         android_sysroot: "",
         android_cc: "",
@@ -324,6 +368,7 @@ priv fn product_var_present(c: Config, name: str) -> bool {
 priv fn value_text(v: Value) -> Option<str> {
     match v {
         .Str(s) => .Some(s.clone()),
+        .Var(s) => .Some(s.clone()),
         .Bool(b) => {
             if b {
                 .Some("true")
@@ -615,6 +660,44 @@ priv fn apply_pascal(mut c: Config, f: Prop) {
             .Some(t) => set_product_var(mut c, "platform_version_name", .Str(t)),
             .None => (),
         }
+    } else if key == "Aapt2" || key == "AAPT2" {
+        c.aapt2 = f.value.str_or(c.aapt2)
+    } else if key == "Aidl" || key == "AIDL" {
+        c.aidl = f.value.str_or(c.aidl)
+    } else if key == "Protoc" {
+        c.protoc = f.value.str_or(c.protoc)
+    } else if key == "D8" {
+        c.d8 = f.value.str_or(c.d8)
+    } else if key == "R8" {
+        c.r8 = f.value.str_or(c.r8)
+    } else if key == "Apksigner" || key == "ApkSigner" || key == "APKSigner" {
+        c.apksigner = f.value.str_or(c.apksigner)
+    } else if key == "Signapk" || key == "SignApk" {
+        c.signapk = f.value.str_or(c.signapk)
+    } else if key == "SoongZip" {
+        c.soong_zip = f.value.str_or(c.soong_zip)
+    } else if key == "MergeZips" {
+        c.merge_zips = f.value.str_or(c.merge_zips)
+    } else if key == "Apexer" {
+        c.apexer = f.value.str_or(c.apexer)
+    } else if key == "Avbtool" || key == "AvbTool" {
+        c.avbtool = f.value.str_or(c.avbtool)
+    } else if key == "MkfsErofs" {
+        c.mkfs_erofs = f.value.str_or(c.mkfs_erofs)
+    } else if key == "E2fsdroid" || key == "E2Fsdroid" {
+        c.e2fsdroid = f.value.str_or(c.e2fsdroid)
+    } else if key == "Metalava" {
+        c.metalava = f.value.str_or(c.metalava)
+    } else if key == "Droidstubs" || key == "DroidStubs" {
+        c.droidstubs = f.value.str_or(c.droidstubs)
+    } else if key == "Hidlc" || key == "HidlC" {
+        c.hidlc = f.value.str_or(c.hidlc)
+    } else if key == "Kotlinc" || key == "KotlinC" {
+        c.kotlinc = f.value.str_or(c.kotlinc)
+    } else if key == "Logtags" || key == "LogTags" {
+        c.logtags = f.value.str_or(c.logtags)
+    } else if key == "Aconfig" || key == "ACONFIG" {
+        c.aconfig = f.value.str_or(c.aconfig)
     } else {
         match f.value {
             .Struct(_) => (),
@@ -662,6 +745,44 @@ priv fn apply_one(mut c: Config, f: Prop) {
         c.python3 = f.value.str_or(c.python3)
     } else if key == "ninja" {
         c.ninja = f.value.str_or(c.ninja)
+    } else if key == "aapt2" {
+        c.aapt2 = f.value.str_or(c.aapt2)
+    } else if key == "aidl" {
+        c.aidl = f.value.str_or(c.aidl)
+    } else if key == "protoc" {
+        c.protoc = f.value.str_or(c.protoc)
+    } else if key == "d8" {
+        c.d8 = f.value.str_or(c.d8)
+    } else if key == "r8" {
+        c.r8 = f.value.str_or(c.r8)
+    } else if key == "apksigner" {
+        c.apksigner = f.value.str_or(c.apksigner)
+    } else if key == "signapk" {
+        c.signapk = f.value.str_or(c.signapk)
+    } else if key == "soong_zip" {
+        c.soong_zip = f.value.str_or(c.soong_zip)
+    } else if key == "merge_zips" {
+        c.merge_zips = f.value.str_or(c.merge_zips)
+    } else if key == "apexer" {
+        c.apexer = f.value.str_or(c.apexer)
+    } else if key == "avbtool" {
+        c.avbtool = f.value.str_or(c.avbtool)
+    } else if key == "mkfs_erofs" {
+        c.mkfs_erofs = f.value.str_or(c.mkfs_erofs)
+    } else if key == "e2fsdroid" {
+        c.e2fsdroid = f.value.str_or(c.e2fsdroid)
+    } else if key == "metalava" {
+        c.metalava = f.value.str_or(c.metalava)
+    } else if key == "droidstubs" {
+        c.droidstubs = f.value.str_or(c.droidstubs)
+    } else if key == "hidlc" {
+        c.hidlc = f.value.str_or(c.hidlc)
+    } else if key == "kotlinc" {
+        c.kotlinc = f.value.str_or(c.kotlinc)
+    } else if key == "logtags" {
+        c.logtags = f.value.str_or(c.logtags)
+    } else if key == "aconfig" {
+        c.aconfig = f.value.str_or(c.aconfig)
     } else if key == "jobs" {
         // JSON jobs (int or numeric string); 0/malformed keeps the
         // current value. CLI -j (apply_opts) still wins over this,
@@ -855,6 +976,25 @@ pub fn Config.canonical(c: Config) -> str {
     canon_field(mut b, c.jar)
     canon_field(mut b, c.rustc)
     canon_field(mut b, c.python3)
+    canon_field(mut b, c.aapt2)
+    canon_field(mut b, c.aidl)
+    canon_field(mut b, c.protoc)
+    canon_field(mut b, c.d8)
+    canon_field(mut b, c.r8)
+    canon_field(mut b, c.apksigner)
+    canon_field(mut b, c.signapk)
+    canon_field(mut b, c.soong_zip)
+    canon_field(mut b, c.merge_zips)
+    canon_field(mut b, c.apexer)
+    canon_field(mut b, c.avbtool)
+    canon_field(mut b, c.mkfs_erofs)
+    canon_field(mut b, c.e2fsdroid)
+    canon_field(mut b, c.metalava)
+    canon_field(mut b, c.droidstubs)
+    canon_field(mut b, c.hidlc)
+    canon_field(mut b, c.kotlinc)
+    canon_field(mut b, c.logtags)
+    canon_field(mut b, c.aconfig)
     canon_field(mut b, c.kati_mode)
     if c.lenient {
         canon_field(mut b, "lenient")
