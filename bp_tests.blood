@@ -55,3 +55,311 @@ test "package modules take their name from the directory" {
     assert mods.len() == 1u64
     assert mods[0].name == "pkg"
 }
+
+priv fn bp_fails(text: str) -> bool {
+    try {
+        let _mods: Vec<Module> = bp(text)?
+        false
+    } catch {
+        Fault { .. } => true,
+    }
+}
+
+priv fn prop_str(mods: Vec<Module>, key: str) -> str {
+    prop_value(mods[0], key).str_or("")
+}
+
+test "string escapes follow Go strconv.Unquote" {
+    let mods: Vec<Module> = bp("cc_library { name: \"x\", a: \"\\x41\\101\\a\", b: \"\\U0001F600\", c: \"q\\'w\", d: \"tab\\there\" }\n")?
+    assert prop_str(mods.clone(), "a") == "AA\u{7}"
+    assert prop_str(mods.clone(), "b") == "\u{1F600}"
+    assert prop_str(mods.clone(), "c") == "q'w"
+    assert prop_str(mods.clone(), "d") == "tab\there"
+    assert bp_fails("cc_library { name: \"x\", a: \"bad\\d\" }\n")
+    assert bp_fails("cc_library { name: \"x\", a: \"\\uD800\" }\n")
+    assert bp_fails("cc_library { name: \"x\", a: \"\\U00110000\" }\n")
+    assert bp_fails("cc_library { name: \"x\", a: \"line1\nline2\" }\n")
+    assert bp_fails("cc_library { name: \"x\", a: \"unterminated }\n")
+}
+
+test "raw strings keep backslashes literal and may span lines" {
+    let t1: str = "cc_library { name: \"x\", a: `c:\\path\\n` }\n"
+    let m1: Vec<Module> = bp(t1)?
+    assert prop_str(m1.clone(), "a") == "c:\\path\\n"
+    let t2: str = "cc_library { name: \"x\", b: `one\ntwo` }\n"
+    let m2: Vec<Module> = bp(t2)?
+    assert prop_str(m2.clone(), "b") == "one\ntwo"
+    assert bp_fails("cc_library { name: \"x\", a: `unterminated }\n")
+}
+
+test "select condition scan ignores commas and parens in strings and comments" {
+    let text: str = "cc_library { name: \"x\", v: select(soong_config_variable(\"a,b)c\", \"x\"), { default: \"d\" }) }\n"
+    let mods: Vec<Module> = bp(text)?
+    let v: Value = prop_value(mods[0], "v")
+    assert v is .Struct(fields) && fields[0].value.str_or("") == "soong_config_variable(\"a,b)c\", \"x\")"
+    let text2: str = "cc_library { name: \"x\", v: select(arch() /* ), trick */, { default: \"d\" }) }\n"
+    let mods2: Vec<Module> = bp(text2)?
+    let v2: Value = prop_value(mods2[0], "v")
+    assert v2 is .Struct(fields2) && fields2[0].value.str_or("").contains("/* ), trick */")
+    assert bp_fails("cc_library { name: \"x\", v: select(, { default: \"d\" }) }\n")
+}
+
+test "select validation mirrors upstream errors" {
+    assert bp_fails("m { name: \"x\", v: select((arch(), arch()), { (default, default): true }) }\n")
+    assert bp_fails("m { name: \"x\", v: select((arch(), os()), { (any @ b, any @ b): true, (default, default): false }) }\n")
+    assert bp_fails("m { name: \"x\", v: select(arch(), { \"a\": \"1\", \"a\": \"2\", default: \"3\" }) }\n")
+    // Deliberate Slice leniency (upstream rejects both): a default
+    // branch need not be last, and an all-unset select just drops
+    // the property at resolution time.
+    let lenient1: Vec<Module> = bp("m { name: \"x\", v: select(arch(), { default: \"d\", \"a\": \"1\" }) }\n")?
+    assert lenient1.len() == 1u64
+    let lenient2: Vec<Module> = bp("m { name: \"x\", v: select(arch(), { \"a\": unset }) }\n")?
+    assert lenient2.len() == 1u64
+    assert bp_fails("m { name: \"x\", v: select((arch()), { \"a\": \"1\" }) }\n")
+    // Same patterns with different bindings still collide (upstream
+    // compares patterns ignoring bindings).
+    assert bp_fails("m { name: \"x\", v: select(arch(), { any @ a: \"1\", any @ b: \"2\", default: \"3\" }) }\n")
+}
+
+test "tuple select keys render int and bool patterns" {
+    let text: str = "m { name: \"x\", v: select((arch(), os()), { (true, 5): [\"a\"], (default, default): [] }) }\n"
+    let mods: Vec<Module> = bp(text)?
+    let v: Value = prop_value(mods[0], "v")
+    match v {
+        .Struct(fields) => {
+            let cases: Value = fields[1].value.clone()
+            match cases {
+                .Struct(case_fields) => assert case_fields[0].name == "(true,5)",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    // No trailing comma before the closing brace of the cases map.
+    let mods2: Vec<Module> = bp("m { name: \"x\", v: select(arch(), { arm64: true, default: false }) }\n")?
+    assert mods2.len() == 1u64
+}
+
+test "unset is the identity for + on concrete values" {
+    let mods: Vec<Module> = bp("m { name: \"x\", a: unset + \"s\", b: \"s\" + unset, c: unset + unset }\n")?
+    assert prop_str(mods.clone(), "a") == "s"
+    assert prop_str(mods.clone(), "b") == "s"
+    assert value_is_unset(prop_value(mods[0], "c"))
+    let mods2: Vec<Module> = bp("m { name: \"x\", v: select(arch(), { arm64: unset + \"y\", default: \"z\" }) }\n")?
+    let v2: Value = prop_value(mods2[0], "v")
+    match v2 {
+        .Struct(fields2) => {
+            let cases2: Value = fields2[1].value.clone()
+            match cases2 {
+                .Struct(cf2) => assert cf2[0].value.str_or("") == "y",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "reserved variable names and redefinition are rejected" {
+    assert bp_fails("default = \"x\"\nm { name: \"n\" }\n")
+    assert bp_fails("unset = \"x\"\nm { name: \"n\" }\n")
+    assert bp_fails("v = [\"a\"]\nv = [\"b\"]\nm { name: \"n\" }\n")
+    assert bp_fails("v = [\"a\"]\nm { name: \"n\", srcs: v }\nv += [\"b\"]\n")
+    // += before any reference is still fine.
+    let mods: Vec<Module> = bp("v = [\"a\"]\nv += [\"b\"]\nm { name: \"n\", srcs: v }\n")?
+    assert mods[0].list_prop("srcs").len() == 2u64
+    assert bp_fails("v += [\"a\"]\nm { name: \"n\" }\n")
+}
+
+test "new-style parenthesized modules use = separators" {
+    let mods: Vec<Module> = bp("cc_library ( name = \"paren\", srcs = [\"a.c\"], arch = { arm64: { srcs: [\"b.c\"] } } )\n")?
+    assert mods[0].name == "paren"
+    assert mods[0].list_prop("srcs")[0] == "a.c"
+    assert mods[0].struct_prop("arch").len() == 1u64
+}
+
+test "commas are required between properties and list items" {
+    assert bp_fails("m { name: \"x\" srcs: [\"a\"] }\n")
+    assert bp_fails("m { name: \"x\", srcs: [\"a\" \"b\"] }\n")
+    assert bp_fails("m { name: \"x\", nested: { a: 1 b: 2 } }\n")
+}
+
+test "subtraction and oversized integers are rejected" {
+    assert bp_fails("m { name: \"x\", v: 1 - 2 }\n")
+    assert bp_fails("m { name: \"x\", v: 99999999999999999999 }\n")
+    let mods: Vec<Module> = bp("m { name: \"x\", v: 9223372036854775807, w: -42 }\n")?
+    assert prop_value(mods[0], "v") is .Int(9223372036854775807i64)
+    assert prop_value(mods[0], "w") is .Int(-42i64)
+}
+
+test "quoted property keys still parse (parse-cache round trip)" {
+    let mods: Vec<Module> = bp("m { name: \"x\", nested: { \"a-b.c\": 1, \"\": 2 } }\n")?
+    let nested: Value = prop_value(mods[0], "nested")
+    assert nested is .Struct(fields) && fields.len() == 2u64 && fields[0].name == "a-b.c"
+}
+
+test "select without parentheses after the keyword is rejected" {
+    assert bp_fails("m { name: \"x\", v: select }\n")
+}
+
+priv fn bp_inherited(text: str, parent: Map<str, Value>) -> (Vec<Module>, Map<str, Value>) fails { Fault } {
+    parse_bp_inherited(std.bytes.of_str(text), "Android.bp", "pkg/sub", parent)?
+}
+
+priv fn bp_err_inherited(text: str, parent: Map<str, Value>) -> str {
+    try {
+        let _r: (Vec<Module>, Map<str, Value>) = bp_inherited(text, parent)?
+        ""
+    } catch {
+        Fault { msg } => msg.clone(),
+    }
+}
+
+priv fn root_scope(text: str) -> Map<str, Value> fails { Fault } {
+    let (_mods, exported): (Vec<Module>, Map<str, Value>) = parse_bp_inherited(std.bytes.of_str(text), "Android.bp", "pkg", Map.new<str, Value>())?
+    exported
+}
+
+test "child files read variables defined in a parent directory" {
+    let parent: Map<str, Value> = root_scope("common_srcs = [\"a.c\"],\ngreeting = \"hi\",\ncc_library { name: \"root\" }\n")?
+    let (mods, exported): (Vec<Module>, Map<str, Value>) = bp_inherited("cc_library { name: \"libx\", srcs: common_srcs + [\"b.c\"], note: greeting }\n", parent.clone())?
+    assert mods[0].list_prop("srcs").len() == 2u64
+    assert mods[0].list_prop("srcs")[1] == "b.c"
+    assert mods[0].str_prop("note", "") == "hi"
+    // Inherited variables pass through to grandchildren unchanged.
+    match exported.get_cloned("common_srcs") {
+        .Some(.List(items)) => assert items.len() == 1u64,
+        _ => assert false,
+    }
+    match exported.get_cloned("greeting") {
+        .Some(.Str(s)) => assert s == "hi",
+        _ => assert false,
+    }
+}
+
+test "variables inherit through intermediate directories that add their own" {
+    let grand: Map<str, Value> = root_scope("gp = [\"gp.c\"],\n")?
+    let (mods1, mid): (Vec<Module>, Map<str, Value>) = bp_inherited("mine = [\"mid.c\"]\ncc_library { name: \"mid\", srcs: gp }\n", grand.clone())?
+    assert mods1[0].list_prop("srcs")[0] == "gp.c"
+    let (mods2, _exported2): (Vec<Module>, Map<str, Value>) = bp_inherited("cc_library { name: \"leaf\", srcs: mine + gp }\n", mid)?
+    assert mods2[0].list_prop("srcs").len() == 2u64
+    assert mods2[0].list_prop("srcs")[0] == "mid.c"
+    assert mods2[0].list_prop("srcs")[1] == "gp.c"
+}
+
+test "assigning to an inherited variable is rejected" {
+    let parent: Map<str, Value> = root_scope("shared = [\"a\"]\n")?
+    let msg: str = bp_err_inherited("shared = [\"b\"]\nm { name: \"n\" }\n", parent.clone())
+    assert msg.contains("already set in inherited scope")
+    // Reading it in the same file is fine.
+    let (mods, _e): (Vec<Module>, Map<str, Value>) = bp_inherited("m { name: \"n\", srcs: shared }\n", parent)?
+    assert mods[0].list_prop("srcs")[0] == "a"
+}
+
+test "+= on an inherited variable is rejected as non-local" {
+    let parent: Map<str, Value> = root_scope("shared = [\"a\"]\n")?
+    let msg: str = bp_err_inherited("shared += [\"b\"]\nm { name: \"n\" }\n", parent)
+    assert msg.contains("modified non-local variable")
+}
+
+test "local variables keep same-file rules alongside inherited ones" {
+    let parent: Map<str, Value> = root_scope("base = [\"a\"]\n")?
+    // Redefining a local variable in the same file still fails.
+    let msg: str = bp_err_inherited("v = [\"a\"]\nv = [\"b\"]\nm { name: \"n\" }\n", parent.clone())
+    assert msg.contains("already set")
+    assert !msg.contains("inherited scope")
+    // += on a local variable before any reference works, and the
+    // appended value is what descendants inherit.
+    let (_mods, exported): (Vec<Module>, Map<str, Value>) = bp_inherited("v = [\"a\"]\nv += [\"b\"]\nv += base\nm { name: \"n\", srcs: v }\n", parent)?
+    match exported.get_cloned("v") {
+        .Some(.List(items)) => assert items.len() == 3u64,
+        _ => assert false,
+    }
+    // Undefined identifiers still read as literal strings (by design).
+    let (mods2, _e2): (Vec<Module>, Map<str, Value>) = bp_inherited("m { name: \"n\", v: some_undefined_name }\n", Map.new<str, Value>())?
+    assert mods2[0].str_prop("v", "") == "some_undefined_name"
+}
+
+test "loader scope helpers: depth, ancestors and scope hash" {
+    assert bp_dir_depth(".") == 0u64
+    assert bp_dir_depth("pkg") == 1u64
+    assert bp_dir_depth("pkg/sub") == 2u64
+    assert bp_dir_depth("/") == 0u64
+    assert bp_dir_depth("/a") == 1u64
+    assert bp_dir_depth("/a/b") == 2u64
+    assert bp_parent_dir("pkg/sub") == "pkg"
+    assert bp_parent_dir("pkg") == "."
+    assert bp_parent_dir(".") == ""
+    assert bp_parent_dir("/") == ""
+    assert bp_parent_dir("/a/b") == "/a"
+    assert bp_parent_dir("/a") == "/"
+    // Nearest registered ancestor wins; unregistered intermediate
+    // directories pass the scope through.
+    let root_vars: Map<str, Value> = root_scope("gp = [\"gp.c\"]\n")?
+    let dir_vars: Map<str, Map<str, Value>> = Map.new<str, Map<str, Value>>()
+    dir_vars.insert(".".clone(), root_vars.clone())
+    match bp_inherited_scope("a/b/c", dir_vars).get_cloned("gp") {
+        .Some(.List(items)) => assert items.len() == 1u64,
+        _ => assert false,
+    }
+    match bp_inherited_scope(".", dir_vars).get_cloned("gp") {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    // Scope hash: empty scope is 0, equal scopes hash equally
+    // regardless of insertion order, changed values differ.
+    assert bp_scope_hash(Map.new<str, Value>()) == 0u64
+    let s1: Map<str, Value> = Map.new<str, Value>()
+    s1.insert("a".clone(), .Str("1"))
+    s1.insert("b".clone(), .List([.Str("x")]))
+    let s2: Map<str, Value> = Map.new<str, Value>()
+    s2.insert("b".clone(), .List([.Str("x")]))
+    s2.insert("a".clone(), .Str("1"))
+    assert bp_scope_hash(s1) == bp_scope_hash(s2)
+    let s3: Map<str, Value> = Map.new<str, Value>()
+    s3.insert("a".clone(), .Str("2"))
+    s3.insert("b".clone(), .List([.Str("x")]))
+    assert bp_scope_hash(s1) != bp_scope_hash(s3)
+}
+
+test "parse-cache footer round-trips the exported scope" {
+    let parent: Map<str, Value> = root_scope("gp = [\"gp.c\"],\n")?
+    let (_mods, exported): (Vec<Module>, Map<str, Value>) = bp_inherited("mine = [\"m.c\"]\nshared = gp + mine\nm { name: \"n\", srcs: shared }\n", parent.clone())?
+    // Footer carries only this file's locals, not passed-through gp.
+    let footer: str = bp_vars_footer(exported, parent.clone())
+    assert footer.contains("mine = ")
+    assert !footer.contains("gp = ")
+    // Recovery against the same parent scope rebuilds the export.
+    match bp_cached_exported(footer, "pkg/sub", parent) {
+        .Some(recovered) => {
+            match recovered.get_cloned("mine") {
+                .Some(.List(items)) => match items[0] {
+                    .Str(s0) => assert s0 == "m.c",
+                    _ => assert false,
+                },
+                _ => assert false,
+            }
+            match recovered.get_cloned("shared") {
+                .Some(.List(items)) => assert items.len() == 2u64,
+                _ => assert false,
+            }
+            match recovered.get_cloned("gp") {
+                .Some(.List(items)) => assert items.len() == 1u64,
+                _ => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    // Old entries without a footer are misses, not partial scopes.
+    match bp_cached_exported("m { name: \"n\" }\n", "pkg/sub", Map.new<str, Value>()) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+}
+
+test "parse_bp borrows the caller's buffer" {
+    let bytes: Vec<u8> = std.bytes.of_str("m { name: \"x\" }\n")
+    let mods: Vec<Module> = parse_bp(bytes, "Android.bp", "pkg")?
+    assert mods.len() == 1u64
+    // The caller's buffer is still intact and owned by the caller.
+    assert bytes.len() > 0u64
+}

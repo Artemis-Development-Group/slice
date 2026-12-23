@@ -60,3 +60,383 @@ test "genrule command substitution" {
     assert replace_all("$(in) > $(out)", "$(in)", "\u{24}in") == "\u{24}in > $(out)"
     assert replace_all("a\u{24}\u{24}b", "\u{24}\u{24}", "\u{24}\u{24}") == "a\u{24}\u{24}b"
 }
+
+test "hash_combine folds little-endian bytes" {
+    let le: std.bytes.Bytes = std.bytes.Bytes.new()
+    le.push_u64_le(0x0123456789ABCDEFu64)
+    assert hash_combine(0xCBF29CE484222325u64, 0x0123456789ABCDEFu64) == hash_update(0xCBF29CE484222325u64, le.view_of())
+    assert hash_combine(7u64, 0u64) == hash_update(7u64, std.bytes.of_str("\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}"))
+}
+
+test "hash_update is split-invariant" {
+    let seed: u64 = 0xCBF29CE484222325u64
+    let whole: u64 = hash_bytes(std.bytes.of_str("hello world, hello slice"))
+    let split: u64 = hash_finalize(hash_update(hash_update(hash_update(seed, "hello "), "world, "), "hello slice"))
+    assert whole == split
+}
+
+test "hex_u64 goldens" {
+    assert hex_u64(0u64) == "0000000000000000"
+    assert hex_u64(0x0123456789ABCDEFu64) == "0123456789abcdef"
+    assert hex_u64(18446744073709551615u64) == "ffffffffffffffff"
+}
+
+test "fingerprint text shape" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let fp: str = fingerprint_text(c, [], [], 7u64, "extra-blob")
+    assert fp.starts_with("slice-fingerprint-v1\nconfig=")
+    assert fp.contains("\nbp=")
+    assert fp.contains("\nmk=")
+    assert fp.contains("\nglobs=7\n")
+    assert fp.contains("slice=$SLICE_VERSION_NUM\n")
+    assert fp.ends_with("\nextra=extra-blob\n")
+}
+
+test "parse cache round-trips modules" {
+    let mods: Vec<Module> = [
+        Module {
+            kind: "cc_library",
+            name: "libx",
+            dir: "pkg",
+            props: [
+                Prop { name: "name", value: .Str("libx") },
+                Prop { name: "srcs", value: .List([.Str("a.c"), .Str("b c.c")]) },
+                Prop { name: "shared", value: .Bool(true) },
+                Prop { name: "version", value: .Int(3) },
+                Prop {
+                    name: "nested",
+                    value: .Struct([
+                        Prop { name: "flag", value: .Bool(false) },
+                        Prop { name: "\u{24}select_x", value: .Str("y\"z\\w") },
+                    ]),
+                },
+            ],
+            from_mk: false,
+        },
+    ]
+    let text: str = render_modules_cache(mods.clone(), 42u64)
+    assert text.starts_with("// slice-cache-v1 42\ncc_library {\n")
+    let parsed: Vec<Module> = parse_modules_cache(text.clone(), 42u64, "pkg")
+    assert parsed.len() == 1u64
+    assert parsed[0].kind == "cc_library"
+    assert parsed[0].name == "libx"
+    assert parsed[0].dir == "pkg"
+    assert parsed[0].props.len() == mods[0].props.len()
+    let i: u64 = 0
+    while i < mods[0].props.len() {
+        assert parsed[0].props[i].name == mods[0].props[i].name
+        assert parsed[0].props[i].value.render() == mods[0].props[i].value.render()
+        i += 1u64
+    }
+    assert parse_modules_cache(text, 43u64, "pkg").len() == 0u64
+}
+
+test "ninja path joining escapes in place" {
+    assert join_paths_ninja(["plain.c"]) == "plain.c"
+    assert join_paths_ninja(["a b.c", "x\u{24}y:z", "plain"]) == "a$ b.c x\u{24}\u{24}y$:z plain"
+    assert join_paths_ninja([]) == ""
+    assert ninja_escape("caf\u{e9} x") == "caf\u{e9}$ x"
+    assert escape_paths(["a:b"]).len() == 1u64
+}
+
+test "glob match extra shapes" {
+    assert glob_match("**/*.c", "a.c")
+    assert glob_match("**/*.c", "x/y/a.c")
+    assert glob_match("a/*/c.c", "a/b/c.c")
+    assert !glob_match("a/*/c.c", "a/b/d/c.c")
+    assert glob_match("a*b*c", "axbyc")
+    assert !glob_match("a*b*c", "axby")
+    assert glob_match("*", "no-slash")
+    assert !glob_match("*", "has/slash")
+    assert glob_match("src/**", "src/x")
+    assert !glob_match("src/**", "src")
+    assert !glob_match("src/**", "other/x")
+}
+
+test "expand_pattern over a memfs tree" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mini/src/com/example")?
+        std.sys.Fs.make_dir_all("/mini/include")?
+        std.sys.write_text("/mini/main.c", "")?
+        std.sys.write_text("/mini/mini.c", "")?
+        std.sys.write_text("/mini/include/mini.h", "")?
+        std.sys.write_text("/mini/src/com/example/Mini.java", "")?
+        let cs: Vec<str> = expand_pattern("/mini", "*.c")?
+        assert cs.len() == 2u64
+        assert cs.contains("/mini/main.c")
+        assert cs.contains("/mini/mini.c")
+        assert expand_pattern("/mini", "*.java")?.len() == 0u64
+        let javas: Vec<str> = expand_pattern("/mini", "**/*.java")?
+        assert javas.len() == 1u64
+        assert javas[0] == "/mini/src/com/example/Mini.java"
+        assert expand_pattern("/mini", "src/**/*.java")?.len() == 1u64
+        assert expand_pattern("/mini", "include/*.h")?.len() == 1u64
+        assert expand_pattern("/mini", "src/*.java")?.len() == 0u64
+        let missing: Vec<str> = expand_pattern("/mini", "missing.c")?
+        assert missing.len() == 1u64
+        assert missing[0] == "/mini/missing.c"
+    }
+}
+
+test "split_on shapes" {
+    let parts: Vec<str> = split_on("a/b/c", "/")
+    assert parts.len() == 3u64
+    assert parts[1] == "b"
+    assert split_on("/a/", "/").len() == 3u64
+    assert split_on("", "/").len() == 1u64
+    let wide: Vec<str> = split_on("a::b::c", "::")
+    assert wide.len() == 3u64
+    assert wide[2] == "c"
+}
+
+// ---------------------------------------------------------------------
+// Regression coverage for in-flight emit fixes (helpers prefixed et_):
+// duplicate-output guard in the Ninja writer, `?`/`[...]` globs,
+// multi-star non-match termination, and `$` escaping in edge var
+// values. These assert the INTENDED behaviour; see the handoff report
+// for which concurrent fix each one blocks on if it fails.
+// ---------------------------------------------------------------------
+
+priv fn et_count_starts(text: str, prefix: str) -> u64 {
+    let n: u64 = 0u64
+    for line in split_on(text, "\n") {
+        if line.starts_with(prefix.clone()) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn et_first_starting(text: str, prefix: str) -> str {
+    for line in split_on(text, "\n") {
+        if line.starts_with(prefix.clone()) {
+            return line.clone()
+        }
+    }
+    ""
+}
+
+test "glob question mark matches exactly one non-slash character" {
+    assert glob_match("src/file?.c", "src/file1.c")
+    assert !glob_match("src/file?.c", "src/file.c")
+    assert !glob_match("src/file?.c", "src/file12.c")
+    assert glob_match("?-?.txt", "a-b.txt")
+    assert !glob_match("a?b", "a/b")
+    assert !glob_match("src/?.c", "src/x/y.c")
+    assert glob_match("???", "abc")
+    assert !glob_match("???", "ab")
+}
+
+test "glob bracket class and ranges match single characters" {
+    assert glob_match("[abc].c", "a.c")
+    assert glob_match("[abc].c", "b.c")
+    assert glob_match("[abc].c", "c.c")
+    assert !glob_match("[abc].c", "d.c")
+    assert !glob_match("[abc].c", "ab.c")
+    assert !glob_match("[abc].c", ".c")
+    assert glob_match("[a-z].c", "m.c")
+    assert !glob_match("[a-z].c", "5.c")
+    assert !glob_match("[a-z].c", "A.c")
+    assert glob_match("[0-9].c", "5.c")
+    assert !glob_match("[0-9].c", "a.c")
+    assert glob_match("src/[a-z]*.c", "src/m1.c")
+    assert !glob_match("src/[a-z]*.c", "src/51.c")
+    assert !glob_match("[a-z].c", "/.c")
+}
+
+test "glob bracket negation and literal hyphen" {
+    assert glob_match("[!a].c", "b.c")
+    assert !glob_match("[!a].c", "a.c")
+    assert glob_match("[^0-9].c", "a.c")
+    assert !glob_match("[^0-9].c", "5.c")
+    // A trailing `-` inside the class is a literal hyphen.
+    assert glob_match("[a-].c", "-.c")
+    assert glob_match("[a-].c", "a.c")
+    assert !glob_match("[a-].c", "b.c")
+}
+
+test "glob question and bracket patterns expand over a memfs tree" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g/sub")?
+        std.sys.write_text("/g/a1.c", "")?
+        std.sys.write_text("/g/a2.c", "")?
+        std.sys.write_text("/g/b1.c", "")?
+        std.sys.write_text("/g/c1.c", "")?
+        std.sys.write_text("/g/ab1.c", "")?
+        std.sys.write_text("/g/sub/a3.c", "")?
+        let q: Vec<str> = expand_pattern("/g", "a?.c")?
+        assert q.len() == 2u64
+        assert q.contains("/g/a1.c") && q.contains("/g/a2.c")
+        let cls: Vec<str> = expand_pattern("/g", "[ab]?.c")?
+        assert cls.len() == 3u64
+        assert cls.contains("/g/a1.c") && cls.contains("/g/b1.c")
+        assert !cls.contains("/g/c1.c") && !cls.contains("/g/ab1.c")
+        let rng: Vec<str> = expand_pattern("/g", "sub/[a-z]?.c")?
+        assert rng.len() == 1u64 && rng[0] == "/g/sub/a3.c"
+    }
+}
+
+test "multi-star non-match completes quickly" {
+    // Was exponential in the number of stars on a long non-matching
+    // name; the test timeout is the tripwire — this must just return.
+    let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 48u64 {
+        lb.push_str("a")
+        i += 1u64
+    }
+    let long: str = bytes_to_str(lb)
+    assert !glob_match("*a*b*c*d*zzz", long.clone())
+    assert !wildcard_match("*a*b*c*d*zzz", long.clone())
+    assert !pat_match("%a%b%c%d%zzz", long.clone())
+    assert !glob_match("**a**b**c**zzz", long.clone())
+    // Positive controls: the same shapes still match when they should.
+    assert glob_match("*a*b*c*d*", "${long}bcd")
+    assert wildcard_match("*a*b*c*d*", "${long}bcd")
+    assert glob_match("*a*b*c*d*zzz", "${long}bcdzzz")
+}
+
+test "writer skips a duplicate output edge and dedupes inputs" {
+    provide { std.sys.MemFs } {
+        let w: NinjaWriter = NinjaWriter.open("/build.ninja")?
+        let ok: bool = try {
+            write_edge(mut w, ["out.o"], "slice_cc_c", ["a.c", "a.c", "b.c", "a.c"], [])?
+            // Second edge for the same output: Ninja rejects duplicate
+            // build outputs, so the writer must skip it entirely.
+            write_edge(mut w, ["out.o"], "slice_cc_cpp", ["x.cpp"], [])?
+            write_edge(mut w, ["other.o"], "slice_cc_c", ["c.c"], [])?
+            true
+        } catch {
+            _ => false,
+        }
+        if ok {
+            NinjaWriter.finish(move w)?
+        } else {
+            NinjaWriter.abort(move w)
+        }
+        assert ok
+        let text: str = std.sys.Fs.read_text("/build.ninja")?
+        assert et_count_starts(text.clone(), "build out.o:") == 1u64
+        assert et_count_starts(text.clone(), "build other.o:") == 1u64
+        assert et_first_starting(text.clone(), "build out.o:") == "build out.o: slice_cc_c a.c b.c"
+        assert !text.contains("slice_cc_cpp")
+        assert !text.contains("x.cpp")
+    }
+}
+
+test "writer dedupes outputs within one edge and implicit inputs" {
+    provide { std.sys.MemFs } {
+        let w: NinjaWriter = NinjaWriter.open("/build2.ninja")?
+        let ok: bool = try {
+            write_edge_imp(mut w, ["dup.o", "dup.o", "solo.o"], "slice_cc_c", ["in.c", "in.c"], ["h.h", "h.h", "g.h"], [])?
+            true
+        } catch {
+            _ => false,
+        }
+        if ok {
+            NinjaWriter.finish(move w)?
+        } else {
+            NinjaWriter.abort(move w)
+        }
+        assert ok
+        let text: str = std.sys.Fs.read_text("/build2.ninja")?
+        assert et_first_starting(text.clone(), "build dup.o") == "build dup.o solo.o: slice_cc_c in.c | h.h g.h"
+    }
+}
+
+test "writer escapes dollar in flag values" {
+    provide { std.sys.MemFs } {
+        let w: NinjaWriter = NinjaWriter.open("/build3.ninja")?
+        let ok: bool = try {
+            write_edge(mut w, ["out.o"], "slice_cc_c", ["a.c"], [
+                Prop { name: "cflags", value: .Str("-DPRICE=a\u{24}b -DEND=\u{24}") },
+            ])?
+            true
+        } catch {
+            _ => false,
+        }
+        if ok {
+            NinjaWriter.finish(move w)?
+        } else {
+            NinjaWriter.abort(move w)
+        }
+        assert ok
+        let text: str = std.sys.Fs.read_text("/build3.ninja")?
+        assert et_first_starting(text.clone(), "    cflags =") == "    cflags = -DPRICE=a\u{24}\u{24}b -DEND=\u{24}\u{24}"
+    }
+}
+
+test "rules text hoists global_cflags into the cc compile rules" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let text: str = ninja_rules_text(c)
+    assert text.contains("global_cflags = -Wno-error=deprecated-declarations ")
+    assert text.contains("-Wno-cast-function-type-mismatch\n")
+    // Both compile rules append $global_cflags after per-edge $cflags.
+    assert text.contains("\u{24}cflags \u{24}global_cflags -MMD")
+    assert text.contains("rule slice_cc_c\n")
+    assert text.contains("rule slice_cc_cpp\n")
+}
+
+test "escape_var_value doubles dollar and folds newlines" {
+    assert escape_var_value("plain") == "plain"
+    assert escape_var_value("") == ""
+    assert escape_var_value("a\u{24}b") == "a\u{24}\u{24}b"
+    assert escape_var_value("a\nb\rc") == "a b c"
+    assert escape_var_value("\u{24}\n") == "\u{24}\u{24} "
+}
+
+test "writer does not double-escape pre-escaped cmd and sysroot_flag" {
+    provide { std.sys.MemFs } {
+        let w: NinjaWriter = NinjaWriter.open("/build4.ninja")?
+        let ok: bool = try {
+            write_edge(mut w, ["g.out"], "slice_genrule", ["in.txt"], [
+                Prop { name: "cmd", value: .Str("echo \u{24}\u{24}(in) > \u{24}\u{24}(out)") },
+                Prop { name: "sysroot_flag", value: .Str("--sysroot=/ndk-\u{24}\u{24}sdk") },
+                Prop { name: "cflags", value: .Str("-D\u{24}X\n-Y") },
+            ])?
+            true
+        } catch {
+            _ => false,
+        }
+        if ok {
+            NinjaWriter.finish(move w)?
+        } else {
+            NinjaWriter.abort(move w)
+        }
+        assert ok
+        let text: str = std.sys.Fs.read_text("/build4.ninja")?
+        assert et_first_starting(text.clone(), "    cmd =") == "    cmd = echo \u{24}\u{24}(in) > \u{24}\u{24}(out)"
+        assert et_first_starting(text.clone(), "    sysroot_flag =") == "    sysroot_flag = --sysroot=/ndk-\u{24}\u{24}sdk"
+        assert et_first_starting(text.clone(), "    cflags =") == "    cflags = -D\u{24}\u{24}X -Y"
+    }
+}
+
+test "writer counts skipped duplicate and phony edges" {
+    provide { std.sys.MemFs } {
+        let w: NinjaWriter = NinjaWriter.open("/build5.ninja")?
+        let ok: bool = try {
+            write_edge(mut w, ["a.o"], "slice_cc_c", ["a.c"], [])?
+            write_edge(mut w, ["a.o"], "slice_cc_c", ["a.c"], [])?
+            write_edge(mut w, ["libx"], "phony", ["a.o"], [])?
+            write_edge(mut w, ["libx"], "phony", ["a.o"], [])?
+            w.dup_skipped == 2u64
+        } catch {
+            _ => false,
+        }
+        if ok {
+            NinjaWriter.finish(move w)?
+        } else {
+            NinjaWriter.abort(move w)
+        }
+        assert ok
+        let text: str = std.sys.Fs.read_text("/build5.ninja")?
+        assert et_count_starts(text.clone(), "build libx:") == 1u64
+        assert et_count_starts(text.clone(), "build a.o:") == 1u64
+    }
+}
+
+test "glob unterminated bracket is a literal" {
+    assert glob_match("a[.c", "a[.c")
+    assert !glob_match("a[.c", "ax.c")
+    assert glob_match("x[]]y", "x]y")
+}

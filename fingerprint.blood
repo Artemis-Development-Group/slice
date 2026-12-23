@@ -14,10 +14,20 @@ pub struct FileHash {
 @overflow(wrap)
 pub fn hash_update(h: u64, data: [u8]) -> u64 {
     let mut_state: u64 = h
+    let n: u64 = data.len()
     let i: u64 = 0
-    while i < data.len() {
+    // Unrolled by four: same byte order and prime as the plain loop,
+    // just fewer bounds checks and loop iterations per byte.
+    while i + 4u64 <= n {
         mut_state = (mut_state ^ data[i].to_u64()) * 1099511628211u64
-        i += 1
+        mut_state = (mut_state ^ data[i + 1u64].to_u64()) * 1099511628211u64
+        mut_state = (mut_state ^ data[i + 2u64].to_u64()) * 1099511628211u64
+        mut_state = (mut_state ^ data[i + 3u64].to_u64()) * 1099511628211u64
+        i += 4u64
+    }
+    while i < n {
+        mut_state = (mut_state ^ data[i].to_u64()) * 1099511628211u64
+        i += 1u64
     }
     mut_state
 }
@@ -34,24 +44,23 @@ pub fn hash_bytes(data: [u8]) -> u64 {
     hash_finalize(hash_update(0xCBF29CE484222325u64, data))
 }
 
+/// Folds `v` into `h` as its eight little-endian bytes. Inlined byte
+/// by byte: the previous form allocated a fresh `Bytes` per call, and
+/// this runs once per discovered file (twice) on every run.
+@overflow(wrap)
 pub fn hash_combine(h: u64, v: u64) -> u64 {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_u64_le(v)
-    hash_update(h, b.view_of())
+    let mut_state: u64 = h
+    let shift: u64 = 0u64
+    while shift < 64u64 {
+        mut_state = (mut_state ^ ((v >> shift) & 255u64)) * 1099511628211u64
+        shift += 8u64
+    }
+    mut_state
 }
 
 pub fn hex_u64(v: u64) -> str {
-    let digits: str = "0123456789abcdef"
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    let shift: u64 = 60u64
-    while true {
-        let nib: u64 = (v >> shift) & 15u64
-        b.push_byte(digits.byte(nib))
-        if shift == 0u64 {
-            break
-        }
-        shift -= 4u64
-    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    b.push_hex(v, 16u64, std.enc.Case.Lower)
     bytes_to_str(b)
 }
 
@@ -62,16 +71,31 @@ pub fn fingerprint_text(c: Config, bp: Vec<FileHash>, mk: Vec<FileHash>, glob_ha
     let h_bp: u64 = hash_file_list(bp)
     let h_mk: u64 = hash_file_list(mk)
     let h_cfg: u64 = hash_bytes(c.canonical())
-    "slice-fingerprint-v1\nconfig=$h_cfg\nbp=$h_bp\nmk=$h_mk\nglobs=$glob_hash\nslice=$SLICE_VERSION_NUM\nextra=$extra\n"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("slice-fingerprint-v1\nconfig=")
+    b.push_u64(h_cfg)
+    b.push_str("\nbp=")
+    b.push_u64(h_bp)
+    b.push_str("\nmk=")
+    b.push_u64(h_mk)
+    b.push_str("\nglobs=")
+    b.push_u64(glob_hash)
+    b.push_str("\nslice=")
+    b.push_u64(SLICE_VERSION_NUM)
+    b.push_str("\nextra=")
+    b.push_str(extra)
+    b.push_str("\n")
+    bytes_to_str(b)
 }
 
-pub const SLICE_VERSION_NUM: u64 = 6
+pub const SLICE_VERSION_NUM: u64 = 10
 
+@overflow(wrap)
 priv fn hash_file_list(files: Vec<FileHash>) -> u64 {
     let h: u64 = 0xCBF29CE484222325u64
     for f in files {
         h = hash_update(h, f.path)
-        h = hash_update(h, "\n")
+        h = (h ^ 10u64) * 1099511628211u64
         h = hash_combine(h, f.hash)
         h = hash_combine(h, f.size)
     }
@@ -82,11 +106,117 @@ pub fn hash_file_list_pub(files: Vec<FileHash>) -> u64 {
     hash_file_list(files)
 }
 
+/// Rough byte size of a rendered cache entry, for pre-sizing the
+/// output buffer. Values are not measured (rendering twice to size
+/// the buffer would cost more than it saves); the estimate is clamped
+/// so a pathological file cannot force a huge up-front allocation.
+priv fn render_estimate(modules: Vec<Module>) -> u64 {
+    let est: u64 = 32u64
+    for m in modules {
+        est += m.kind.len() + 16u64
+        for p in m.props {
+            est += p.name.len() + 24u64
+            est += value_render_estimate(p.value)
+        }
+        if est >= 2097152u64 {
+            return 2097152u64
+        }
+    }
+    est
+}
+
+priv fn value_render_estimate(v: Value) -> u64 {
+    match v {
+        .Str(s) => s.len() + 2u64,
+        .Bool(_) => 5u64,
+        .Int(_) => 20u64,
+        .List(items) => {
+            let est: u64 = 2u64
+            for item in items {
+                est += value_render_estimate(item) + 2u64
+            }
+            est
+        },
+        .Struct(fields) => {
+            let est: u64 = 2u64
+            for f in fields {
+                est += f.name.len() + 4u64 + value_render_estimate(f.value)
+            }
+            est
+        },
+    }
+}
+
+/// Appends `v` in Blueprint syntax to `b`. Mirrors `Value.render`
+/// in `value.blood` byte for byte (that renderer is file-private to
+/// `value.blood`, and allocating one string per property here was
+/// the cache-write hot spot); the round-trip test in
+/// `emit_tests.blood` guards the correspondence.
+priv fn push_rendered_value(mut b: std.bytes.Bytes, v: Value) {
+    match v {
+        .Str(s) => {
+            b.push_byte('"')
+            let i: u64 = 0
+            while i < s.len() {
+                let c: u8 = s.byte(i)
+                match c {
+                    '"' => b.push_str("\\\""),
+                    '\\' => b.push_str("\\\\"),
+                    '\n' => b.push_str("\\n"),
+                    '\t' => b.push_str("\\t"),
+                    '\r' => b.push_str("\\r"),
+                    _ => b.push_byte(c),
+                }
+                i += 1
+            }
+            b.push_byte('"')
+        },
+        .Bool(t) => {
+            if t {
+                b.push_str("true")
+            } else {
+                b.push_str("false")
+            }
+        },
+        .Int(n) => b.push_i64(n),
+        .List(items) => {
+            b.push_str("[")
+            let first: bool = true
+            for item in items {
+                if !first {
+                    b.push_str(", ")
+                }
+                first = false
+                push_rendered_value(mut b, item)
+            }
+            b.push_str("]")
+        },
+        .Struct(fields) => {
+            b.push_str("{")
+            let first: bool = true
+            for f in fields {
+                if !first {
+                    b.push_str(", ")
+                }
+                first = false
+                if needs_quoted_key(f.name) {
+                    push_rendered_value(mut b, .Str(f.name.clone()))
+                } else {
+                    b.push_str(f.name)
+                }
+                b.push_str(": ")
+                push_rendered_value(mut b, f.value)
+            }
+            b.push_str("}")
+        },
+    }
+}
+
 /// Renders parsed modules back to `.bp` text for the parse cache.
 /// The first line records the content hash the cache entry belongs
 /// to, so a stale or torn entry is detected on load.
 pub fn render_modules_cache(modules: Vec<Module>, content_hash: u64) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(render_estimate(modules))
     b.push_str("// slice-cache-v1 ")
     b.push_u64(content_hash)
     b.push_str("\n")
@@ -100,9 +230,16 @@ pub fn render_modules_cache(modules: Vec<Module>, content_hash: u64) -> str {
             }
             first = false
             b.push_str("    ")
-            b.push_str(p.name)
+            if needs_quoted_key(p.name) {
+                push_rendered_value(mut b, .Str(p.name.clone()))
+            } else {
+                b.push_str(p.name)
+            }
             b.push_str(": ")
-            b.push_str(p.value.render())
+            // Render straight into the cache buffer. `p.value.render()`
+            // allocated a fresh string per property (then copied it
+            // here), which dominated cache-write cost on large files.
+            push_rendered_value(mut b, p.value)
         }
         if m.props.len() > 0 {
             b.push_str("\n")
@@ -120,9 +257,11 @@ pub fn parse_modules_cache(text: str, content_hash: u64, dir: str) -> Vec<Module
         let empty: Vec<Module> = []
         return empty
     }
-    let body: str = text[header.len()..text.len()]
+    // Borrow the body instead of slicing a second owned copy of the
+    // whole cache text; `of_str` below is the one copy the parser needs.
+    let body: view str = text[header.len()..text.len()]
     try {
-        parse_bp(std.bytes.of_str(body), "cache", dir.clone())?
+        parse_bp(std.bytes.of_str(body), "cache", dir)?
     } catch {
         Fault { .. } => {
             let empty: Vec<Module> = []

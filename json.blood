@@ -5,9 +5,21 @@
 /// than silently rounded.
 namespace slice
 
+/// Maximum nesting depth for objects/arrays. Deeper input fails with
+/// a `Fault` instead of overflowing the stack in `json_value`.
+pub const JSON_MAX_DEPTH: u64 = 256
+
 pub fn parse_json(src: Vec<u8>, path: str) -> Value fails { Fault } {
-    let p: BpParser = BpParser.new(src, path.clone(), "")
-    let v: Value = json_value(mut p)?
+    // `BpParser.read_string` (shared with `.bp`) rejects every
+    // `\uD800`-`\uDFFF` escape, including the halves of a JSON
+    // surrogate pair, so valid pairs are combined to `\UXXXXXXXX`
+    // here before parsing. Lone surrogates pass through unchanged
+    // and are still rejected by `read_string`. (Combining pairs in
+    // `read_string` itself would be wrong for `.bp`, where Go
+    // `strconv.Unquote` also rejects surrogates.)
+    let combined: Vec<u8> = combine_surrogate_pairs(src)
+    let p: BpParser = BpParser.new(combined, path.clone(), "")
+    let v: Value = json_value(mut p, 0u64)?
     p.skip_trivia()
     if !p.at_end() {
         fail p.fault("trailing characters after JSON value")
@@ -15,7 +27,110 @@ pub fn parse_json(src: Vec<u8>, path: str) -> Value fails { Fault } {
     v
 }
 
-priv fn json_value(mut p: BpParser) -> Value fails { Fault } {
+priv fn json_hex_digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u64()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_u64() + 10u64
+    } else if c >= 'A' && c <= 'F' {
+        (c - 'A').to_u64() + 10u64
+    } else {
+        16u64
+    }
+}
+
+/// The codepoint of a `\uXXXX` escape starting at `i`, if one is there
+/// with four valid hex digits.
+priv fn json_unicode_escape(src: Vec<u8>, i: u64) -> Option<u64> {
+    if i + 6u64 > src.len() || src[i] != '\\' || src[i + 1u64] != 'u' {
+        return .None
+    }
+    let cp: u64 = 0
+    let k: u64 = 0
+    while k < 4u64 {
+        let d: u64 = json_hex_digit(src[i + 2u64 + k])
+        if d == 16u64 {
+            return .None
+        }
+        cp = cp * 16u64 + d
+        k += 1
+    }
+    .Some(cp)
+}
+
+priv fn json_hex_byte(n: u64) -> u8 {
+    if n < 10u64 {
+        '0' + n.to_u8()
+    } else {
+        'a' + (n - 10u64).to_u8()
+    }
+}
+
+/// Rewrites each `\uD83D\uDE00`-style surrogate pair inside a JSON
+/// string to the equivalent `\U0001F600` escape. Only pairs inside
+/// double-quoted strings are touched, and only when the backslash is
+/// not itself escaped (`"\\uD83D..."` stays a literal backslash-u).
+priv fn combine_surrogate_pairs(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = 0
+    while i < src.len() {
+        let c: u8 = src[i]
+        if in_str && !escaped && c == '\\' {
+            let pair_cp: u64 = 0
+            let has_pair: bool = false
+            match json_unicode_escape(src, i) {
+                .Some(hi) => {
+                    if hi >= 0xD800u64 && hi <= 0xDBFFu64 {
+                        match json_unicode_escape(src, i + 6u64) {
+                            .Some(lo) => {
+                                if lo >= 0xDC00u64 && lo <= 0xDFFFu64 {
+                                    pair_cp = 0x10000u64 + ((hi - 0xD800u64) << 10u64) + (lo - 0xDC00u64)
+                                    has_pair = true
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+            if has_pair {
+                out.push('\\')
+                out.push('U')
+                let shift: u64 = 28u64
+                let k: u64 = 0
+                while k < 8u64 {
+                    out.push(json_hex_byte((pair_cp >> shift) & 0xFu64))
+                    if k < 7u64 {
+                        shift -= 4u64
+                    }
+                    k += 1
+                }
+                i += 12u64
+                continue
+            }
+        }
+        out.push(c)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            }
+        } else if c == '"' {
+            in_str = true
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn json_value(mut p: BpParser, depth: u64) -> Value fails { Fault } {
+    if depth > JSON_MAX_DEPTH {
+        fail p.fault("JSON nesting exceeds maximum depth")
+    }
     p.skip_trivia()
     let c: u8 = p.peek()
     if c == '{' {
@@ -32,7 +147,7 @@ priv fn json_value(mut p: BpParser) -> Value fails { Fault } {
             }
             let key: str = p.read_string()?
             p.expect(':', "expected `:` in JSON object")?
-            let val: Value = json_value(mut p)?
+            let val: Value = json_value(mut p, depth + 1u64)?
             fields.push(Prop { name: move key, value: move val })
             p.skip_trivia()
             if p.peek() == ',' {
@@ -55,7 +170,7 @@ priv fn json_value(mut p: BpParser) -> Value fails { Fault } {
             if p.at_end() {
                 fail p.fault("unterminated JSON array")
             }
-            items.push(json_value(mut p)?)
+            items.push(json_value(mut p, depth + 1u64)?)
             p.skip_trivia()
             if p.peek() == ',' {
                 p.bump_quiet()
@@ -94,4 +209,46 @@ priv fn json_value(mut p: BpParser) -> Value fails { Fault } {
         fail p.fault("invalid JSON literal `$word`")
     }
     fail p.fault("expected a JSON value")
+}
+
+priv fn json_bytes(s: str) -> Vec<u8> {
+    let d: [u8] = s
+    std.slice.to_vec(d)
+}
+
+priv fn json_fails(src: Vec<u8>) -> bool {
+    try {
+        let _v: Value = parse_json(src, "test.json")?
+        false
+    } catch {
+        Fault { .. } => true,
+    }
+}
+
+test "json surrogate pairs combine, lone surrogates and deep nesting fail" {
+    // U+1F600 written as a JSON surrogate pair.
+    let v: Value = parse_json(json_bytes("\"\\uD83D\\uDE00\""), "test.json")?
+    assert v.view_str() == "\u{1F600}"
+    // Escaped backslash: not a surrogate pair, stays literal text.
+    let lit: Value = parse_json(json_bytes("\"\\\\uD83D\\\\uDE00\""), "test.json")?
+    assert lit.view_str() == "\\uD83D\\uDE00"
+    // Lone surrogates are still faults.
+    assert json_fails(json_bytes("\"\\uD83D\""))
+    assert json_fails(json_bytes("\"\\uDE00\""))
+    assert json_fails(json_bytes("\"\\uD83D\\u0041\""))
+    // Nesting past JSON_MAX_DEPTH fails instead of overflowing.
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < JSON_MAX_DEPTH + 10u64 {
+        deep.push_byte('[')
+        k += 1
+    }
+    while k > 0u64 {
+        deep.push_byte(']')
+        k -= 1
+    }
+    assert json_fails(std.slice.to_vec(deep.view_of()))
+    // Sane nesting still parses.
+    let ok: Value = parse_json(json_bytes("{\"a\": [1, true, null]}"), "test.json")?
+    assert ok.render() == "{a: [1, true, \"\"]}"
 }

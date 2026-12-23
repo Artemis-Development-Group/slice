@@ -6,6 +6,7 @@ namespace slice
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
         let args: Vec<str> = os_args()
         if args.contains("--help") || args.contains("-h") {
             let _written: bool = try {
@@ -30,7 +31,91 @@ pub fn main() -> u8 {
                 1u8
             },
         }
+        }
     }
+}
+
+/// Batched log sink: the file is opened (and truncated) once, lines
+/// accumulate in a 16 KiB buffer, and the buffer flushes when full,
+/// at stage boundaries, and at `finish`. Previously every line paid
+/// an open+write+close triple, which dominated runs with tens of
+/// thousands of warnings. Write failures stay silent, as before.
+priv struct Logger {
+    pub fd: Option<std.os.Fd>,
+    pub buf: std.bytes.Bytes,
+    pub verbose: bool,
+}
+
+priv fn Logger.open(path: str, verbose: bool) -> Logger needs { std.sys.Fs } fails { Fault } {
+    if path.len() == 0 {
+        return Logger { fd: .None, buf: std.bytes.Bytes.new(), verbose: verbose }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    } catch {
+        _ => fail Fault { msg: "cannot write $path" },
+    }
+    Logger { fd: .Some(fd), buf: std.bytes.Bytes.with_capacity(16384u64), verbose: verbose }
+}
+
+priv fn Logger.flush_quiet(mut l: Logger) needs { std.sys.Fs } {
+    if l.buf.len() == 0 {
+        return
+    }
+    if l.fd is .Some(fd) {
+        let _ok: bool = try {
+            std.sys.Fs.write_all(fd, l.buf.view_of())?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+    l.buf.clear()
+}
+
+priv fn Logger.write_line(mut l: Logger, msg: str) needs { std.sys.Fs } {
+    if l.fd is .None {
+        return
+    }
+    l.buf.push_str(msg)
+    l.buf.push_byte('\n')
+    if l.buf.len() >= 16384u64 {
+        l.flush_quiet()
+    }
+}
+
+priv fn Logger.finish(move l: Logger) needs { std.sys.Fs } {
+    let Logger { fd, buf, .. } = move l
+    match move fd {
+        .Some(f) => {
+            if buf.len() > 0 {
+                let _ok: bool = try {
+                    std.sys.Fs.write_all(f, buf.view_of())?
+                    true
+                } catch {
+                    _ => false,
+                }
+            }
+            std.sys.Fs.close_quiet(move f)
+        },
+        .None => (),
+    }
+}
+
+priv fn warn(mut lg: Logger, msg: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+    lg.write_line(msg)
+}
+
+priv fn status(mut lg: Logger, msg: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if lg.verbose {
+        std.sys.Stdio.eprintln(msg)
+    }
+    lg.write_line(msg)
+}
+
+pub fn log_flush(mut lg: Logger) needs { std.sys.Fs } {
+    lg.flush_quiet()
 }
 
 priv fn os_args() -> Vec<str> needs { std.sys.Env } {
@@ -50,7 +135,7 @@ priv fn host_os_name() -> str {
     }
 }
 
-priv fn run_cli(args: Vec<str>) -> Result<u8, Fault> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+priv fn run_cli(args: Vec<str>) -> Result<u8, Fault> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     try {
         .Ok(run_cli_inner(args)?)
     } catch {
@@ -58,7 +143,7 @@ priv fn run_cli(args: Vec<str>) -> Result<u8, Fault> needs { std.sys.Fs, std.sys
     }
 }
 
-priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Fault } {
+priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Fault } {
     let opts: Options = parse_args(args)?
     let mut_host_os: str = if opts.host_os.len() > 0 {
         opts.host_os.clone()
@@ -70,73 +155,140 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std
     } else {
         "x86_64"
     }
-    let c: Config = Config.defaults(opts.top.clone(), mut_host_os.clone(), mut_host_arch.clone())
+    let c: Config = Config.defaults(opts.top, mut_host_os, mut_host_arch)
     if opts.config_path.len() > 0 {
-        let cfg_bytes: Vec<u8> = read_bytes_f(opts.config_path.clone())?
-        let cfg_val: Value = parse_json(cfg_bytes, opts.config_path.clone())?
+        let cfg_bytes: Vec<u8> = read_bytes_f(opts.config_path)?
+        let cfg_val: Value = parse_json(cfg_bytes, opts.config_path)?
         c.apply_json(cfg_val)
+    } else {
+        // Soong reads <cwd>/soong.variables; with --top as the tree
+        // root the equivalent is <top>/soong.variables. Read it only
+        // when present and no --config was given; CLI flags and env
+        // below still win, and the values feed the fingerprint, so a
+        // stale file regenerates instead of silently reusing output.
+        let auto_cfg: str = join_fs(c.top, "soong.variables")
+        if exists_f(auto_cfg) {
+            let cfg_bytes2: Vec<u8> = read_bytes_f(auto_cfg)?
+            let cfg_val2: Value = parse_json(cfg_bytes2, auto_cfg)?
+            c.apply_json(cfg_val2)
+        }
     }
     apply_opts(mut c, opts)
-    apply_env(mut c)
+    apply_env(mut c)?
+    apply_board_config(mut c, opts.board_config.clone())?
+    absolutize_out(mut c)
+    let lg: Logger = Logger.open(c.log_path, c.verbose)?
+    let res: Result<u8, Fault> = try {
+        .Ok(run_body(opts, c, mut lg)?)
+    } catch {
+        Fault { msg } => .Err(Fault { msg: msg.clone() }),
+    }
+    match res {
+        .Ok(code) => {
+            lg.finish()
+            code
+        },
+        .Err(err) => {
+            lg.write_line("slice: ${err.msg}")
+            lg.finish()
+            fail err
+        },
+    }
+}
 
+priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    // A missing/unreadable top is an error, not an empty tree:
+    // check listability before make_dir_all would create the top
+    // (and an empty out/) as a side effect. discover() re-checks at
+    // depth 0 as a backstop.
+    let top_check: str = if c.top.len() == 0 { "." } else { c.top.clone() }
+    let _top_entries: Vec<std.sys.DirEntry> = try {
+        list_f(top_check.clone())?
+    } catch {
+        Fault { .. } => fail Fault { msg: "cannot list top directory $top_check" },
+    }
     let slice_dir: str = c.slice_dir()
-    make_dir_all_f(slice_dir.clone())?
-    let cache_dir: str = std.path.join(slice_dir.clone(), "cache")
-    make_dir_all_f(cache_dir.clone())?
+    make_dir_all_f(slice_dir)?
+    let cache_dir: str = std.path.join(slice_dir, "cache")
+    make_dir_all_f(cache_dir)?
+    status(mut lg, "slice: config top=${c.top} out=${c.out_dir} log=${c.log_path}")
 
-    let (bp_files, mk_files) = discover(c.clone())?
-    let glob_hash: u64 = glob_fingerprint(c.clone(), bp_files.clone())?
+    status(mut lg, "slice: discovering Android.bp and Android.mk files")
+    let (bp_files, mk_files, glob_hash) = discover(c)?
+    status(mut lg, "slice: discovered ${bp_files.len()} Android.bp, ${mk_files.len()} Android.mk (glob hash ${hex_u64(glob_hash)})")
     let fp_extra: str = if opts.all || opts.targets.len() == 0 {
         "all"
     } else {
-        join_strs(opts.targets.clone(), ",")
+        join_strs(opts.targets, ",")
     }
-    let fp: str = fingerprint_text(c.clone(), bp_files.clone(), mk_files.clone(), glob_hash, fp_extra)
-    let ninja_path: str = std.path.join(slice_dir.clone(), "build.ninja")
-    let fp_path: str = std.path.join(slice_dir.clone(), "fingerprint.txt")
-    let stored: str = if exists_f(fp_path.clone()) {
-        read_text_f(fp_path.clone())?
+    let fp: str = fingerprint_text(c, bp_files, mk_files, glob_hash, fp_extra)
+    let ninja_path: str = std.path.join(slice_dir, "build.ninja")
+    let fp_path: str = std.path.join(slice_dir, "fingerprint.txt")
+    let stored: str = if exists_f(fp_path) {
+        read_text_f(fp_path)?
     } else {
         ""
     }
-    if !opts.force && stored == fp && exists_f(ninja_path.clone()) {
+    let stub_path: str = join_fs(slice_dir, stub_name(c))
+    let makevars_path: str = join_fs(slice_dir, makevars_name(c))
+    let minfo_path: str = std.path.join(slice_dir, "module-info.json")
+    if !opts.force && stored == fp && exists_f(ninja_path) && exists_f(stub_path) && exists_f(makevars_path) && exists_f(minfo_path) {
         std.sys.Stdio.eprintln("slice: up to date (no generation work)")
+        lg.flush_quiet()
         if opts.run {
-            return run_ninja(c.clone(), opts)?
+            return run_ninja(c, opts)?
         }
         return 0u8
     }
 
-    let modules: Vec<Module> = load_modules(c.clone(), bp_files.clone(), mk_files.clone(), cache_dir.clone())?
+    status(mut lg, "slice: loading modules (parse cache: $cache_dir)")
+    let modules: Vec<Module> = load_modules(mut lg, c, bp_files, mk_files, cache_dir)?
+    status(mut lg, "slice: loaded ${modules.len()} modules")
     let emit_all: bool = opts.all || opts.targets.len() == 0
-    let graph: Graph = build_graph(modules, c.clone(), opts.targets.clone(), emit_all)?
-    for wmsg in graph.warnings.clone() {
-        std.sys.Stdio.eprintln("slice: warning: $wmsg")
+    status(mut lg, "slice: resolving module graph (lenient=${c.lenient})")
+    let graph: Graph = build_graph(move modules, c, opts.targets, emit_all)?
+    status(mut lg, "slice: graph ready (${graph.instances.len()} instances, ${graph.warnings.len()} warnings)")
+    let graph_warnings: Vec<str> = std.mem.take(mut graph.warnings)
+    for wmsg in move graph_warnings {
+        warn(mut lg, "slice: warning: $wmsg")
     }
+    lg.flush_quiet()
 
-    let tmp_path: str = std.path.join(slice_dir.clone(), "build.ninja.tmp")
-    let stat: EmitStat = emit_graph(graph.clone(), c.clone(), tmp_path.clone(), opts.targets.clone())?
-    rename_f(tmp_path.clone(), ninja_path.clone())?
-    write_text_f(fp_path.clone(), fp.clone())?
+    let tmp_path: str = std.path.join(slice_dir, "build.ninja.tmp")
+    status(mut lg, "slice: emitting Ninja manifest")
+    let stat: EmitStat = emit_graph(graph, c, tmp_path, opts.targets, mut lg)?
+    rename_f(tmp_path, ninja_path)?
+    status(mut lg, "slice: emitted ${stat.edges} graph edges")
 
-    let stubs: u64 = emit_mk_stubs(graph.clone(), c.clone(), join_fs(slice_dir.clone(), stub_name(c.clone())))?
-    emit_make_vars(c.clone(), join_fs(slice_dir.clone(), makevars_name(c.clone())))?
-    let minfo: u64 = emit_module_info(graph.clone(), c.clone(), std.path.join(slice_dir.clone(), "module-info.json"))?
+    let stubs: u64 = emit_mk_stubs(graph, c, stub_path)?
+    emit_make_vars(c, makevars_path)?
+    let minfo: u64 = emit_module_info(graph, c, minfo_path)?
+    write_text_atomic_f(fp_path, fp)?
 
     if stat.dup_skipped > 0u64 {
-        std.sys.Stdio.eprintln("slice: ${stat.dup_skipped} module(s) skipped: duplicate output paths")
+        warn(mut lg, "slice: ${stat.dup_skipped} module(s) skipped: duplicate output paths")
     }
     if stat.unknown > 0u64 {
-        std.sys.Stdio.eprintln("slice: ${stat.unknown} module(s) use types Slice does not fully implement yet (emitted as phony stubs; see docs/ROADMAP.md)")
+        warn(mut lg, "slice: ${stat.unknown} module(s) use types Slice does not fully implement yet (emitted as phony stubs; see docs/ROADMAP.md)")
     }
-    std.sys.Stdio.eprintln("slice: wrote $ninja_path (${stat.edges} edges, $stubs make-stub modules, $minfo module-info entries)")
+    status(mut lg, "slice: emitted make stubs ($stubs) and module-info ($minfo entries)")
+    warn(mut lg, "slice: wrote $ninja_path (${stat.edges} edges, $stubs make-stub modules, $minfo module-info entries)")
     if opts.run {
-        return run_ninja(c.clone(), opts)?
+        return run_ninja(c, opts)?
     }
     0u8
 }
 
 priv fn apply_opts(mut c: Config, opts: Options) {
+    // Record CLI presence (not just values) before applying, so a
+    // `--out out` / `--target-arch arm64` matching the defaults still
+    // beats the env/BoardConfig sentinels below.
+    if opts.out_explicit {
+        c.out_explicit = true
+    }
+    if opts.target_arch_explicit {
+        c.target_arch_explicit = true
+    }
     if opts.out_dir.len() > 0 {
         c.out_dir = opts.out_dir.clone()
     }
@@ -160,13 +312,19 @@ priv fn apply_opts(mut c: Config, opts: Options) {
     c.run = opts.run
     c.verbose = opts.verbose
     c.lenient = opts.lenient
+    c.log_path = opts.log_path.clone()
+    // Only a positive CLI jobs value overrides: 0 means "auto/not
+    // given" and must not clobber a JSON-config jobs value.
+    if opts.jobs > 0u64 {
+        c.jobs = opts.jobs
+    }
     if opts.sysroot.len() > 0 {
         c.android_sysroot = opts.sysroot.clone()
     }
     ()
 }
 
-priv fn apply_env(mut c: Config) needs { std.sys.Env } {
+priv fn apply_env(mut c: Config) needs { std.sys.Env } fails { Fault } {
     match std.sys.Env.var("SLICE_ANDROID_SYSROOT") {
         .Some(v) => {
             if c.android_sysroot.len() == 0 && v.len() > 0 {
@@ -177,7 +335,7 @@ priv fn apply_env(mut c: Config) needs { std.sys.Env } {
     }
     match std.sys.Env.var("SLICE_OUT") {
         .Some(v) => {
-            if c.out_dir == "out" && v.len() > 0 {
+            if !c.out_explicit && c.out_dir == "out" && v.len() > 0 {
                 c.out_dir = v
             }
         },
@@ -193,12 +351,226 @@ priv fn apply_env(mut c: Config) needs { std.sys.Env } {
     }
     match std.sys.Env.var("TARGET_ARCH") {
         .Some(v) => {
-            if c.target_arch == "arm64" && v.len() > 0 {
+            if !c.target_arch_explicit && c.target_arch == "arm64" && v.len() > 0 {
                 c.target_arch = v.clone()
                 c.device_arches = [v]
             }
         },
         .None => (),
+    }
+    match std.sys.Env.var("SLICE_JOBS") {
+        .Some(v) => {
+            if c.jobs == 0u64 && v.len() > 0 {
+                c.jobs = parse_jobs_strict(v, "SLICE_JOBS")?
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("SLICE_LOG") {
+        .Some(v) => {
+            if c.log_path.len() == 0 && v.len() > 0 {
+                c.log_path = v
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Anchors a relative out dir at an absolute `--top`: generation
+/// writes under `<top>/<out>`, so discovery pruning, the emitted
+/// manifest paths and the later `ninja -f` invocation (run from the
+/// top, see `run_ninja`) all name the same directory regardless of
+/// the caller's cwd. Relative tops and absolute out dirs are left
+/// untouched (cwd-relative semantics, as before).
+priv fn absolutize_out(mut c: Config) {
+    if c.out_dir.len() > 0u64 && !c.out_dir.starts_with("/") && c.top.starts_with("/") {
+        c.out_dir = join_fs(c.top, c.out_dir)
+    }
+    ()
+}
+
+/// A device name safe to splice into `device/<vendor>/<dev>/...`:
+/// non-empty, no path separator, no `..` traversal segment.
+priv fn valid_device_name(dev: str) -> bool {
+    if dev.len() == 0 || dev == "." {
+        return false
+    }
+    if dev.contains("/") || dev.contains("\\") || dev.contains("..") {
+        return false
+    }
+    true
+}
+
+/// The kind of `path` with symlinks followed, or `.Other` when it
+/// cannot be determined (broken link, race, permission). `Fs.stat`
+/// may report the link itself on some layers, so a `.Symlink` result
+/// falls back to `Fs.resolve` (canonicalizes through links) plus a
+/// stat of the target, then to a `list_f` trial (succeeds only for
+/// directory links) / `exists_f` (file links).
+priv fn followed_kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        _ => .None,
+    }
+    match st {
+        .Some(s) => {
+            let k: std.sys.FileKind = s.kind
+            if k is .Symlink {
+                let resolved: Option<str> = try {
+                    .Some(std.sys.Fs.resolve(path)?)
+                } catch {
+                    _ => .None,
+                }
+                match resolved {
+                    .Some(rp) => {
+                        let st2: Option<std.sys.Stat> = try {
+                            .Some(std.sys.Fs.stat(rp)?)
+                        } catch {
+                            _ => .None,
+                        }
+                        match st2 {
+                            .Some(s2) => return s2.kind,
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                return link_kind_fallback(path)
+            }
+            k
+        },
+        .None => link_kind_fallback(path),
+    }
+}
+
+priv fn link_kind_fallback(path: str) -> std.sys.FileKind needs { std.sys.Fs } {
+    let listed: bool = try {
+        let _es: Vec<std.sys.DirEntry> = list_f(path)?
+        true
+    } catch {
+        Fault { .. } => false,
+    }
+    if listed {
+        return .Dir
+    }
+    if exists_f(path) {
+        return .File
+    }
+    .Other
+}
+
+/// Cycle/dedup key for a directory: its followed (dev, inode) when
+/// available, else its canonical resolved path, else the path as
+/// given. Two spellings of one directory (symlink, `..` segment)
+/// map to one key.
+priv fn dir_visited_key(path: str) -> str needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        _ => .None,
+    }
+    match st {
+        .Some(s) => {
+            if s.kind is .Symlink {
+                let resolved: Option<str> = try {
+                    .Some(std.sys.Fs.resolve(path)?)
+                } catch {
+                    _ => .None,
+                }
+                match resolved {
+                    .Some(rp) => return dir_visited_key(rp.clone()),
+                    .None => (),
+                }
+                return "link:$path"
+            }
+            match std.sys.Stat.file_id(s) {
+                .Some(fid) => {
+                    let fid_dev: u64 = fid.dev
+                    let fid_low: u64 = fid.low
+                    let fid_high: u64 = fid.high
+                    "id:$fid_dev:$fid_high:$fid_low"
+                },
+                .None => {
+                    let resolved2: Option<str> = try {
+                        .Some(std.sys.Fs.resolve(path)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    match resolved2 {
+                        .Some(rp2) => rp2,
+                        .None => path.clone(),
+                    }
+                },
+            }
+        },
+        .None => path.clone(),
+    }
+}
+
+priv fn visited_contains(visited: Vec<str>, key: str) -> bool {
+    for v in visited {
+        if v == key {
+            return true
+        }
+    }
+    false
+}
+
+/// BoardConfig seeding (config side of P0-2): an explicit
+/// `--board-config FILE` always applies (missing file is an error,
+/// like `--config`); otherwise when TARGET_DEVICE is set in the
+/// environment (falling back to the config's `target_device`), the
+/// first `device/<vendor>/<device>/BoardConfig.mk` under the top
+/// (vendors in name order) applies. Missing or unreadable
+/// auto-discovered files are skipped, and a device name containing
+/// a separator or `..` disables discovery entirely.
+priv fn apply_board_config(mut c: Config, board_path: str) needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    if board_path.len() > 0 {
+        let text: str = read_text_f(board_path)?
+        c.apply_board_config_text(text)
+        return
+    }
+    let dev: str = match std.sys.Env.var("TARGET_DEVICE") {
+        .Some(v) => v,
+        .None => c.target_device(),
+    }
+    if !valid_device_name(dev) {
+        return
+    }
+    let device_root: str = join_fs(c.top, "device")
+    let mut_vendors: Vec<std.sys.DirEntry> = try {
+        list_f(device_root.clone())?
+    } catch {
+        Fault { .. } => return,
+    }
+    mut_vendors.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for vend in mut_vendors {
+        let vpath: str = join_fs(device_root, vend.name)
+        let is_dir: bool = if vend.kind is .Dir {
+            true
+        } else if vend.kind is .Symlink {
+            followed_kind(vpath) is .Dir
+        } else {
+            false
+        }
+        if is_dir {
+            let cand: str = "$vpath/$dev/BoardConfig.mk"
+            if exists_f(cand) {
+                let read_res: Result<str, Fault> = try {
+                    .Ok(read_text_f(cand)?)
+                } catch {
+                    Fault { msg } => .Err(Fault { msg: msg.clone() }),
+                }
+                match read_res {
+                    .Ok(text2) => {
+                        c.apply_board_config_text(text2)
+                        return
+                    },
+                    .Err(_) => continue,
+                }
+            }
+        }
     }
 }
 
@@ -222,65 +594,116 @@ priv fn makevars_name(c: Config) -> str {
     }
 }
 
-priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>) needs { std.sys.Fs } fails { Fault } {
-    let bp: Vec<FileHash> = []
+priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.sys.Fs } fails { Fault } {
+    let bp: Vec<FileHash> = Vec.with_capacity(4096u64)
     let mk: Vec<FileHash> = []
-    let out_abs: str = c.out_dir.clone()
-    let top: str = if c.top.len() == 0 {
+    let files: Vec<str> = Vec.with_capacity(131072u64)
+    let top_raw: str = if c.top.len() == 0 {
         "."
     } else {
         c.top.clone()
     }
-    walk_dir(top.clone(), out_abs, mut bp, mut mk)?
+    // Normalize once here; walk_dir then joins single components
+    // without re-normalizing (and re-allocating) every path.
+    let top: str = normalize_path(top_raw)
+    // The one output directory to prune is `<top>/<out_dir>` (or the
+    // absolute out dir itself): normalized once, compared against
+    // each joined candidate path. Basename-only pruning at any depth
+    // would silently skip real `out/` directories inside the tree.
+    let out_abs: str = normalize_path(join_fs(top, c.out_dir))
+    let visited: Vec<str> = []
+    visited.push(dir_visited_key(top))
+    walk_dir(top, out_abs, 0u64, mut visited, mut bp, mut mk, mut files)?
     sort_file_hashes(mut bp)
     sort_file_hashes(mut mk)
-    (bp, mk)
+    files.sort()
+    let h: u64 = 0xCBF29CE484222325u64
+    for fp in files {
+        h = hash_update(h, fp)
+        h = hash_update(h, "\n")
+    }
+    (bp, mk, hash_finalize(h))
 }
 
 priv fn sort_file_hashes(mut v: Vec<FileHash>) {
-    let i: u64 = 1
-    while i < v.len() {
-        let key: FileHash = v[i].clone()
-        let j: i64 = i.to_i64() - 1i64
-        while j >= 0i64 && v[j.to_u64()].path > key.path {
-            let prev: FileHash = v[j.to_u64()].clone()
-            filehash_replace_at(mut v, (j + 1i64).to_u64(), prev)
-            j -= 1i64
-        }
-        filehash_replace_at(mut v, (j + 1i64).to_u64(), key)
-        i += 1
-    }
+    v.sort_by { a, b => std.text.cmp(a.path, b.path) }
 }
 
-priv fn walk_dir(dir: str, out_name: str, mut bp: Vec<FileHash>, mut mk: Vec<FileHash>) needs { std.sys.Fs } fails { Fault } {
+/// Joins one path component onto an already-normalized directory
+/// (the invariant `discover` establishes): same result as
+/// `join_fs` for a plain component, one allocation, no normalize.
+priv fn join_walk(dir: str, name: str) -> str {
+    if dir.len() == 0 || dir == "." {
+        return name.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(dir)
+    if dir.byte(dir.len() - 1u64) != '/' {
+        b.push_byte('/')
+    }
+    b.push_str(name)
+    bytes_to_str(b)
+}
+
+/// Depth-first discovery walk. `depth == 0` is the tree top: a
+/// listing failure there is fatal (an empty generation would mask a
+/// wrong `--top`); failures deeper down skip that subtree, as
+/// before. Symlinked entries are classified by following the link
+/// (`followed_kind`); symlinked directories are descended once --
+/// `visited` holds each descended directory's (dev, inode) key, so
+/// link cycles and duplicate spellings terminate. Only the exact
+/// output directory (`out_abs`, `<top>/<out_dir>` normalized) is
+/// pruned by path; a nested slice run's output is pruned only when
+/// the directory carries both its fingerprint and its manifest.
+priv fn walk_dir(dir: str, out_abs: str, depth: u64, mut visited: Vec<str>, mut bp: Vec<FileHash>, mut mk: Vec<FileHash>, mut files: Vec<str>) needs { std.sys.Fs } fails { Fault } {
     let entries: Vec<std.sys.DirEntry> = try {
-        list_f(dir.clone())?
+        list_f(dir)?
     } catch {
-        Fault { .. } => return,
+        Fault { .. } => {
+            if depth == 0u64 {
+                fail Fault { msg: "cannot list top directory $dir" }
+            }
+            return
+        },
     }
     for e in entries {
         let name: str = e.name.clone()
         if name == ".git" || name == ".repo" {
             continue
         }
-        let p: str = join_fs(dir, name)
-        match e.kind {
+        let p: str = join_walk(dir, name)
+        let kind: std.sys.FileKind = if e.kind is .Symlink {
+            followed_kind(p)
+        } else {
+            e.kind
+        }
+        match kind {
             .Dir => {
-                if name == out_name || p == out_name || name == "out" {
+                if normalize_path(p) == out_abs {
                     continue
                 }
-                if exists_f(join_fs(p.clone(), "slice/fingerprint.txt")) {
+                if exists_f(join_walk(p, "slice/fingerprint.txt")) && exists_f(join_walk(p, "slice/build.ninja")) {
                     continue
                 }
-                walk_dir(p, out_name, mut bp, mut mk)?
+                let key: str = dir_visited_key(p)
+                if visited_contains(visited, key) {
+                    continue
+                }
+                visited.push(key)
+                walk_dir(p, out_abs, depth + 1u64, mut visited, mut bp, mut mk, mut files)?
             },
             .File => {
-                if name.ends_with(".bp") {
-                    let data: Vec<u8> = read_bytes_f(p.clone())?
-                    bp.push(FileHash { path: p.clone(), hash: hash_bytes(data.clone()), size: data.len() })
+                files.push(p.clone())
+                if name == "Android.bp" {
+                    let data: Vec<u8> = read_bytes_f(p)?
+                    let h: u64 = hash_bytes(data.view_of())
+                    let sz: u64 = data.len()
+                    bp.push(FileHash { path: p, hash: h, size: sz })
                 } else if name == "Android.mk" {
-                    let data2: Vec<u8> = read_bytes_f(p.clone())?
-                    mk.push(FileHash { path: p.clone(), hash: hash_bytes(data2.clone()), size: data2.len() })
+                    let data2: Vec<u8> = read_bytes_f(p)?
+                    let h2: u64 = hash_bytes(data2.view_of())
+                    let sz2: u64 = data2.len()
+                    mk.push(FileHash { path: p, hash: h2, size: sz2 })
                 }
             },
             _ => (),
@@ -288,133 +711,342 @@ priv fn walk_dir(dir: str, out_name: str, mut bp: Vec<FileHash>, mut mk: Vec<Fil
     }
 }
 
-/// Hashes the sorted list of every file path under the top: any
-/// added/removed file that a `srcs` glob could match changes the
-/// fingerprint. One walk total (the previous per-directory walks
-/// were quadratic on large trees).
-priv fn glob_fingerprint(c: Config, bp_files: Vec<FileHash>) -> u64 needs { std.sys.Fs } fails { Fault } {
-    let h: u64 = 0xCBF29CE484222325u64
-    let top: str = if c.top.len() == 0 {
-        "."
-    } else {
-        c.top.clone()
+test "board config device names reject traversal" {
+    assert valid_device_name("walleye")
+    assert !valid_device_name("")
+    assert !valid_device_name(".")
+    assert !valid_device_name("a/b")
+    assert !valid_device_name("../evil")
+    assert !valid_device_name("a..b")
+}
+
+pub struct BpLoadResult {
+    pub mods: Vec<Module>,
+    pub err: str,
+    /// Variables this file exports to descendant directories
+    /// (inherited scope plus locally defined variables).
+    pub exported: Map<str, Value>,
+    /// Directory of the parsed file (`module_dir` of its path).
+    pub dir: str,
+}
+
+/// Directory depth used to group `.bp` files for level-parallel
+/// inheritance-aware parsing: `"."` is 0, each extra path component
+/// adds one. A descendant directory always has a greater depth than
+/// its ancestors, so files at the same depth never inherit from
+/// each other and a whole level can be parsed against snapshots of
+/// the shallower levels only.
+priv fn bp_dir_depth(dir: str) -> u64 {
+    if dir.len() == 0 || dir == "." || dir == "/" {
+        return 0u64
     }
-    let files: Vec<str> = []
-    collect_all_files(top.clone(), c.out_dir.clone(), mut files)?
-    sort_strs(mut files)
-    for fp in files {
-        h = hash_update(h, fp.clone())
+    let d: [u8] = dir
+    let slashes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < d.len() {
+        if d[i] == '/' {
+            slashes += 1
+        }
+        i += 1
+    }
+    // Component count: relative paths have one more component than
+    // slashes; absolute paths have as many components as slashes
+    // (the leading slash separates nothing).
+    if d[0] == '/' {
+        slashes
+    } else {
+        slashes + 1u64
+    }
+}
+
+/// Parent directory candidate for `dir` in the ancestor chain,
+/// normalized to the form `module_dir` produces (`"."` for the
+/// tree root reached from a relative child). Returns `""` when
+/// there is no further parent to try.
+priv fn bp_parent_dir(dir: str) -> str {
+    if dir.len() == 0 || dir == "." || dir == "/" {
+        return ""
+    }
+    let parent: str = dir_part(dir)
+    if parent.len() > 0 {
+        return parent
+    }
+    // A bare relative component (`a` under a `.` top): its parent
+    // in `module_dir` terms is the root directory.
+    if dir.byte(0u64) == '/' {
+        "/"
+    } else {
+        "."
+    }
+}
+
+/// The inherited scope for a file in `dir`: the exported variables
+/// of the nearest ancestor directory with a snapshot in `dir_vars`
+/// (directories without an `Android.bp` pass their ancestor's scope
+/// through), or an empty map when no ancestor defines variables.
+priv fn bp_inherited_scope(dir: str, dir_vars: Map<str, Map<str, Value>>) -> Map<str, Value> {
+    let cur: str = bp_parent_dir(dir)
+    while cur.len() > 0 {
+        match dir_vars.get_cloned(cur.clone()) {
+            .Some(vars) => return vars,
+            .None => cur = bp_parent_dir(cur.clone()),
+        }
+    }
+    Map.new<str, Value>()
+}
+
+/// Deterministic hash of an inherited scope, folded into the parse
+/// cache filename: a cached entry was parsed against one specific
+/// parent scope, so a different scope must not reuse it. Keys are
+/// sorted first (map iteration order is not part of the contract),
+/// then each `name=value` rendering is hashed in order.
+priv fn bp_scope_hash(vars: Map<str, Value>) -> u64 {
+    if vars.len() == 0u64 {
+        return 0u64
+    }
+    let keys: Vec<str> = vars.keys()
+    keys.sort()
+    let h: u64 = 0xCBF29CE484222325u64
+    for k in keys {
+        h = hash_update(h, k)
+        h = hash_update(h, "=")
+        match vars.get_cloned(k.clone()) {
+            .Some(v) => h = hash_update(h, v.render()),
+            .None => (),
+        }
         h = hash_update(h, "\n")
     }
     hash_finalize(h)
 }
 
-priv fn collect_all_files(dir: str, out_name: str, mut acc: Vec<str>) needs { std.sys.Fs } fails { Fault } {
-    let entries: Vec<std.sys.DirEntry> = try {
-        list_f(dir.clone())?
-    } catch {
-        Fault { .. } => return,
+/// Marker line separating the rendered modules in a parse-cache
+/// entry from the footer recording this file's locally defined
+/// variables. The footer lets a cache hit still supply the exported
+/// scope descendants inherit from, which the modules alone cannot
+/// (unused variables would otherwise be lost). Entries written
+/// before this footer existed (no marker) are treated as misses.
+priv const BP_VARS_MARKER: str = "// slice-vars-v1\n"
+
+/// Renders the cache footer: this file's local variables (exported
+/// entries that are not part of the inherited scope) as top-level
+/// assignments. Values are already concrete (variable references
+/// were substituted at parse time), so the assignments are
+/// self-contained literals that reparse without any scope.
+priv fn bp_vars_footer(exported: Map<str, Value>, inherited: Map<str, Value>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(BP_VARS_MARKER)
+    let keys: Vec<str> = exported.keys()
+    keys.sort()
+    for k in keys {
+        let is_inherited: bool = match inherited.get_cloned(k.clone()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if !is_inherited {
+            match exported.get_cloned(k.clone()) {
+                .Some(v) => {
+                    b.push_str(k)
+                    b.push_str(" = ")
+                    b.push_str(v.render())
+                    b.push_str(",\n")
+                },
+                .None => (),
+            }
+        }
     }
-    for e in entries {
-        let name: str = e.name.clone()
-        if name == ".git" || name == ".repo" {
-            continue
-        }
-        let p: str = join_fs(dir, name)
-        match e.kind {
-            .Dir => {
-                if name == out_name || p == out_name || name == "out" {
-                    continue
-                }
-                collect_all_files(p, out_name, mut acc)?
-            },
-            .File => {
-                acc.push(p.clone())
-            },
-            _ => (),
-        }
+    bytes_to_str(b)
+}
+
+/// Recovers the exported scope from a cache entry's footer: parses
+/// the footer assignments against the same inherited scope the
+/// entry was parsed with (guaranteed identical by the scope hash
+/// in the cache filename), yielding inherited-plus-local scope.
+/// Returns `.None` for entries without a footer or with a torn one.
+priv fn bp_cached_exported(cached: str, dir: str, inherited: Map<str, Value>) -> Option<Map<str, Value>> {
+    match find_str(cached, BP_VARS_MARKER) {
+        .Some(idx) => {
+            let footer: str = cached[(idx + BP_VARS_MARKER.len())..cached.len()].clone()
+            try {
+                let (_mods, exported): (Vec<Module>, Map<str, Value>) = parse_bp_inherited(std.bytes.of_str(footer), "cache-vars", dir, inherited)?
+                .Some(exported)
+            } catch {
+                Fault { .. } => .None,
+            }
+        },
+        .None => .None,
     }
 }
 
-priv fn sort_strs(mut v: Vec<str>) {
-    let i: u64 = 1
-    while i < v.len() {
-        let key: str = v[i].clone()
-        let j: i64 = i.to_i64() - 1i64
-        while j >= 0i64 && v[j.to_u64()] > key {
-            let prev: str = v[j.to_u64()].clone()
-            let _done: bool = try {
-                let _old: str = std.Vec.replace(mut v, (j + 1i64).to_u64(), prev.clone())?
-                true
-            } catch {
-                std.NotFound { .. } => false,
-            }
-            j -= 1i64
-        }
-        let _done2: bool = try {
-            let _old2: str = std.Vec.replace(mut v, (j + 1i64).to_u64(), key.clone())?
-            true
+priv fn load_bp_one(c: Config, cache_dir: str, f: FileHash, inherited: Map<str, Value>) -> BpLoadResult needs { std.sys.Fs } {
+    let dir: str = module_dir(f.path)
+    let scope_hash: u64 = bp_scope_hash(inherited)
+    let cache_path: str = if scope_hash == 0u64 {
+        std.path.join(cache_dir, "${hex_u64(f.hash)}-v$SLICE_VERSION_NUM.bp")
+    } else {
+        std.path.join(cache_dir, "${hex_u64(f.hash)}-v$SLICE_VERSION_NUM-s${hex_u64(scope_hash)}.bp")
+    }
+    let res: Result<BpLoadResult, Fault> = try {
+        // One read attempt instead of exists+read: a miss (or an
+        // unreadable/torn entry) falls through to a fresh parse.
+        let cached: str = try {
+            read_text_f(cache_path)?
         } catch {
-            std.NotFound { .. } => false,
+            _ => "",
         }
+        let mods: Vec<Module> = parse_modules_cache(cached, f.hash, dir)
+        let from_cache: Option<Map<str, Value>> = if mods.len() == 0 {
+            .None
+        } else {
+            bp_cached_exported(cached, dir, inherited)
+        }
+        match from_cache {
+            .Some(exported) => .Ok(BpLoadResult { mods: move mods, err: "", exported: exported, dir: dir.clone() }),
+            .None => {
+                let data: Vec<u8> = read_bytes_f(f.path)?
+                let (parsed, exported): (Vec<Module>, Map<str, Value>) = parse_bp_inherited(data, f.path, dir, inherited)?
+                let footer: str = bp_vars_footer(exported, inherited)
+                let rendered: str = "${render_modules_cache(parsed, f.hash)}$footer"
+                let _wrote: bool = try {
+                    write_text_atomic_f(cache_path, rendered)?
+                    true
+                } catch {
+                    Fault { .. } => false,
+                }
+                .Ok(BpLoadResult { mods: parsed, err: "", exported: exported, dir: dir.clone() })
+            },
+        }
+    } catch {
+        Fault { msg } => .Err(Fault { msg: msg.clone() }),
+    }
+    match res {
+        .Ok(r) => r,
+        .Err(Fault { msg }) => BpLoadResult { mods: [], err: move msg, exported: Map.new<str, Value>(), dir: dir.clone() },
+    }
+}
+
+/// Parses files `start..end` of `bp_files` (each against the
+/// inherited scope at the same index of `inheriteds`), returning
+/// one result per file in order. Errors are carried per file so the
+/// caller can report the first failing file in path order.
+priv fn load_bp_chunk(c: Config, cache_dir: str, bp_files: Vec<FileHash>, inheriteds: Vec<Map<str, Value>>, start: u64, end: u64) -> Vec<BpLoadResult> needs { std.sys.Fs } {
+    let out: Vec<BpLoadResult> = []
+    let i: u64 = start
+    while i < end {
+        out.push(load_bp_one(c, cache_dir, bp_files[i], inheriteds[i]))
         i += 1
     }
+    out
 }
 
-priv fn load_modules(c: Config, bp_files: Vec<FileHash>, mk_files: Vec<FileHash>, cache_dir: str) -> Vec<Module> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Fault } {
+priv fn load_modules(mut lg: Logger, c: Config, bp_files: Vec<FileHash>, mk_files: Vec<FileHash>, cache_dir: str) -> Vec<Module> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Fault } {
     let modules: Vec<Module> = []
-    for f in bp_files.clone() {
-        let dir: str = module_dir(f.path.clone())
-        let cache_path: str = std.path.join(cache_dir, "${hex_u64(f.hash)}.bp")
-        let cached: str = if exists_f(cache_path.clone()) {
-            read_text_f(cache_path.clone())?
-        } else {
-            ""
+    let chunk_size: u64 = 64u64
+    let width: u64 = std.tasks.Tasks.width()
+    let desired_parse: u64 = if c.jobs > 0u64 { c.jobs } else if width > 0u64 { width } else { 8u64 }
+    let capped_by_width: u64 = if width > 0u64 && desired_parse > width { width } else { desired_parse }
+    let max_parse: u64 = if capped_by_width > 8u64 { 8u64 } else if capped_by_width == 0u64 { 1u64 } else { capped_by_width }
+    status(mut lg, "slice: parsing ${bp_files.len()} Android.bp in parallel (${max_parse} workers, level-parallel for inherited variables)")
+    // Blueprint variables inherit from ancestor directories, so a
+    // child file must be parsed against its ancestors' exported
+    // scope. Files are parsed level by level (directory depth,
+    // parents before children): within one level, files live in
+    // different subtrees and only depend on snapshots from
+    // shallower levels, so each level parallelizes exactly like the
+    // old flat chunking did. Results land in path-order slots, so
+    // the module order seen downstream is unchanged.
+    let slot_results: Vec<BpLoadResult> = []
+    let slot_i: u64 = 0u64
+    while slot_i < bp_files.len() {
+        slot_results.push(BpLoadResult { mods: [], err: "", exported: Map.new<str, Value>(), dir: "" })
+        slot_i += 1
+    }
+    let dir_vars: Map<str, Map<str, Value>> = Map.new<str, Map<str, Value>>()
+    // Precompute each file's directory and depth once; the level
+    // loop below would otherwise recompute them at every depth.
+    let file_dirs: Vec<str> = []
+    let file_depths: Vec<u64> = []
+    let max_depth: u64 = 0u64
+    let scan_i: u64 = 0u64
+    while scan_i < bp_files.len() {
+        let fdir0: str = module_dir(bp_files[scan_i].path)
+        let d0: u64 = bp_dir_depth(fdir0)
+        if d0 > max_depth {
+            max_depth = d0
         }
-        let mods: Vec<Module> = parse_modules_cache(cached.clone(), f.hash, dir.clone())
-        if mods.len() == 0 {
-            let data: Vec<u8> = read_bytes_f(f.path.clone())?
-            mods = parse_bp(data, f.path.clone(), dir.clone())?
-            let rendered: str = render_modules_cache(mods.clone(), f.hash)
-            let _wrote: bool = try {
-                write_text_f(cache_path.clone(), rendered)?
-                true
-            } catch {
-                Fault { msg } => {
-                    if c.verbose {
-                        std.sys.Stdio.eprintln("slice: parse cache write failed: $msg")
+        file_dirs.push(fdir0)
+        file_depths.push(d0)
+        scan_i += 1
+    }
+    let depth: u64 = 0u64
+    while depth <= max_depth {
+        let level_files: Vec<FileHash> = []
+        let level_slots: Vec<u64> = []
+        let level_inherited: Vec<Map<str, Value>> = []
+        let i: u64 = 0u64
+        while i < bp_files.len() {
+            if file_depths[i] == depth {
+                level_files.push(bp_files[i].clone())
+                level_slots.push(i)
+                level_inherited.push(bp_inherited_scope(file_dirs[i], dir_vars))
+            }
+            i += 1
+        }
+        if level_files.len() > 0u64 {
+            let level_chunks: u64 = (level_files.len() + chunk_size - 1u64) / chunk_size
+            let loaded: Vec<Vec<BpLoadResult>> = std.tasks.for_n_bounded(level_chunks, max_parse, { ci => load_bp_chunk(c, cache_dir, level_files, level_inherited, ci * chunk_size, if (ci + 1u64) * chunk_size < level_files.len() { (ci + 1u64) * chunk_size } else { level_files.len() }) })
+            let pos: u64 = 0u64
+            for chunk_results in move loaded {
+                for r in move chunk_results {
+                    let slot: u64 = level_slots[pos]
+                    pos += 1
+                    if r.err.len() == 0u64 {
+                        dir_vars.insert(r.dir.clone(), r.exported.clone())
                     }
-                    false
-                },
+                    let _old: BpLoadResult = std.Vec.replace(mut slot_results, slot, move r) ?? BpLoadResult { mods: [], err: "", exported: Map.new<str, Value>(), dir: "" }
+                }
             }
         }
-        for m in move mods {
-            modules.push(m)
-        }
+        depth += 1
     }
+    status(mut lg, "slice: parsed ${bp_files.len()} Android.bp files")
+    for r in move slot_results {
+        let err_msg: str = r.err.clone()
+        if err_msg.len() > 0 {
+            lg.flush_quiet()
+            fail Fault { msg: err_msg }
+        }
+        let ms: Vec<Module> = move r.mods
+        modules.append_move(move ms)
+    }
+    lg.flush_quiet()
     let unsupported_all: Vec<str> = []
-    for f in mk_files.clone() {
-        let dir2: str = module_dir(f.path.clone())
-        let text: str = read_text_f(f.path.clone())?
+    status(mut lg, "slice: evaluating ${mk_files.len()} Android.mk")
+    let mk_done: u64 = 0
+    for f in mk_files {
+        mk_done += 1
+        if mk_done % 100u64 == 0u64 || mk_done == mk_files.len() {
+            status(mut lg, "slice: evaluated Android.mk $mk_done/${mk_files.len()}")
+        }
+        let dir2: str = module_dir(f.path)
+        let text: str = read_text_f(f.path)?
         let state: MkState = MkState.new(c)
         let outcome: Result<(Vec<Module>, Vec<str>), Fault> = try {
-            .Ok(eval_mk(mut state, text.clone(), f.path.clone(), dir2.clone(), true)?)
+            .Ok(eval_mk(mut state, text, f.path, dir2, true)?)
         } catch {
             Fault { msg } => .Err(Fault { msg: msg.clone() }),
         }
         match outcome {
             .Ok((mods2, unsupported)) => {
-                for u in unsupported.clone() {
-                    unsupported_all.push(u.clone())
+                for u in move unsupported {
+                    unsupported_all.push(u)
                 }
-                for m2 in move mods2 {
-                    modules.push(m2)
-                }
+                modules.append_move(move mods2)
             },
             .Err(ferr) => {
                 if c.lenient {
-                    std.sys.Stdio.eprintln("slice: warning: skipping ${f.path}: ${ferr.msg}")
+                    warn(mut lg, "slice: warning: skipping ${f.path}: ${ferr.msg}")
                 } else {
+                    lg.flush_quiet()
                     fail ferr
                 }
             },
@@ -422,14 +1054,15 @@ priv fn load_modules(c: Config, bp_files: Vec<FileHash>, mk_files: Vec<FileHash>
     }
     if unsupported_all.len() > 0 {
         if c.lenient {
-            for u in unsupported_all.clone() {
-                std.sys.Stdio.eprintln("slice: warning: $u (skipped in lenient mode)")
+            for u in unsupported_all {
+                warn(mut lg, "slice: warning: $u (skipped in lenient mode)")
             }
         } else if c.kati_mode != "off" && kati_found() {
-            std.sys.Stdio.eprintln("slice: ${unsupported_lines(unsupported_all.clone())} Android.mk construct(s) outside the native subset; delegating to Kati")
-            run_kati(c.clone())?
+            warn(mut lg, "slice: ${unsupported_lines(unsupported_all)} Android.mk construct(s) outside the native subset; delegating to Kati")
+            run_kati(c)?
         } else {
             let first: str = unsupported_all[0].clone()
+            lg.flush_quiet()
             fail Fault { msg: "$first (install kati, or use --kati on, for full Android.mk support)" }
         }
     }
@@ -491,15 +1124,19 @@ priv fn run_kati(c: Config) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     }
 }
 
-priv fn run_ninja(c: Config, opts: Options) -> u8 needs { std.sys.Process } fails { Fault } {
+priv fn run_ninja(c: Config, opts: Options) -> u8 needs { std.sys.Process, std.sys.Fs } fails { Fault } {
     let ninja_path: str = std.path.join(c.slice_dir(), "build.ninja")
+    // Effective jobs: explicit CLI wins, else the config value
+    // (JSON, then SLICE_JOBS -- both folded into c.jobs by
+    // apply_opts/apply_env). 0 = ninja's own default parallelism.
+    let jobs: u64 = if opts.jobs > 0u64 { opts.jobs } else { c.jobs }
     let cmd: std.sys.Command = std.sys.command(c.ninja.clone())
     std.sys.arg(mut cmd, "-f")
     std.sys.arg(mut cmd, ninja_path.clone())
-    if opts.jobs > 0u64 {
+    if jobs > 0u64 {
         let jb: std.bytes.Bytes = std.bytes.Bytes.new()
         jb.push_str("-j")
-        jb.push_u64(opts.jobs)
+        jb.push_u64(jobs)
         std.sys.arg(mut cmd, bytes_to_str(jb))
     }
     for t in opts.targets.clone() {
@@ -507,6 +1144,13 @@ priv fn run_ninja(c: Config, opts: Options) -> u8 needs { std.sys.Process } fail
     }
     cmd.stdout = std.sys.Stream.Inherit
     cmd.stderr = std.sys.Stream.Inherit
+    // Manifest-relative paths are top-relative; anchor ninja at the
+    // top like run_kati. With an absolute --top, absolutize_out has
+    // already made -f absolute, so this also fixes `--top <abs>
+    // --out <rel> --run` from any cwd.
+    if c.top.len() > 0u64 {
+        std.sys.in_dir(mut cmd, c.top.clone())
+    }
     let output: std.sys.Output = try {
         std.sys.Process.run_status(cmd)?
     } catch {

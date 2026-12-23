@@ -10,6 +10,13 @@ pub struct NinjaWriter {
     pub buf: std.bytes.Bytes,
     pub path: str,
     pub fd: std.os.Fd,
+    /// Every output already emitted by this writer. `write_edge_common`
+    /// skips an edge whose output is already present (Ninja rejects
+    /// duplicate outputs outright) instead of producing an invalid
+    /// manifest. Identical phony aliases are deduped the same way.
+    pub seen: Map<str, bool>,
+    /// Edges skipped by the duplicate-output guard.
+    pub dup_skipped: u64,
 }
 
 pub fn NinjaWriter.open(path: str) -> NinjaWriter needs { std.sys.Fs } fails { Fault } {
@@ -19,9 +26,14 @@ pub fn NinjaWriter.open(path: str) -> NinjaWriter needs { std.sys.Fs } fails { F
         _ => fail Fault { msg: "cannot create $path" },
     }
     NinjaWriter {
-        buf: std.bytes.Bytes.new(),
+        // Pre-size to a modest chunk: the buffer is cleared (capacity
+        // retained) at every flush, so this avoids repeated growth
+        // copies up to the flush threshold on the first fill.
+        buf: std.bytes.Bytes.with_capacity(65536u64),
         path: path.clone(),
         fd: move fd,
+        seen: Map.new<str, bool>(),
+        dup_skipped: 0u64,
     }
 }
 
@@ -45,6 +57,72 @@ pub fn NinjaWriter.line(mut w: NinjaWriter, s: str) needs { std.sys.Fs } fails {
     }
 }
 
+priv fn nw_flush_if_full(mut w: NinjaWriter) needs { std.sys.Fs } fails { Fault } {
+    if w.buf.len() >= FLUSH_AT {
+        w.flush()?
+    }
+}
+
+/// Appends `s` with Ninja-special bytes escaped, copying whole
+/// unescaped runs in one `push_str_range` instead of byte-at-a-time.
+/// Run boundaries are always at ASCII specials (or the string ends),
+/// which are char boundaries, so the range pushes are valid UTF-8.
+priv fn push_escaped_str(mut b: std.bytes.Bytes, s: str) {
+    let n: u64 = s.len()
+    let run_from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == '$' || c == ' ' || c == ':' {
+            if i > run_from {
+                b.push_str_range(s, run_from, i - run_from)
+            }
+            if c == '$' {
+                b.push_str("$$$$")
+            } else if c == ' ' {
+                b.push_str("$ ")
+            } else {
+                b.push_str("$:")
+            }
+            run_from = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > run_from {
+        b.push_str_range(s, run_from, n - run_from)
+    }
+}
+
+/// Appends a space-separated, Ninja-escaped path list to `b`.
+priv fn push_escaped_paths(mut b: std.bytes.Bytes, paths: [str]) {
+    let first: bool = true
+    for p in paths {
+        if !first {
+            b.push_byte(' ')
+        }
+        first = false
+        push_escaped_str(mut b, p)
+    }
+}
+
+/// Extra bytes Ninja escaping adds to `s` (`$` quadruples, space and
+/// `:` each gain one byte), counted in the same single pass a copy
+/// would need anyway.
+priv fn escape_extra(s: str) -> u64 {
+    let extra: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '$' {
+            extra += 3u64
+        } else if c == ' ' || c == ':' {
+            extra += 1u64
+        }
+        i += 1u64
+    }
+    extra
+}
+
 /// Closes the writer without flushing (error-path cleanup).
 pub fn NinjaWriter.abort(move w: NinjaWriter) needs { std.sys.Fs } {
     let NinjaWriter { fd, .. } = move w
@@ -52,7 +130,7 @@ pub fn NinjaWriter.abort(move w: NinjaWriter) needs { std.sys.Fs } {
 }
 
 pub fn NinjaWriter.finish(move w: NinjaWriter) needs { std.sys.Fs } fails { Fault } {
-    let NinjaWriter { buf, path, fd } = move w
+    let NinjaWriter { buf, path, fd, .. } = move w
     let failed: bool = false
     if buf.len() > 0 {
         failed = try {
@@ -69,27 +147,20 @@ pub fn NinjaWriter.finish(move w: NinjaWriter) needs { std.sys.Fs } fails { Faul
 }
 
 /// Escapes a path for a Ninja manifest line (`$`, space, `:`).
+/// The common case (no specials) is a single clone; otherwise the
+/// buffer is sized exactly once and filled run by run.
 pub fn ninja_escape(s: str) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < s.len() {
-        let c: u8 = s.byte(i)
-        if c == '$' {
-            b.push_str("$$$$")
-        } else if c == ' ' {
-            b.push_str("$ ")
-        } else if c == ':' {
-            b.push_str("$:")
-        } else {
-            b.push_byte(c)
-        }
-        i += 1
+    let extra: u64 = escape_extra(s)
+    if extra == 0u64 {
+        return s.clone()
     }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + extra)
+    push_escaped_str(mut b, s)
     bytes_to_str(b)
 }
 
 pub fn escape_paths(paths: [str]) -> Vec<str> {
-    let out: Vec<str> = []
+    let out: Vec<str> = Vec.with_capacity(paths.len())
     for p in paths {
         out.push(ninja_escape(p))
     }
@@ -97,55 +168,159 @@ pub fn escape_paths(paths: [str]) -> Vec<str> {
 }
 
 pub fn join_paths_ninja(paths: [str]) -> str from {} {
-    join_strs(escape_paths(paths), " ")
+    // One buffer, escaped in place: the old form materialised a
+    // `Vec<str>` of escaped copies and then a second joined string.
+    let cap: u64 = paths.len()
+    for p in paths {
+        cap += p.len() + 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    push_escaped_paths(mut b, paths)
+    bytes_to_str(b)
 }
 
-/// Writes one build edge plus its variable bindings.
+/// Escaping contract for edge variable values (single owner: this
+/// file). `write_edge_common` escapes `$` as `$$` and folds CR/LF to
+/// spaces (a raw newline would terminate the Ninja line) for every
+/// `.Str` value — EXCEPT the names below, whose callers have ALREADY
+/// Ninja-escaped them and must keep doing so:
+/// - `cmd`: `substitute_genrule_cmd_c` (families.blood) escapes every
+///   `$` in the template and substitutes `$(in)`/`$(out)`/`$(location …)`
+///   with `ninja_escape`d paths. Re-escaping would turn `$$` into
+///   `$$$$` and break shell `$(...)`.
+/// - `sysroot_flag`: `sysroot_flag` (families.blood) returns
+///   `ninja_escape("--sysroot=…")`.
+/// - `libs`: mixed — the whole-archive segment is built with
+///   `escape_paths` (already escaped) while `-l…`/host flags are raw;
+///   central escaping would double-escape only that segment.
+/// Newline folding still applies to the exempt values (their callers
+/// only escape `$`). All other values must be passed RAW.
+priv fn var_value_is_preescaped(name: str) -> bool {
+    name == "cmd" || name == "sysroot_flag" || name == "libs"
+}
+
+/// Appends an edge-variable value: `$` doubled (unless `escape_dollar`
+/// is false), CR/LF folded to a space. Fast path copies the whole
+/// string when it contains none of those bytes.
+priv fn push_var_value(mut b: std.bytes.Bytes, s: str, escape_dollar: bool) {
+    let n: u64 = s.len()
+    let run_from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        let is_dollar: bool = escape_dollar && c == '$'
+        if is_dollar || c == '\n' || c == '\r' {
+            if i > run_from {
+                b.push_str_range(s, run_from, i - run_from)
+            }
+            if is_dollar {
+                b.push_str("\u{24}\u{24}")
+            } else {
+                b.push_byte(' ')
+            }
+            run_from = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > run_from {
+        b.push_str_range(s, run_from, n - run_from)
+    }
+}
+
+/// Central edge-variable escaping for raw (non-pre-escaped) values:
+/// `$` -> `$$`, CR/LF -> space. See the contract above.
+pub fn escape_var_value(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    push_var_value(mut b, s, true)
+    bytes_to_str(b)
+}
+
+/// Dedupes `paths` preserving first-occurrence order.
+priv fn dedupe_paths(paths: Vec<str>) -> Vec<str> {
+    if paths.len() < 2u64 {
+        return paths.clone()
+    }
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let out: Vec<str> = []
+    for p in paths {
+        if !seen.contains(p) {
+            seen.insert(p.clone(), true)
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Appends `build <outs>: <rule> [<ins>]` (plus `| <implicit>` when
+/// non-empty) and its variable bindings straight into the writer
+/// buffer. The old form built each line in a scratch `Bytes`,
+/// converted it to a `str`, then copied it into the writer again.
 pub fn write_edge(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, vars: Vec<Prop>) needs { std.sys.Fs } fails { Fault } {
-    let line_b: std.bytes.Bytes = std.bytes.Bytes.new()
-    line_b.push_str("build ")
-    line_b.push_str(join_paths_ninja(outs.clone()))
-    line_b.push_str(": ")
-    line_b.push_str(rule)
-    if ins.len() > 0 {
-        line_b.push_str(" ")
-        line_b.push_str(join_paths_ninja(ins))
-    }
-    w.line(bytes_to_str(line_b))?
-    for v in vars {
-        let vb: std.bytes.Bytes = std.bytes.Bytes.new()
-        vb.push_str("    ")
-        vb.push_str(v.name)
-        vb.push_str(" = ")
-        vb.push_str(v.value.str_or(""))
-        w.line(bytes_to_str(vb))?
-    }
+    let empty: Vec<str> = []
+    write_edge_common(mut w, outs, rule, ins, empty, vars)?
 }
 
 /// Like `write_edge`, plus implicit dependencies (`| deps`): inputs
 /// that must exist before the edge runs but are not part of `$in`.
 pub fn write_edge_imp(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, implicit: Vec<str>, vars: Vec<Prop>) needs { std.sys.Fs } fails { Fault } {
-    let line_b: std.bytes.Bytes = std.bytes.Bytes.new()
-    line_b.push_str("build ")
-    line_b.push_str(join_paths_ninja(outs.clone()))
-    line_b.push_str(": ")
-    line_b.push_str(rule)
+    write_edge_common(mut w, outs, rule, ins, implicit, vars)?
+}
+
+priv fn write_edge_common(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, implicit: Vec<str>, vars: Vec<Prop>) needs { std.sys.Fs } fails { Fault } {
+    // Duplicate-output guard: skip the whole edge when any output was
+    // already emitted (or repeated within this edge's output list via
+    // the seen-set insert below for the first copy). Phony aliases go
+    // through the same path, so identical alias edges dedupe too.
+    for o in outs.view_of() {
+        if w.seen.contains(o) {
+            w.dup_skipped += 1u64
+            return
+        }
+    }
+    let outs: Vec<str> = dedupe_paths(outs)
+    for o in outs.view_of() {
+        w.seen.insert(o.clone(), true)
+    }
+    // Dedupe inputs within the edge, preserving order. Implicit deps
+    // already listed as explicit inputs are redundant and dropped.
+    let ins: Vec<str> = dedupe_paths(ins)
+    let implicit: Vec<str> = dedupe_paths(implicit)
+    let kept_implicit: Vec<str> = []
+    let has_implicit: bool = implicit.len() > 0
+    if has_implicit {
+        let in_set: Map<str, bool> = Map.new<str, bool>()
+        for p in ins.view_of() {
+            in_set.insert(p.clone(), true)
+        }
+        for p in implicit {
+            if !in_set.contains(p) {
+                kept_implicit.push(p.clone())
+            }
+        }
+    }
+    w.buf.push_str("build ")
+    push_escaped_paths(mut w.buf, outs)
+    w.buf.push_str(": ")
+    w.buf.push_str(rule)
     if ins.len() > 0 {
-        line_b.push_str(" ")
-        line_b.push_str(join_paths_ninja(ins))
+        w.buf.push_byte(' ')
+        push_escaped_paths(mut w.buf, ins)
     }
-    if implicit.len() > 0 {
-        line_b.push_str(" | ")
-        line_b.push_str(join_paths_ninja(implicit))
+    if kept_implicit.len() > 0 {
+        w.buf.push_str(" | ")
+        push_escaped_paths(mut w.buf, kept_implicit)
     }
-    w.line(bytes_to_str(line_b))?
+    w.buf.push_byte('\n')
+    nw_flush_if_full(mut w)?
     for v in vars {
-        let vb: std.bytes.Bytes = std.bytes.Bytes.new()
-        vb.push_str("    ")
-        vb.push_str(v.name)
-        vb.push_str(" = ")
-        vb.push_str(v.value.str_or(""))
-        w.line(bytes_to_str(vb))?
+        w.buf.push_str("    ")
+        w.buf.push_str(v.name)
+        w.buf.push_str(" = ")
+        if v.value is .Str(s) {
+            push_var_value(mut w.buf, s, !var_value_is_preescaped(v.name))
+        }
+        w.buf.push_byte('\n')
+        nw_flush_if_full(mut w)?
     }
 }
 
@@ -163,14 +338,21 @@ pub fn ninja_rules_text(c: Config) -> str {
     b.push_str("jar = ${c.jar}\n")
     b.push_str("rustc = ${c.rustc}\n")
     b.push_str("python3 = ${c.python3}\n")
+    // Soong's noOverrideGlobalCflags (build/soong/cc/config/global.go),
+    // hoisted to one top-level variable instead of repeating the 47
+    // flags on every cc compile edge. Keep this list in sync with
+    // NO_OVERRIDE_GLOBAL_CFLAGS in families.blood; families no longer
+    // embeds these per-edge — the compile rules below append
+    // $global_cflags after the per-edge $cflags, preserving order.
+    b.push_str("global_cflags = -Wno-error=deprecated-declarations -Wno-c23-extensions -Wno-c99-designator -Wno-gnu-folding-constant -Wno-inconsistent-missing-override -Wno-error=reorder-init-list -Wno-reorder-init-list -Wno-sign-compare -Werror=bool-operation -Werror=dangling -Werror=format-insufficient-args -Werror=implicit-int-float-conversion -Werror=int-in-bool-context -Werror=int-to-pointer-cast -Werror=pointer-to-int-cast -Werror=xor-used-as-pow -Wimplicit-int-float-conversion -Wno-void-pointer-to-enum-cast -Wno-void-pointer-to-int-cast -Wno-pointer-to-int-cast -Werror=fortify-source -Wno-unused-variable -Wno-missing-field-initializers -Wno-packed-non-pod -Werror=address-of-temporary -Werror=incompatible-function-pointer-types -Werror=null-dereference -Werror=return-type -Wno-tautological-constant-compare -Wno-tautological-type-limit-compare -Wno-implicit-int-float-conversion -Wno-tautological-overlap-compare -Wno-deprecated-copy -Wno-range-loop-construct -Wno-zero-as-null-pointer-constant -Wno-deprecated-anon-enum-enum-conversion -Wno-deprecated-enum-enum-conversion -Wno-error=pessimizing-move -Wno-non-c-typedef-for-linkage -Wno-align-mismatch -Wno-error=unused-but-set-variable -Wno-error=unused-but-set-parameter -Wno-error=deprecated-builtins -Wno-error=deprecated -Wno-error=invalid-offsetof -Wno-vla-cxx-extension -Wno-cast-function-type-mismatch\n")
     b.push_str("\n")
     b.push_str("rule slice_cc_c\n")
-    b.push_str("    command = \u{24}cc --target=\u{24}cc_target \u{24}sysroot_flag -c \u{24}in -o \u{24}out \u{24}cflags -MMD -MF \u{24}out.d\n")
+    b.push_str("    command = \u{24}cc --target=\u{24}cc_target \u{24}sysroot_flag -c \u{24}in -o \u{24}out \u{24}cflags \u{24}global_cflags -MMD -MF \u{24}out.d\n")
     b.push_str("    depfile = \u{24}out.d\n")
     b.push_str("    deps = gcc\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_cc_cpp\n")
-    b.push_str("    command = \u{24}cxx --target=\u{24}cc_target \u{24}sysroot_flag -c \u{24}in -o \u{24}out \u{24}cflags -MMD -MF \u{24}out.d\n")
+    b.push_str("    command = \u{24}cxx --target=\u{24}cc_target \u{24}sysroot_flag -c \u{24}in -o \u{24}out \u{24}cflags \u{24}global_cflags -MMD -MF \u{24}out.d\n")
     b.push_str("    depfile = \u{24}out.d\n")
     b.push_str("    deps = gcc\n")
     b.push_str("    restat = 1\n")
@@ -222,48 +404,101 @@ pub const SLICE_VERSION_TEXT: str = "0.1.0"
 // records results in `build.ninja.globs`; Slice folds the results
 // into the fingerprint instead — see `docs/ARCHITECTURE.md`).
 
+/// Index of the first glob metachar (`*`, `?` or `[`) in `pattern`
+/// and the index where its path segment starts. The literal prefix
+/// before that segment is the static base a walk can start from
+/// (no segment clones needed).
+priv fn first_wildcard(pattern: str) -> (u64, u64) {
+    let at: u64 = 0
+    let seg_start: u64 = 0
+    while at < pattern.len() {
+        let c: u8 = pattern.byte(at)
+        if c == '*' || c == '?' || c == '[' {
+            return (at, seg_start)
+        }
+        if c == '/' {
+            seg_start = at + 1u64
+        }
+        at += 1u64
+    }
+    (pattern.len(), seg_start)
+}
+
+priv fn count_byte_str(s: str, needle: u8) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == needle {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// True when some whole path segment of `pattern` is exactly `**`.
+priv fn has_double_star_segment(pattern: str) -> bool {
+    let n: u64 = pattern.len()
+    let seg_from: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || pattern.byte(i) == '/' {
+            if i - seg_from == 2u64 && pattern.byte(seg_from) == '*' && pattern.byte(seg_from + 1u64) == '*' {
+                return true
+            }
+            seg_from = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Expands one pattern (relative to `dir`) against the filesystem.
 /// Non-glob patterns return themselves joined with `dir`.
 pub fn expand_pattern(dir: str, pattern: str) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
-    if !pattern.contains("*") {
+    if !pattern.contains("*") && !pattern.contains("?") && !pattern.contains("[") {
         let out: Vec<str> = [join_fs(dir, pattern)]
         return out
     }
-    let segs: Vec<str> = split_on(pattern, "/")
-    let base_segs: Vec<str> = []
-    let all_literal: bool = true
-    for seg in segs.clone() {
-        if seg.contains("*") {
-            all_literal = false
-            break
-        }
-        base_segs.push(seg.clone())
-    }
-    let base_dir: str = if base_segs.len() > 0 {
-        join_fs(dir, join_strs(base_segs, "/"))
+    let (star_at, seg_start): (u64, u64) = first_wildcard(pattern)
+    let base_dir: str = if seg_start > 0u64 {
+        // Everything before the slash preceding the wildcard segment.
+        join_fs(dir, pattern[0..seg_start - 1u64].clone())
     } else {
         dir.clone()
     }
     let full_pat: str = join_fs(dir, pattern)
     let files: Vec<str> = []
-    if all_literal {
-        files.push(join_fs(dir, pattern))
-        return files
+    let doubles: bool = has_double_star_segment(pattern)
+    if doubles {
+        collect_files(base_dir, mut files, 18446744073709551615u64)?
+    } else {
+        // No `**`: a match has exactly as many segments below the
+        // static base as the pattern has below its first wildcard
+        // segment, so the walk never descends deeper than that.
+        // (The old walk recursed the whole subtree under the base
+        // for every pattern — the known generation hot spot.)
+        let segs_below_star: u64 = count_byte_str(pattern, '/') + 1u64 - count_byte_str(pattern[0..star_at], '/')
+        collect_files(base_dir, mut files, segs_below_star)?
     }
-    collect_files(base_dir.clone(), mut files)?
+    let want_slashes: u64 = if doubles {
+        18446744073709551615u64
+    } else {
+        count_byte_str(full_pat, '/')
+    }
     let matched: Vec<str> = []
-    for f in files {
-        if glob_match(full_pat, f) {
-            matched.push(f.clone())
+    for f in move files {
+        if (doubles || count_byte_str(f, '/') == want_slashes) && glob_match(full_pat, f) {
+            matched.push(f)
         }
     }
     matched.sort()
     matched
 }
 
-priv fn collect_files(dir: str, mut acc: Vec<str>) needs { std.sys.Fs } fails { Fault } {
+priv fn collect_files(dir: str, mut acc: Vec<str>, depth: u64) needs { std.sys.Fs } fails { Fault } {
     let entries: Vec<std.sys.DirEntry> = try {
-        list_f(dir.clone())?
+        list_f(dir)?
     } catch {
         Fault { .. } => return,
     }
@@ -271,15 +506,38 @@ priv fn collect_files(dir: str, mut acc: Vec<str>) needs { std.sys.Fs } fails { 
         if e.name == ".git" || e.name == "out" {
             continue
         }
-        let p: str = join_fs(dir, e.name.clone())
+        let p: str = join_fs(dir, e.name)
         match e.kind {
-            .Dir => collect_files(p.clone(), mut acc)?,
-            _ => acc.push(p.clone()),
+            .Dir => {
+                if depth > 1u64 {
+                    collect_files(p, mut acc, depth - 1u64)?
+                }
+            },
+            _ => acc.push(p),
         }
     }
 }
 
 pub fn split_on(s: str, sep: str) -> Vec<str> from {} {
+    if sep.len() == 1u64 {
+        // Single-byte separator (the only shape callers use): scan
+        // for the byte directly instead of exception-driven search.
+        let byte: u8 = sep.byte(0u64)
+        let out: Vec<str> = Vec.with_capacity(count_byte_str(s, byte) + 1u64)
+        let at: u64 = 0
+        let i: u64 = 0
+        while i < s.len() {
+            if s.byte(i) == byte {
+                let piece: view str = s[at..i]
+                out.push(piece.to_owned())
+                at = i + 1u64
+            }
+            i += 1u64
+        }
+        let tail: view str = s[at..s.len()]
+        out.push(tail.to_owned())
+        return out
+    }
     let out: Vec<str> = []
     let at: u64 = 0
     loop {
@@ -298,58 +556,132 @@ pub fn split_on(s: str, sep: str) -> Vec<str> from {} {
 }
 
 /// Glob match where `*` stays inside a path segment and a whole
-/// `**` segment crosses directories.
+/// `**` segment crosses directories. `?` matches one non-`/`
+/// character; `[...]` is a character class (ranges, `!`/`^`
+/// negation, leading/trailing `-` literal) matching one non-`/`
+/// character, or a literal `[` when unterminated.
 pub fn glob_match(pat: str, path: str) -> bool {
-    glob_match_at(pat, 0u64, path, 0u64)
+    let width: u64 = path.len() + 1u64
+    let memo: Vec<i64> = Vec.filled((pat.len() + 1u64) * width, -1i64)
+    glob_match_dp(pat, 0u64, path, 0u64, mut memo, width)
 }
 
-priv fn glob_match_at(pat: str, pi: u64, path: str, si: u64) -> bool {
-    let p: u64 = pi
-    let s: u64 = si
-    loop {
-        if p >= pat.len() {
-            return s >= path.len()
-        }
-        let pc: u8 = pat.byte(p)
-        if pc == '*' {
-            if segment_is_double_star(pat, p) {
-                let after: u64 = p + 2u64
-                if after >= pat.len() {
-                    return true
-                }
-                // Zero directories: skip `**` plus its following `/`.
-                if pat.byte(after) == '/' && glob_match_at(pat, after + 1u64, path, s) {
-                    return true
-                }
-                // One or more directories: `**` consumes up to a `/`.
-                let k: u64 = s
-                while k < path.len() {
-                    if path.byte(k) == '/' && glob_match_at(pat, after, path, k) {
-                        return true
-                    }
-                    k += 1
-                }
-                return glob_match_at(pat, after, path, path.len())
-            }
-            // Single `*`: any split that does not cross `/`.
-            let k2: u64 = s
-            loop {
-                if glob_match_at(pat, p + 1u64, path, k2) {
-                    return true
-                }
-                if k2 >= path.len() || path.byte(k2) == '/' {
-                    break
-                }
-                k2 += 1
-            }
-            return false
-        }
-        if s >= path.len() || path.byte(s) != pc {
-            return false
-        }
-        p += 1
-        s += 1
+/// Memoised `(pattern-index, path-index)` matcher: plain recursion
+/// over `*`/`**` splits is exponential on multi-star patterns.
+priv fn glob_match_dp(pat: str, pi: u64, path: str, si: u64, mut memo: Vec<i64>, width: u64) -> bool {
+    let idx: u64 = pi * width + si
+    let cached: i64 = memo[idx]
+    if cached >= 0i64 {
+        return cached == 1i64
     }
+    let result: bool = glob_match_step(pat, pi, path, si, mut memo, width)
+    memo[idx] = if result { 1i64 } else { 0i64 }
+    result
+}
+
+priv fn glob_match_step(pat: str, p: u64, path: str, s: u64, mut memo: Vec<i64>, width: u64) -> bool {
+    if p >= pat.len() {
+        return s >= path.len()
+    }
+    let pc: u8 = pat.byte(p)
+    if pc == '*' {
+        if segment_is_double_star(pat, p) {
+            let after: u64 = p + 2u64
+            if after >= pat.len() {
+                return true
+            }
+            // Zero directories: skip `**` plus its following `/`.
+            if pat.byte(after) == '/' && glob_match_dp(pat, after + 1u64, path, s, mut memo, width) {
+                return true
+            }
+            // One or more directories: `**` consumes up to a `/`.
+            let k: u64 = s
+            while k < path.len() {
+                if path.byte(k) == '/' && glob_match_dp(pat, after, path, k, mut memo, width) {
+                    return true
+                }
+                k += 1
+            }
+            return glob_match_dp(pat, after, path, path.len(), mut memo, width)
+        }
+        // Single `*`: any split that does not cross `/`.
+        let k2: u64 = s
+        loop {
+            if glob_match_dp(pat, p + 1u64, path, k2, mut memo, width) {
+                return true
+            }
+            if k2 >= path.len() || path.byte(k2) == '/' {
+                break
+            }
+            k2 += 1
+        }
+        return false
+    }
+    if pc == '?' {
+        if s >= path.len() || path.byte(s) == '/' {
+            return false
+        }
+        return glob_match_dp(pat, p + 1u64, path, s + 1u64, mut memo, width)
+    }
+    if pc == '[' {
+        if s >= path.len() || path.byte(s) == '/' {
+            return false
+        }
+        let (hit, next_p): (bool, u64) = glob_class(pat, p, path.byte(s))
+        if next_p == p {
+            // Unterminated class: `[` is a literal.
+            if path.byte(s) != '[' {
+                return false
+            }
+            return glob_match_dp(pat, p + 1u64, path, s + 1u64, mut memo, width)
+        }
+        if !hit {
+            return false
+        }
+        return glob_match_dp(pat, next_p, path, s + 1u64, mut memo, width)
+    }
+    if s >= path.len() || path.byte(s) != pc {
+        return false
+    }
+    glob_match_dp(pat, p + 1u64, path, s + 1u64, mut memo, width)
+}
+
+/// Parses the `[...]` class at `p` against character `ch`. Returns
+/// `(matched, index just past the closing ']')`, or `(false, p)`
+/// when the class is unterminated. A leading `]` is a literal
+/// member; `-` between two members is a range, elsewhere literal.
+priv fn glob_class(pat: str, p: u64, ch: u8) -> (bool, u64) {
+    let n: u64 = pat.len()
+    let i: u64 = p + 1u64
+    let negate: bool = if i < n && (pat.byte(i) == '!' || pat.byte(i) == '^') {
+        i += 1u64
+        true
+    } else {
+        false
+    }
+    let matched: bool = false
+    let first: bool = true
+    while i < n {
+        let c: u8 = pat.byte(i)
+        if c == ']' && !first {
+            return (matched != negate, i + 1u64)
+        }
+        if i + 2u64 < n && pat.byte(i + 1u64) == '-' && pat.byte(i + 2u64) != ']' {
+            let lo: u8 = c
+            let hi: u8 = pat.byte(i + 2u64)
+            if lo <= ch && ch <= hi {
+                matched = true
+            }
+            i += 3u64
+        } else {
+            if c == ch {
+                matched = true
+            }
+            i += 1u64
+        }
+        first = false
+    }
+    (false, p)
 }
 
 priv fn segment_is_double_star(pat: str, p: u64) -> bool {

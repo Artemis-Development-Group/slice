@@ -8,6 +8,6 @@ Package {
     src: "."
     version: "0.1.0"
     entry: "slice.main"
-    caps: [.Fs, .Env, .Stdio, .Process, .Clock]
-    test_caps: [.Fs, .Env, .Stdio, .Process, .Clock]
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Scheduler]
 }

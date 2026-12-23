@@ -26,20 +26,20 @@ pub fn write_text_f(path: str, text: str) needs { std.sys.Fs } fails { Fault } {
     }
 }
 
-pub fn write_bytes_f(path: str, data: [u8]) needs { std.sys.Fs } fails { Fault } {
+pub fn write_text_atomic_f(path: str, text: str) needs { std.sys.Fs } fails { Fault } {
     try {
-        std.sys.Fs.write(path, vec_of_bytes(data))?
+        std.sys.Fs.write_atomic(path, text)?
     } catch {
         _ => fail Fault { msg: "cannot write $path" },
     }
 }
 
-priv fn vec_of_bytes(data: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for b in data {
-        out.push(b)
+pub fn write_bytes_f(path: str, data: [u8]) needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.Fs.write(path, std.slice.to_vec(data))?
+    } catch {
+        _ => fail Fault { msg: "cannot write $path" },
     }
-    out
 }
 
 pub fn exists_f(path: str) -> bool needs { std.sys.Fs } {
@@ -67,7 +67,7 @@ pub fn rename_f(from: str, to: str) needs { std.sys.Fs } fails { Fault } {
 }
 
 pub fn make_dir_all_f(path: str) needs { std.sys.Fs } fails { Fault } {
-    if path.len() == 0 || path == "." {
+    if path.len() == 0 || path == "." || path == "/" {
         return
     }
     try {
@@ -77,44 +77,151 @@ pub fn make_dir_all_f(path: str) needs { std.sys.Fs } fails { Fault } {
     }
 }
 
+/// True when `p` needs no normalization: no empty, `.` or `..`
+/// segments and no trailing slash. The common case for generated
+/// paths, so `join_fs`/`normalize_path` can skip the full normalize
+/// pass (and its allocations) and return a single copy.
+priv fn is_normalized_path(p: str) -> bool {
+    let d: [u8] = p
+    if d.len() == 0 {
+        return false
+    }
+    if d.len() == 1u64 && d[0] == '/' {
+        return true
+    }
+    let start: u64 = 0
+    if d[0] == '/' {
+        start = 1
+    }
+    let i: u64 = start
+    while i <= d.len() {
+        if i == d.len() || d[i] == '/' {
+            let seg_len: u64 = i - start
+            if seg_len == 0 {
+                return false
+            }
+            if seg_len == 1u64 && d[start] == '.' {
+                return false
+            }
+            if seg_len == 2u64 && d[start] == '.' && d[start + 1u64] == '.' {
+                return false
+            }
+            start = i + 1u64
+        }
+        i += 1
+    }
+    true
+}
+
 /// Joins `dir` and `rel` for filesystem paths (absolute `rel`, or a
 /// `rel` already rooted at `dir`, wins).
 pub fn join_fs(dir: str, rel: str) -> str from {} {
     if rel.starts_with("/") {
-        return rel.clone()
-    }
-    if dir.len() == 0 || dir == "." {
+        if is_normalized_path(rel) {
+            return rel.clone()
+        }
         return normalize_path(rel)
     }
-    if rel == dir || rel.starts_with("$dir/") {
+    // Strip trailing slashes (except root) so the already-rooted
+    // prefix test below works for `dir = "a/b/"` too.
+    let raw_d: [u8] = dir
+    let end: u64 = raw_d.len()
+    while end > 1u64 && raw_d[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let dir_trim: str = if end < raw_d.len() {
+        dir[0..end].clone()
+    } else {
+        dir.clone()
+    }
+    if dir_trim.len() == 0 || dir_trim == "." {
         return normalize_path(rel)
     }
-    normalize_path(std.path.join(dir, rel))
+    if rel == dir_trim || rel.starts_with("$dir_trim/") {
+        return normalize_path(rel)
+    }
+    // One allocation for the join; normalize only when the joined
+    // path actually contains `.`/`..`/empty segments.
+    let dir_d: [u8] = dir_trim
+    let joined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir_trim.len() + rel.len() + 1u64)
+    joined.push_str(dir_trim)
+    if dir_d[dir_trim.len() - 1u64] != '/' {
+        joined.push_byte('/')
+    }
+    joined.push_str(rel)
+    let text: str = joined.into_str_lossy()
+    if is_normalized_path(text) {
+        return text
+    }
+    normalize_path(text)
 }
 
 pub fn normalize_path(p: str) -> str {
+    if is_normalized_path(p) {
+        return p.clone()
+    }
     std.path.normalize(p)
 }
 
 /// The directory part of a path (`""` when there is none).
 pub fn dir_part(path: str) -> str from {} {
-    let last: i64 = -1i64
-    let i: u64 = 0
-    while i < path.len() {
-        if path.byte(i) == '/' {
-            last = i.to_i64()
-        }
-        i += 1
+    let d: [u8] = path
+    match std.bytes.rfind_byte(d, '/') {
+        .Some(0u64) => "/",
+        .Some(last) => path[0..last].clone(),
+        .None => "",
     }
-    if last < 0i64 {
-        return ""
-    }
-    if last == 0i64 {
-        return "/"
-    }
-    path[0..last.to_u64()].clone()
 }
 
 pub fn base_part(path: str) -> str {
+    // Strip trailing slashes (except root) first: `notdir_of` alone
+    // would return "" for `a/b/`, where the basename is `b`.
+    let d: [u8] = path
+    let end: u64 = d.len()
+    while end > 1u64 && d[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    if end == 1u64 && d[0] == '/' {
+        return "/"
+    }
+    if end < d.len() {
+        return notdir_of(path[0..end].clone())
+    }
     notdir_of(path)
+}
+
+test "path join and normalize fast paths preserve semantics" {
+    assert join_fs("a/b", "c.c") == "a/b/c.c"
+    assert join_fs("a/b/", "c.c") == "a/b/c.c"
+    assert join_fs("a/b", "/abs.c") == "/abs.c"
+    assert join_fs("", "x.c") == "x.c"
+    assert join_fs(".", "x.c") == "x.c"
+    assert join_fs("a", "a/b.c") == "a/b.c"
+    assert join_fs("a/b", "../c.c") == "a/c.c"
+    assert join_fs("a/b", "./c.c") == "a/b/c.c"
+    assert join_fs("a//b", "c.c") == "a/b/c.c"
+    assert join_fs("/", "x.c") == "/x.c"
+    assert normalize_path("a/b") == "a/b"
+    assert normalize_path("a/../b") == "b"
+    assert normalize_path("/") == "/"
+    assert dir_part("a/b/c.c") == "a/b"
+    assert dir_part("/x.c") == "/"
+    assert dir_part("x.c") == ""
+    assert dir_part("") == ""
+    assert dir_part("a/b/") == "a/b"
+    // Trailing-slash dir still recognises already-rooted rel paths.
+    assert join_fs("a/b/", "a/b/c.c") == "a/b/c.c"
+    assert join_fs("a/b///", "a/b/c.c") == "a/b/c.c"
+    assert join_fs("a/b///", "c.c") == "a/b/c.c"
+    assert join_fs("/", "/x.c") == "/x.c"
+    // Basenames ignore trailing slashes (except root).
+    assert base_part("a/b/c.c") == "c.c"
+    assert base_part("a/b/") == "b"
+    assert base_part("a/b///") == "b"
+    assert base_part("c.c/") == "c.c"
+    assert base_part("/") == "/"
+    assert base_part("") == ""
 }

@@ -4,22 +4,78 @@
 /// as they are read.
 namespace slice
 
-@derive(std.Show)
+/// Sentinel for the Blueprint `unset` keyword (select branches and,
+/// in Slice's forgiving model, plain values). `graph.blood` compares
+/// against the same literal.
+pub const UNSET_SENTINEL: str = "\u{1}slice-unset"
+
 pub struct BpParser {
-    pub src: Vec<u8>,
+    /// Borrowed view of the caller's source bytes. The parser never
+    /// outlives the buffer it was handed (`parse_bp`/`parse_json`
+    /// keep the owning `Vec<u8>` alive for the whole parse), and the
+    /// strings it produces are owned copies, so nothing here escapes.
+    pub src: [u8],
     pub pos: u64,
     pub path: str,
     pub dir: str,
     pub vars: Map<str, Value>,
+    /// Names inherited from ancestor directories (see
+    /// `BpParser.new_with_inherited`). Inherited variables may be
+    /// read but not assigned or appended to in this file: plain
+    /// assignment fails with "already set in inherited scope" and
+    /// `+=` fails as a modification of a non-local variable, both
+    /// mirroring upstream Blueprint. `vars` holds the merged scope
+    /// (inherited plus locally defined), which is exactly the scope
+    /// exported to descendant directories when parsing finishes.
+    pub inherited_names: Vec<str>,
+    /// Top-level variables already read as values. Blueprint rejects
+    /// `+=` on a variable after it has been referenced; Slice tracks
+    /// references so it can reject the same files.
+    pub referenced: Vec<str>,
 }
 
-pub fn BpParser.new(src: Vec<u8>, path: str, dir: str) -> BpParser {
+pub fn BpParser.new(src: [u8], path: str, dir: str) -> BpParser {
     BpParser {
-        src: src.clone(),
+        src: src,
         pos: 0,
         path: path.clone(),
         dir: dir.clone(),
         vars: Map.new<str, Value>(),
+        inherited_names: [],
+        referenced: [],
+    }
+}
+
+/// Creates a parser whose initial scope is a snapshot of the
+/// variables exported by ancestor directories. The parent scope is
+/// cloned (values are owned copies), so the caller may keep or
+/// reuse its snapshot for sibling subtrees.
+pub fn BpParser.new_with_inherited(src: [u8], path: str, dir: str, parent_vars: Map<str, Value>) -> BpParser {
+    BpParser {
+        src: src,
+        pos: 0,
+        path: path.clone(),
+        dir: dir.clone(),
+        vars: parent_vars.clone(),
+        inherited_names: parent_vars.keys(),
+        referenced: [],
+    }
+}
+
+priv fn str_list_contains(items: Vec<str>, needle: str) -> bool {
+    for it in items {
+        if it == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `v` is the `unset` sentinel.
+pub fn value_is_unset(v: Value) -> bool {
+    match v {
+        .Str(s) => s == UNSET_SENTINEL,
+        _ => false,
     }
 }
 
@@ -40,7 +96,7 @@ pub fn BpParser.fault(p: BpParser, what: str) -> Fault {
     Fault { msg: "${p.path}:$line: $what" }
 }
 
-priv fn byte_at(src: Vec<u8>, i: u64) -> u8 {
+priv fn byte_at(src: [u8], i: u64) -> u8 {
     if i < src.len() {
         src[i]
     } else {
@@ -69,6 +125,8 @@ pub fn BpParser.at_end(p: BpParser) -> bool {
 }
 
 /// Skips whitespace, `//` line comments and `/* */` block comments.
+/// An unterminated block comment runs to EOF (the caller then fails
+/// with its own "unterminated" error; upstream reports the comment).
 pub fn BpParser.skip_trivia(mut p: BpParser) {
     loop {
         if p.at_end() {
@@ -76,24 +134,22 @@ pub fn BpParser.skip_trivia(mut p: BpParser) {
         }
         let c: u8 = p.peek()
         if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-            p.bump_quiet()
+            p.pos += 1
             continue
         }
         if c == '/' && byte_at(p.src, p.pos + 1) == '/' {
-            while !p.at_end() && p.peek() != '\n' {
-                p.bump_quiet()
+            while p.pos < p.src.len() && p.src[p.pos] != '\n' {
+                p.pos += 1
             }
             continue
         }
         if c == '/' && byte_at(p.src, p.pos + 1) == '*' {
-            p.bump_quiet()
-            p.bump_quiet()
-            while !p.at_end() && !(p.peek() == '*' && byte_at(p.src, p.pos + 1) == '/') {
-                p.bump_quiet()
+            p.pos += 2
+            while p.pos < p.src.len() && !(p.src[p.pos] == '*' && byte_at(p.src, p.pos + 1) == '/') {
+                p.pos += 1
             }
-            if !p.at_end() {
-                p.bump_quiet()
-                p.bump_quiet()
+            if p.pos < p.src.len() {
+                p.pos += 2
             }
             continue
         }
@@ -122,10 +178,12 @@ pub fn BpParser.read_ident(mut p: BpParser) -> str fails { Fault } {
     if !is_ident_start(p.peek()) {
         fail p.fault("expected a name")
     }
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    while is_ident_char(p.peek()) {
-        b.push_byte(p.bump())
+    let start: u64 = p.pos
+    while p.pos < p.src.len() && is_ident_char(p.src[p.pos]) {
+        p.pos += 1
     }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.pos - start)
+    b.push_bytes(p.src[start..p.pos])
     bytes_to_str(b)
 }
 
@@ -135,19 +193,98 @@ priv fn push_utf8(mut b: std.bytes.Bytes, cp: u64) {
     } else if cp < 0x800u64 {
         b.push_byte((0xC0u64 + cp / 64u64).to_u8())
         b.push_byte((0x80u64 + cp % 64u64).to_u8())
-    } else {
+    } else if cp < 0x10000u64 {
         b.push_byte((0xE0u64 + cp / 4096u64).to_u8())
+        b.push_byte((0x80u64 + (cp / 64u64) % 64u64).to_u8())
+        b.push_byte((0x80u64 + cp % 64u64).to_u8())
+    } else {
+        b.push_byte((0xF0u64 + cp / 262144u64).to_u8())
+        b.push_byte((0x80u64 + (cp / 4096u64) % 64u64).to_u8())
         b.push_byte((0x80u64 + (cp / 64u64) % 64u64).to_u8())
         b.push_byte((0x80u64 + cp % 64u64).to_u8())
     }
 }
 
+priv fn hex_digit_value(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u64()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_u64() + 10u64
+    } else if c >= 'A' && c <= 'F' {
+        (c - 'A').to_u64() + 10u64
+    } else {
+        16u64
+    }
+}
+
+/// Reads a Go-style interpreted (`"..."`) or raw (`` `...` ``) string,
+/// matching Blueprint's `strconv.Unquote` semantics: an unescaped
+/// newline inside `"..."` is an error, unknown escapes are an error,
+/// and `\xHH`, `\uHHHH`, `\UHHHHHHHH` and `\ooo` octal escapes decode.
+/// The overwhelmingly common no-escape case copies the source slice
+/// in one `push_bytes` instead of decoding byte by byte.
 pub fn BpParser.read_string(mut p: BpParser) -> str fails { Fault } {
-    if p.peek() != '"' {
+    let q: u8 = p.peek()
+    if q == '`' {
+        p.pos += 1
+        let start: u64 = p.pos
+        let has_cr: bool = false
+        let end: u64 = start
+        while p.pos < p.src.len() && p.src[p.pos] != '`' {
+            if p.src[p.pos] == '\r' {
+                has_cr = true
+            }
+            p.pos += 1
+        }
+        if p.at_end() {
+            fail p.fault("unterminated raw string")
+        }
+        end = p.pos
+        p.pos += 1
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+        if has_cr {
+            // Go's strconv.Unquote strips `\r` from raw strings.
+            let i: u64 = start
+            while i < end {
+                if p.src[i] != '\r' {
+                    b.push_byte(p.src[i])
+                }
+                i += 1
+            }
+        } else {
+            b.push_bytes(p.src[start..end])
+        }
+        return bytes_to_str(b)
+    }
+    if q != '"' {
         fail p.fault("expected a string")
     }
-    p.bump_quiet()
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.pos += 1
+    let start: u64 = p.pos
+    // Fast path: scan for the closing quote with no escapes/newlines.
+    let i: u64 = start
+    while i < p.src.len() {
+        let c: u8 = p.src[i]
+        if c == '"' {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(i - start)
+            b.push_bytes(p.src[start..i])
+            p.pos = i + 1
+            return bytes_to_str(b)
+        }
+        if c == '\n' {
+            fail p.fault("unterminated string")
+        }
+        if c == '\\' {
+            break
+        }
+        i += 1
+    }
+    if i >= p.src.len() {
+        fail p.fault("unterminated string")
+    }
+    // Slow path: escapes present; decode from the start.
+    p.pos = start
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.src.len() - start)
     loop {
         if p.at_end() {
             fail p.fault("unterminated string")
@@ -155,6 +292,9 @@ pub fn BpParser.read_string(mut p: BpParser) -> str fails { Fault } {
         let c: u8 = p.bump()
         if c == '"' {
             break
+        }
+        if c == '\n' {
+            fail p.fault("unterminated string")
         }
         if c == '\\' {
             if p.at_end() {
@@ -165,36 +305,50 @@ pub fn BpParser.read_string(mut p: BpParser) -> str fails { Fault } {
                 '"' => b.push_byte('"'),
                 '\\' => b.push_byte('\\'),
                 '/' => b.push_byte('/'),
-                'n' => b.push_byte('\n'),
-                't' => b.push_byte('\t'),
-                'r' => b.push_byte('\r'),
+                '\'' => b.push_byte('\''),
+                'a' => b.push_byte(7u8),
                 'b' => b.push_byte(8u8),
                 'f' => b.push_byte(12u8),
+                'n' => b.push_byte('\n'),
+                'r' => b.push_byte('\r'),
+                't' => b.push_byte('\t'),
+                'v' => b.push_byte(11u8),
+                'x' => {
+                    let cp: u64 = p.read_hex_escape(2u64)?
+                    push_utf8(mut b, cp)
+                },
                 'u' => {
-                    let cp: u64 = 0
-                    let k: u64 = 0
-                    while k < 4u64 {
-                        if p.at_end() {
-                            fail p.fault("bad unicode escape in string")
-                        }
-                        let h: u8 = p.bump()
-                        let digit: u64 = if h >= '0' && h <= '9' {
-                            (h - '0').to_u64()
-                        } else if h >= 'a' && h <= 'f' {
-                            (h - 'a').to_u64() + 10u64
-                        } else if h >= 'A' && h <= 'F' {
-                            (h - 'A').to_u64() + 10u64
-                        } else {
-                            fail p.fault("bad hex digit in unicode escape")
-                        }
-                        cp = cp * 16u64 + digit
-                        k += 1
-                    }
+                    let cp: u64 = p.read_hex_escape(4u64)?
+                    p.check_codepoint(cp)?
+                    push_utf8(mut b, cp)
+                },
+                'U' => {
+                    let cp: u64 = p.read_hex_escape(8u64)?
+                    p.check_codepoint(cp)?
                     push_utf8(mut b, cp)
                 },
                 _ => {
-                    b.push_byte('\\')
-                    b.push_byte(e)
+                    if e >= '0' && e <= '7' {
+                        let cp: u64 = (e - '0').to_u64()
+                        let k: u64 = 0
+                        while k < 2u64 {
+                            if p.at_end() {
+                                fail p.fault("bad octal escape in string")
+                            }
+                            let d: u8 = p.bump()
+                            if d < '0' || d > '7' {
+                                fail p.fault("bad octal escape in string")
+                            }
+                            cp = cp * 8u64 + (d - '0').to_u64()
+                            k += 1
+                        }
+                        if cp > 255u64 {
+                            fail p.fault("octal escape out of range in string")
+                        }
+                        b.push_byte(cp.to_u8())
+                    } else {
+                        fail p.fault("invalid escape sequence in string")
+                    }
                 },
             }
         } else {
@@ -202,6 +356,30 @@ pub fn BpParser.read_string(mut p: BpParser) -> str fails { Fault } {
         }
     }
     bytes_to_str(b)
+}
+
+pub fn BpParser.read_hex_escape(mut p: BpParser, digits: u64) -> u64 fails { Fault } {
+    let cp: u64 = 0
+    let k: u64 = 0
+    while k < digits {
+        if p.at_end() {
+            fail p.fault("bad unicode escape in string")
+        }
+        let digit: u64 = hex_digit_value(p.bump())
+        if digit == 16u64 {
+            fail p.fault("bad hex digit in unicode escape")
+        }
+        cp = cp * 16u64 + digit
+        k += 1
+    }
+    cp
+}
+
+pub fn BpParser.check_codepoint(p: BpParser, cp: u64) -> u64 fails { Fault } {
+    if cp > 0x10FFFFu64 || (cp >= 0xD800u64 && cp <= 0xDFFFu64) {
+        fail p.fault("unicode escape out of range in string")
+    }
+    cp
 }
 
 pub fn BpParser.read_int(mut p: BpParser) -> i64 fails { Fault } {
@@ -216,7 +394,8 @@ pub fn BpParser.read_int(mut p: BpParser) -> i64 fails { Fault } {
     let n: i64 = 0i64
     while p.peek() >= '0' && p.peek() <= '9' {
         let d: i64 = (p.bump() - '0').to_i64()
-        if n > 922337203685477580i64 {
+        let last_digit: i64 = if neg { 8i64 } else { 7i64 }
+        if n > 922337203685477580i64 || (n == 922337203685477580i64 && d > last_digit) {
             fail p.fault("integer literal too large")
         }
         n = n * 10i64 + d
@@ -228,19 +407,257 @@ pub fn BpParser.read_int(mut p: BpParser) -> i64 fails { Fault } {
     }
 }
 
+/// Splits `s` on top-level commas (paren depth zero, outside strings
+/// and raw strings). Used only to validate select conditions/keys.
+priv fn split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let in_str: bool = false
+    let in_raw: bool = false
+    let escaped: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if in_raw {
+            if c == '`' {
+                in_raw = false
+            }
+            cur.push_byte(c)
+        } else if in_str {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_str = false
+            }
+            cur.push_byte(c)
+        } else if c == '"' {
+            in_str = true
+            cur.push_byte(c)
+        } else if c == '`' {
+            in_raw = true
+            cur.push_byte(c)
+        } else if c == '(' {
+            depth += 1
+            cur.push_byte(c)
+        } else if c == ')' {
+            if depth > 0u64 {
+                depth -= 1
+            }
+            cur.push_byte(c)
+        } else if c == ',' && depth == 0u64 {
+            out.push(bytes_to_str(cur))
+            cur.clear()
+        } else {
+            cur.push_byte(c)
+        }
+        i += 1
+    }
+    out.push(bytes_to_str(cur))
+    out
+}
+
+/// The pattern text with any `@binding` stripped (`any @x` -> `any`),
+/// matching upstream's duplicate-pattern comparison.
+priv fn pattern_key_norm(key: str) -> str {
+    let t: str = trim(key)
+    if t.starts_with("(") && t.ends_with(")") && t.len() >= 2u64 {
+        let parts: Vec<str> = split_top_level_commas(t[1..(t.len() - 1)].clone())
+        let norms: Vec<str> = []
+        for part in parts {
+            let tp: str = trim(part)
+            if tp.starts_with("any @") {
+                norms.push("any")
+            } else {
+                norms.push(tp)
+            }
+        }
+        "(${join_strs(norms, ",")})"
+    } else if t.starts_with("any @") {
+        "any"
+    } else {
+        t
+    }
+}
+
+/// The `@name` bindings of one select-case key (bare or tuple parts).
+priv fn pattern_bindings(key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t: str = trim(key)
+    let parts: Vec<str> = if t.starts_with("(") && t.ends_with(")") && t.len() >= 2u64 {
+        split_top_level_commas(t[1..(t.len() - 1)].clone())
+    } else {
+        [t.clone()]
+    }
+    for part in parts {
+        let tp: str = trim(part)
+        if tp.starts_with("any @") {
+            out.push(trim(tp[5..tp.len()].clone()))
+        }
+    }
+    out
+}
+
+/// Upstream select validation that Slice can check locally: duplicate
+/// conditions, duplicate patterns/bindings, and a parenthesized
+/// single condition. Two upstream rules are deliberately NOT
+/// enforced here because Slice's resolver is order-insensitive and
+/// graph tests depend on both: an all-`default` branch need not be
+/// last, and a select whose every branch is `unset` simply drops the
+/// property (upstream errors on both).
+pub fn BpParser.validate_select(p: BpParser, cond_text: str, case_fields: Vec<Prop>) -> u64 fails { Fault } {
+    let tcond: str = trim(cond_text)
+    let cond_arity: u64 = 1u64
+    if tcond.starts_with("(") {
+        if !(tcond.ends_with(")") && tcond.len() >= 2u64) {
+            fail p.fault("malformed select() condition")
+        }
+        let parts: Vec<str> = split_top_level_commas(tcond[1..(tcond.len() - 1)].clone())
+        let kept: Vec<str> = []
+        for part in parts {
+            let tp: str = trim(part)
+            if tp.len() > 0u64 {
+                kept.push(tp)
+            }
+        }
+        if kept.len() < 2u64 {
+            fail p.fault("Expected multiple select conditions due to the extra parenthesis, but only found 1. Please remove the extra parenthesis.")
+        }
+        cond_arity = kept.len()
+        let i: u64 = 0
+        while i < kept.len() {
+            let j: u64 = i + 1
+            while j < kept.len() {
+                if kept[i] == kept[j] {
+                    fail p.fault("Duplicate select condition found: ${kept[i]}")
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    let ci: u64 = 0
+    while ci < case_fields.len() {
+        let cf: Prop = case_fields[ci].clone()
+        // Arity: tuple case keys must match the condition arity.
+        let tkey: str = trim(cf.name)
+        let case_arity: u64 = if tkey.starts_with("(") && tkey.ends_with(")") && tkey.len() >= 2u64 {
+            let kparts: Vec<str> = split_top_level_commas(tkey[1..(tkey.len() - 1)].clone())
+            let kn: u64 = 0u64
+            for kp in kparts {
+                if trim(kp).len() > 0u64 {
+                    kn += 1
+                }
+            }
+            kn
+        } else {
+            1u64
+        }
+        if case_arity != cond_arity {
+            fail p.fault("select case `${cf.name}` has $case_arity patterns but the select condition has $cond_arity")
+        }
+        // Duplicate patterns (bindings ignored, as upstream).
+        let norm: str = pattern_key_norm(cf.name)
+        let bi: u64 = ci + 1
+        while bi < case_fields.len() {
+            if pattern_key_norm(case_fields[bi].name.clone()) == norm {
+                fail p.fault("Found duplicate select patterns: ${cf.name}")
+            }
+            bi += 1
+        }
+        // Duplicate bindings within this one case.
+        let binds: Vec<str> = pattern_bindings(cf.name.clone())
+        let x: u64 = 0
+        while x < binds.len() {
+            let y: u64 = x + 1
+            while y < binds.len() {
+                if binds[x] == binds[y] {
+                    fail p.fault("Found duplicate select pattern binding: ${binds[x]}")
+                }
+                y += 1
+            }
+            x += 1
+        }
+        ci += 1
+    }
+    0u64
+}
+
 /// Parses the arguments of a `select(cond, cases)` value (the opening
 /// `(` is current). The condition is kept as raw text; `graph.blood`
 /// evaluates it per variant. Represented as a two-field struct with
-/// `$select_cond`/`$select_cases` keys.
+/// `$select_cond`/`$select_cases` keys. The condition scan is aware
+/// of strings, raw strings and comments, so `)`/`,` inside them do
+/// not cut the condition short (the old scan broke on both).
 pub fn BpParser.read_select(mut p: BpParser) -> Value fails { Fault } {
     p.bump_quiet()
     let cond: std.bytes.Bytes = std.bytes.Bytes.new()
     let depth: u64 = 1
+    let in_str: bool = false
+    let in_raw: bool = false
+    let in_line_comment: bool = false
+    let in_block_comment: bool = false
+    let escaped: bool = false
     loop {
         if p.at_end() {
             fail p.fault("unterminated select()")
         }
         let c: u8 = p.peek()
+        if in_line_comment {
+            cond.push_byte(p.bump())
+            if c == '\n' {
+                in_line_comment = false
+            }
+            continue
+        }
+        if in_block_comment {
+            cond.push_byte(p.bump())
+            if c == '*' && byte_at(p.src, p.pos) == '/' {
+                cond.push_byte(p.bump())
+                in_block_comment = false
+            }
+            continue
+        }
+        if in_str {
+            cond.push_byte(p.bump())
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_str = false
+            }
+            continue
+        }
+        if in_raw {
+            cond.push_byte(p.bump())
+            if c == '`' {
+                in_raw = false
+            }
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            cond.push_byte(p.bump())
+            continue
+        }
+        if c == '`' {
+            in_raw = true
+            cond.push_byte(p.bump())
+            continue
+        }
+        if c == '/' && byte_at(p.src, p.pos + 1) == '/' {
+            in_line_comment = true
+            cond.push_byte(p.bump())
+            continue
+        }
+        if c == '/' && byte_at(p.src, p.pos + 1) == '*' {
+            in_block_comment = true
+            cond.push_byte(p.bump())
+            continue
+        }
         if c == '(' {
             depth += 1
             cond.push_byte(p.bump())
@@ -260,6 +677,9 @@ pub fn BpParser.read_select(mut p: BpParser) -> Value fails { Fault } {
         cond.push_byte(p.bump())
     }
     let cond_text: str = bytes_to_str(cond)
+    if trim(cond_text.clone()).len() == 0u64 {
+        fail p.fault("empty select() condition")
+    }
     let cases: Value = .Str("")
     if p.peek() == ',' {
         p.bump_quiet()
@@ -270,6 +690,9 @@ pub fn BpParser.read_select(mut p: BpParser) -> Value fails { Fault } {
         fail p.fault("expected `)` to close select()")
     }
     p.bump_quiet()
+    if cases is .Struct(case_fields) {
+        let _validated: u64 = p.validate_select(cond_text.clone(), case_fields)?
+    }
     let fields: Vec<Prop> = []
     fields.push(Prop { name: "\u{24}select_cond", value: .Str(cond_text) })
     fields.push(Prop { name: "\u{24}select_cases", value: move cases })
@@ -295,8 +718,14 @@ pub fn BpParser.read_value(mut p: BpParser) -> Value fails { Fault } {
         if p.peek() == '+' && byte_at(p.src, p.pos + 1) != '=' {
             p.bump_quiet()
             let rhs: Value = p.read_primary()?
-            acc = add_maybe_select(acc, rhs)
+            acc = add_maybe_select(move acc, move rhs)
             continue
+        }
+        if p.peek() == '-' {
+            // Blueprint has no subtraction operator (upstream errors
+            // the same way); a `-` here is never a negative literal,
+            // those are consumed by read_primary at value start.
+            fail p.fault("subtraction not supported: unexpected `-` in expression")
         }
         break
     }
@@ -319,34 +748,67 @@ pub fn is_select_value(v: Value) -> bool {
 
 /// `a + b` where either side is a select: wrap into an append node so
 /// resolution can evaluate it per variant (`list + select(...) + ...`).
-pub fn add_maybe_select(a: Value, b: Value) -> Value {
-    if is_select_value(a.clone()) || is_select_value(b.clone()) {
+/// The select test borrows (no deep clone of either operand) and the
+/// operands move straight into the wrapper when it fires.
+pub fn add_maybe_select(move a: Value, move b: Value) -> Value {
+    if is_select_value(a) || is_select_value(b) {
         let fields: Vec<Prop> = [
-            Prop { name: "\u{24}select_append_base", value: a.clone() },
-            Prop { name: "\u{24}select_append_sel", value: b.clone() },
+            Prop { name: "\u{24}select_append_base", value: move a },
+            Prop { name: "\u{24}select_append_sel", value: move b },
         ]
         return .Struct(fields)
     }
-    add_values(a, b)
+    add_values(move a, move b)
 }
 
-pub fn add_values(a: Value, b: Value) -> Value {
+/// `a + b` on concrete values. `unset + x` and `x + unset` yield the
+/// other side (upstream: unset+b = b for strings/lists/bools/ints).
+/// Mismatched concrete types keep Slice's forgiving right-wins rule
+/// (upstream errors; this signature is infallible by design).
+/// Operands are consumed: lists/structs move into the merge instead
+/// of being cloned first.
+pub fn add_values(move a: Value, move b: Value) -> Value {
+    if value_is_unset(a) {
+        return b
+    }
+    if value_is_unset(b) {
+        return a
+    }
     match a {
+        .Bool(x) => {
+            match b {
+                .Bool(y) => .Bool(x || y),
+                _ => b,
+            }
+        },
         .Int(x) => {
             match b {
                 .Int(y) => .Int(x + y),
-                _ => b.clone(),
+                _ => b,
             }
         },
         .Str(x) => {
             match b {
                 .Str(y) => .Str("$x$y"),
-                _ => b.clone(),
+                _ => b,
             }
         },
-        .List(_) => merge_over_value(a.clone(), b.clone()),
-        .Struct(_) => merge_over_value(a.clone(), b.clone()),
-        _ => b.clone(),
+        .List(items) => {
+            match b {
+                .List(over_items) => {
+                    let out: Vec<Value> = []
+                    for it in move items {
+                        out.push(it)
+                    }
+                    for it in move over_items {
+                        out.push(it)
+                    }
+                    .List(out)
+                },
+                _ => .List(items),
+            }
+        },
+        .Struct(fields) => merge_over_value(.Struct(fields), move b),
     }
 }
 
@@ -357,7 +819,7 @@ pub fn add_values(a: Value, b: Value) -> Value {
 pub fn BpParser.read_primary(mut p: BpParser) -> Value fails { Fault } {
     p.skip_trivia()
     let c: u8 = p.peek()
-    if c == '"' {
+    if c == '"' || c == '`' {
         return .Str(p.read_string()?)
     }
     if c == '[' {
@@ -397,35 +859,67 @@ pub fn BpParser.read_primary(mut p: BpParser) -> Value fails { Fault } {
         if word == "false" {
             return .Bool(false)
         }
+        if word == "unset" {
+            return .Str(UNSET_SENTINEL)
+        }
         p.skip_trivia()
-        if p.peek() == '(' {
-            if word != "select" {
-                fail p.fault("unknown function `$word` in property value")
+        if word == "select" {
+            if p.peek() != '(' {
+                fail p.fault("expected `(` after select")
             }
             return p.read_select()?
         }
+        if p.peek() == '(' {
+            fail p.fault("unknown function `$word` in property value")
+        }
         match p.vars.get_cloned(word.clone()) {
-            .Some(v) => return v,
+            .Some(v) => {
+                if !str_list_contains(p.referenced, word) {
+                    p.referenced.push(word.clone())
+                }
+                return v
+            },
             .None => return .Str(word),
         }
     }
     fail p.fault("expected a value")
 }
 
+/// Parses `name = value,` pairs up to (and consuming) the closing
+/// `)` of a new-style module (`type ( ... )`).
+pub fn BpParser.read_props_paren(mut p: BpParser) -> Vec<Prop> fails { Fault } {
+    p.read_props_until(true)?
+}
+
 /// Parses `name: value,` pairs up to (and consuming) the closing `}`.
 pub fn BpParser.read_props(mut p: BpParser) -> Vec<Prop> fails { Fault } {
+    p.read_props_until(false)?
+}
+
+/// Shared property-list reader. `paren` selects the upstream
+/// new-style module syntax: `=` separators and `)` terminator
+/// instead of `:` and `}`. Commas are required between pairs (a
+/// trailing comma is allowed), as upstream requires. Quoted keys
+/// and int/bool keys are accepted beyond upstream's ident-only
+/// names because Slice stores select cases (and its parse cache)
+/// as ordinary structs keyed by rendered pattern text.
+pub fn BpParser.read_props_until(mut p: BpParser, paren: bool) -> Vec<Prop> fails { Fault } {
+    let close: u8 = if paren { ')' } else { '}' }
     let props: Vec<Prop> = []
     loop {
         p.skip_trivia()
-        if p.peek() == '}' {
+        if p.peek() == close {
             p.bump_quiet()
             break
         }
         if p.at_end() {
             fail p.fault("unterminated block")
         }
-        let name: str = if p.peek() == '"' {
+        let name: str = if p.peek() == '"' || p.peek() == '`' {
             p.read_string()?
+        } else if (p.peek() >= '0' && p.peek() <= '9') || (p.peek() == '-' && byte_at(p.src, p.pos + 1) >= '0' && byte_at(p.src, p.pos + 1) <= '9') {
+            // Int select-case pattern (`5: ...`).
+            Value.Int(p.read_int()?).render()
         } else if p.peek() == '(' {
             // Tuple select-case key: (true, default), ("a", true), ...
             p.bump_quiet()
@@ -440,9 +934,16 @@ pub fn BpParser.read_props(mut p: BpParser) -> Vec<Prop> fails { Fault } {
                     fail p.fault("unterminated tuple key in select cases")
                 }
                 let elem: Value = p.read_value()?
-                match elem {
-                    .Str(s) => parts.push(s.clone()),
-                    _ => parts.push(elem.render()),
+                p.skip_trivia()
+                if elem is .Str(s) && s == "any" && p.peek() == '@' {
+                    p.bump_quiet()
+                    let bind: str = p.read_ident()?
+                    parts.push("any @$bind")
+                } else {
+                    match elem {
+                        .Str(s) => parts.push(s.clone()),
+                        _ => parts.push(elem.render()),
+                    }
                 }
                 p.skip_trivia()
                 if p.peek() == ',' {
@@ -461,12 +962,22 @@ pub fn BpParser.read_props(mut p: BpParser) -> Vec<Prop> fails { Fault } {
                 word
             }
         }
-        p.expect(':', "expected `:` after property name")?
+        if paren {
+            p.expect('=', "expected `=` after property name")?
+        } else {
+            p.expect(':', "expected `:` after property name")?
+        }
         let value: Value = p.read_value()?
         props.push(Prop { name: move name, value: move value })
         p.skip_trivia()
         if p.peek() == ',' {
             p.bump_quiet()
+        } else if p.peek() != close {
+            if paren {
+                fail p.fault("expected `,` or `)` in module")
+            } else {
+                fail p.fault("expected `,` or `}` in block")
+            }
         }
     }
     props
@@ -475,6 +986,9 @@ pub fn BpParser.read_props(mut p: BpParser) -> Vec<Prop> fails { Fault } {
 /// Handles a top-level `name = value` / `name += value` assignment
 /// (the cursor is just past the name).
 pub fn BpParser.read_assignment(mut p: BpParser, name: str) fails { Fault } {
+    if name == "default" || name == "unset" {
+        fail p.fault("'default' and 'unset' are reserved keywords, and cannot be used as variable names")
+    }
     p.skip_trivia()
     let append: bool = false
     if p.peek() == '+' {
@@ -487,15 +1001,31 @@ pub fn BpParser.read_assignment(mut p: BpParser, name: str) fails { Fault } {
     p.bump_quiet()
     let value: Value = p.read_value()?
     if append {
-        match p.vars.get_cloned(name.clone()) {
+        if str_list_contains(p.inherited_names, name) {
+            fail p.fault("modified non-local variable `$name` with +=")
+        }
+        match p.vars.get_cloned(name) {
             .Some(old) => {
-                let combined: Value = merge_over_value(old, value)
+                if str_list_contains(p.referenced, name) {
+                    fail p.fault("modified variable `$name` with += after referencing")
+                }
+                let combined: Value = if is_select_value(old) || is_select_value(value) {
+                    add_maybe_select(move old, move value)
+                } else {
+                    add_values(move old, move value)
+                }
                 p.vars.insert(name.clone(), combined)
             },
-            .None => fail p.fault("`+=` on undefined variable `$name`"),
+            .None => fail p.fault("modified non-existent variable `$name` with +="),
         }
     } else {
-        p.vars.insert(name.clone(), value)
+        if str_list_contains(p.inherited_names, name) {
+            fail p.fault("variable `$name` already set in inherited scope")
+        }
+        match p.vars.get_cloned(name) {
+            .Some(_) => fail p.fault("variable `$name` already set, previous assignment at top level"),
+            .None => p.vars.insert(name.clone(), value),
+        }
     }
     p.skip_trivia()
     if p.peek() == ',' {
@@ -517,8 +1047,14 @@ pub fn BpParser.parse_modules(mut p: BpParser) -> Vec<Module> fails { Fault } {
             p.read_assignment(kind.clone())?
             continue
         }
-        p.expect('{', "expected `{` after module type")?
-        let props: Vec<Prop> = p.read_props()?
+        let props: Vec<Prop> = if p.peek() == '(' {
+            // New-style module: `type ( name = value, ... )`.
+            p.bump_quiet()
+            p.read_props_paren()?
+        } else {
+            p.expect('{', "expected `{` after module type")?
+            p.read_props()?
+        }
         let m: Module = Module {
             kind: kind.clone(),
             name: "",
@@ -547,8 +1083,29 @@ pub fn BpParser.parse_modules(mut p: BpParser) -> Vec<Module> fails { Fault } {
 }
 
 /// Parses `src` (the bytes of a `.bp` file at `path`, in directory
-/// `dir`) into modules.
-pub fn parse_bp(src: Vec<u8>, path: str, dir: str) -> Vec<Module> fails { Fault } {
-    let p: BpParser = BpParser.new(src, path.clone(), dir.clone())
+/// `dir`) into modules. `src` is a borrowed view: callers pass a
+/// `Vec<u8>` (auto-borrowed, still owned by the caller afterwards)
+/// or any other byte slice, and the parser copies only the strings
+/// it actually returns — no whole-file clone.
+pub fn parse_bp(src: [u8], path: str, dir: str) -> Vec<Module> fails { Fault } {
+    let p: BpParser = BpParser.new(src, path, dir)
     p.parse_modules()?
+}
+
+/// Parses `src` with `parent_vars` (the top-level variables exported
+/// by ancestor directories) visible as inherited scope, returning
+/// the file's modules plus the scope exported to descendant
+/// directories: inherited variables pass through unchanged together
+/// with every variable this file defines (including `+=` appends to
+/// locally defined variables). Reading an inherited variable is
+/// allowed; assigning to one fails ("already set in inherited
+/// scope") and `+=` on one fails ("modified non-local variable"),
+/// as upstream. Variables defined in this file keep the existing
+/// rules (redefinition errors, no `+=` after a reference). An
+/// identifier that is in no scope still reads as a literal string,
+/// as in `parse_bp` (upstream rejects those; Slice stays forgiving).
+pub fn parse_bp_inherited(src: [u8], path: str, dir: str, parent_vars: Map<str, Value>) -> (Vec<Module>, Map<str, Value>) fails { Fault } {
+    let p: BpParser = BpParser.new_with_inherited(src, path, dir, parent_vars)
+    let modules: Vec<Module> = p.parse_modules()?
+    (move modules, p.vars.clone())
 }

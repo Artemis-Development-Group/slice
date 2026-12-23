@@ -35,6 +35,23 @@ pub struct Config {
     pub emit_all: bool,
     pub verbose: bool,
     pub lenient: bool,
+    pub log_path: str,
+    pub jobs: u64,
+    /// Release flags (`BuildFlags` in a real `soong.variables`):
+    /// flag name -> raw text value ("true"/"false" for bools, the
+    /// string itself otherwise, space-joined for lists). These feed
+    /// the fingerprint via `canonical`, so a flag flip regenerates.
+    pub build_flags: Map<str, str>,
+    /// `BuildFlagTypes`: flag name -> "string" | "bool" |
+    /// "unspecified" | "obsolete" (empty when the file omits types).
+    /// Graph-side `release_flag(...)` select evaluation reads these
+    /// two maps through `Config.build_flag*` below.
+    pub build_flag_types: Map<str, str>,
+    /// True when `--out`/`--target-arch` were given on the CLI (even
+    /// with the default value): env and BoardConfig must not then
+    /// override them via their default-value sentinels.
+    pub out_explicit: bool,
+    pub target_arch_explicit: bool,
 }
 
 /// `host_os`/`host_arch` come from the running machine; everything
@@ -68,7 +85,24 @@ pub fn Config.defaults(top: str, host_os: str, host_arch: str) -> Config {
         emit_all: false,
         verbose: false,
         lenient: false,
+        log_path: "",
+        jobs: 0u64,
+        build_flags: Map.new<str, str>(),
+        build_flag_types: Map.new<str, str>(),
+        out_explicit: false,
+        target_arch_explicit: false,
     }
+}
+
+/// The configured target device (`target_device` product variable,
+/// set from `DeviceName`/`ProductDevice` in soong.variables or a
+/// `TARGET_DEVICE` BoardConfig assignment), or "" when unset.
+pub fn Config.target_device(c: Config) -> str {
+    let out: str = match product_var_str(c, "target_device") {
+        .Some(s) => s,
+        .None => "",
+    }
+    out
 }
 
 /// The (OS, arch) variants modules expand to: one per device arch,
@@ -191,20 +225,406 @@ pub fn Config.soong_value(c: Config, ns: str, var: str) -> str {
 }
 
 pub fn Config.soong_on(c: Config, ns: str, var: str) -> bool {
-    let v: str = c.soong_value(ns.clone(), var.clone())
+    let v: str = c.soong_value(ns, var)
     v.len() > 0 && v != "false"
 }
 
-/// Folds a parsed JSON config object into `c`. Unknown keys are
-/// ignored (forward compatibility with `soong.variables`).
+/// The raw text of a release flag (`BuildFlags`), or "" when unset.
+/// This is the read API for graph-side `release_flag(...)` select
+/// evaluation; see also `build_flag_bool` and `build_flag_type`.
+pub fn Config.build_flag(c: Config, name: str) -> str {
+    let out: str = match c.build_flags.get_view_str(name) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+    out
+}
+
+/// True when the release flag's text is exactly "true"
+/// (`ProductVariables.GetBuildFlagBool` in Soong).
+pub fn Config.build_flag_bool(c: Config, name: str) -> bool {
+    c.build_flag(name) == "true"
+}
+
+/// The declared type of a release flag (`BuildFlagTypes`):
+/// "string" | "bool" | "unspecified" | "obsolete", or "" when the
+/// config file does not declare one.
+pub fn Config.build_flag_type(c: Config, name: str) -> str {
+    let out: str = match c.build_flag_types.get_view_str(name) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+    out
+}
+
+/// Folds a parsed JSON config object into `c`. Accepts both the
+/// Slice-private lowercase keys (`target_arch`, ...) and the real
+/// `soong.variables` shape written by kati/Soong: PascalCase
+/// `ProductVariables` fields (stored as snake_case product
+/// variables, with core fields mapped onto `Config`), the nested
+/// `VendorVars`/`VendorVarTypes` maps (folded into
+/// `soong_config.<ns>.<var>` product variables with Go's typing:
+/// ""/string -> Str, "bool" -> Bool, "int" -> Int, "string_list" ->
+/// List of Str split on spaces), and `BuildFlags`/`BuildFlagTypes`
+/// (release flags, kept as raw text in `build_flags`).
+/// Other unknown lowercase keys are ignored.
 pub fn Config.apply_json(mut c: Config, v: Value) {
     match v {
         .Struct(fields) => {
+            let vtypes: Vec<Prop> = []
+            for f in fields {
+                if f.name == "VendorVarTypes" {
+                    match f.value {
+                        .Struct(ns) => {
+                            vtypes = ns.clone()
+                        },
+                        _ => (),
+                    }
+                }
+            }
             for f in fields {
                 apply_one(mut c, f)
             }
+            for f in fields {
+                if f.name == "VendorVars" {
+                    apply_vendor_vars(mut c, f.value, vtypes)
+                }
+            }
         },
         _ => (),
+    }
+}
+
+/// Sets (or replaces, preserving order) a product variable.
+priv fn set_product_var(mut c: Config, name: str, move value: Value) {
+    let i: u64 = 0
+    while i < c.product_variables.len() {
+        if c.product_variables[i].name == name {
+            c.product_variables[i].value = move value
+            return
+        }
+        i += 1
+    }
+    c.product_variables.push(Prop { name: name.clone(), value: move value })
+}
+
+priv fn product_var_present(c: Config, name: str) -> bool {
+    for p in c.product_variables {
+        if p.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The text form of a JSON value for flag/vendor storage: strings
+/// as-is, bools as "true"/"false", ints decimal, lists space-joined
+/// (the encoding Soong uses for string_list values). Structs have
+/// no text form and are skipped.
+priv fn value_text(v: Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Bool(b) => {
+            if b {
+                .Some("true")
+            } else {
+                .Some("false")
+            }
+        },
+        .Int(n) => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_i64(n)
+            .Some(bytes_to_str(b))
+        },
+        .List(items) => {
+            let parts: Vec<str> = []
+            let has_space: bool = false
+            for item in items {
+                match value_text(item) {
+                    .Some(t) => {
+                        if t.contains(" ") {
+                            has_space = true
+                        }
+                        parts.push(t)
+                    },
+                    .None => (),
+                }
+            }
+            if has_space {
+                // Space-joining is ambiguous here (["a b","c"] and
+                // ["a","b c"] both give "a b c"), which would let
+                // distinct flag values collide in the fingerprint.
+                // Length-prefix each element instead; lists without
+                // spaces keep the space-joined form Soong uses (and
+                // `vendor_value` re-splits for string_list).
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                for p in parts {
+                    b.push_u64(p.len())
+                    b.push_byte(':')
+                    b.push_str(p)
+                    b.push_byte('\n')
+                }
+                .Some(bytes_to_str(b))
+            } else {
+                .Some(join_strs(parts, " "))
+            }
+        },
+        .Struct(_) => .None,
+    }
+}
+
+/// Parses a decimal (with optional `-`) or `0x` hex integer from
+/// vendor-var text. Length-capped so accumulation cannot overflow.
+priv fn parse_int_loose(text: str) -> Option<i64> {
+    let t: str = text.trim()
+    if t.len() == 0 {
+        return .None
+    }
+    let neg: bool = t.byte(0) == '-'
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= t.len() {
+        return .None
+    }
+    let hex: bool = t.len() > start + 2u64 && t.byte(start) == '0' && (t.byte(start + 1u64) == 'x' || t.byte(start + 1u64) == 'X')
+    let digits_from: u64 = if hex { start + 2u64 } else { start }
+    let ndigits: u64 = t.len() - digits_from
+    if ndigits == 0u64 || ndigits > 18u64 || (hex && ndigits > 15u64) {
+        return .None
+    }
+    let mag: u64 = 0
+    let i: u64 = digits_from
+    while i < t.len() {
+        let ch: u8 = t.byte(i)
+        let d: u64 = if hex {
+            if ch >= '0' && ch <= '9' {
+                (ch - '0').to_u64()
+            } else if ch >= 'a' && ch <= 'f' {
+                (ch - 'a').to_u64() + 10u64
+            } else if ch >= 'A' && ch <= 'F' {
+                (ch - 'A').to_u64() + 10u64
+            } else {
+                return .None
+            }
+        } else if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u64()
+        } else {
+            return .None
+        }
+        mag = mag * (if hex { 16u64 } else { 10u64 }) + d
+        i += 1
+    }
+    if neg {
+        if mag == 0u64 {
+            .Some(0i64)
+        } else {
+            .Some(-(mag.to_i64()))
+        }
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+/// Go's soong_config typing for a VendorVars value (module.go's
+/// `soong_config_variable` case): the declared type decides.
+priv fn vendor_value(text: str, ty: str) -> Value {
+    if ty == "bool" {
+        return .Bool(text == "true")
+    }
+    if ty == "int" {
+        match parse_int_loose(text) {
+            .Some(n) => return .Int(n),
+            .None => return .Str(text.clone()),
+        }
+    }
+    if ty == "string_list" {
+        let items: Vec<Value> = []
+        let word: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i <= text.len() {
+            if i == text.len() || text.byte(i) == ' ' {
+                if word.len() > 0 {
+                    items.push(.Str(bytes_to_str(word)))
+                    word = std.bytes.Bytes.new()
+                }
+            } else {
+                word.push_byte(text.byte(i))
+            }
+            i += 1
+        }
+        return .List(items)
+    }
+    .Str(text.clone())
+}
+
+priv fn vendor_type(types: Vec<Prop>, ns: str, var: str) -> str {
+    for t in types {
+        if t.name == ns {
+            match t.value {
+                .Struct(vars) => {
+                    for v in vars {
+                        if v.name == var {
+                            match v.value {
+                                .Str(s) => return s.clone(),
+                                _ => return "",
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    ""
+}
+
+priv fn apply_vendor_vars(mut c: Config, v: Value, types: Vec<Prop>) {
+    match v {
+        .Struct(nss) => {
+            for nsf in nss {
+                match nsf.value {
+                    .Struct(vars) => {
+                        for vf in vars {
+                            let ty: str = vendor_type(types, nsf.name, vf.name)
+                            let key: str = "soong_config.${nsf.name}.${vf.name}"
+                            if ty == "string_list" {
+                                match vf.value {
+                                    .List(items) => {
+                                        // Keep element boundaries: routing
+                                        // through value_text would space-join
+                                        // (then re-split) and lose elements
+                                        // containing spaces.
+                                        let strs: Vec<Value> = []
+                                        for item in items {
+                                            match item {
+                                                .Str(s) => strs.push(.Str(s.clone())),
+                                                other => {
+                                                    match value_text(other) {
+                                                        .Some(t) => strs.push(.Str(t)),
+                                                        .None => (),
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        set_product_var(mut c, key, .List(strs))
+                                    },
+                                    _ => {
+                                        match value_text(vf.value) {
+                                            .Some(t) => set_product_var(mut c, key, vendor_value(t, ty)),
+                                            .None => (),
+                                        }
+                                    },
+                                }
+                            } else {
+                                match value_text(vf.value) {
+                                    .Some(t) => set_product_var(mut c, key, vendor_value(t, ty)),
+                                    .None => (),
+                                }
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn apply_build_flags(mut c: Config, v: Value, types: bool) {
+    match v {
+        .Struct(fields) => {
+            for f in fields {
+                match value_text(f.value) {
+                    .Some(t) => {
+                        if types {
+                            c.build_flag_types.insert(f.name.clone(), t)
+                        } else {
+                            c.build_flags.insert(f.name.clone(), t)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// True for PascalCase keys (real soong.variables field names).
+priv fn is_pascal_key(key: str) -> bool {
+    key.len() > 0 && key.byte(0) >= 'A' && key.byte(0) <= 'Z'
+}
+
+/// CamelCase field name -> snake_case product-variable name
+/// (`PlatformSdkVersion` -> `platform_sdk_version`,
+/// `AAPTConfig` -> `aapt_config`).
+priv fn lower_key(key: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n: u64 = key.len()
+    while i < n {
+        let ch: u8 = key.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            let prev_lower: bool = i > 0u64 && ((key.byte(i - 1u64) >= 'a' && key.byte(i - 1u64) <= 'z') || (key.byte(i - 1u64) >= '0' && key.byte(i - 1u64) <= '9'))
+            let prev_upper: bool = i > 0u64 && key.byte(i - 1u64) >= 'A' && key.byte(i - 1u64) <= 'Z'
+            let next_lower: bool = i + 1u64 < n && key.byte(i + 1u64) >= 'a' && key.byte(i + 1u64) <= 'z'
+            if i > 0u64 && (prev_lower || (prev_upper && next_lower)) {
+                b.push_byte('_')
+            }
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+        i += 1
+    }
+    bytes_to_str(b)
+}
+
+priv fn arch_list_contains(c: Config, arch: str) -> bool {
+    for a in c.device_arches {
+        if a == arch {
+            return true
+        }
+    }
+    false
+}
+
+/// One real-soong.variables PascalCase field. Core fields map onto
+/// `Config`; everything else becomes a snake_case product variable
+/// with its JSON type preserved, mirroring Soong's
+/// `proptools.PropertyNameForField` naming for `product_variables{}`.
+priv fn apply_pascal(mut c: Config, f: Prop) {
+    let key: str = f.name.clone()
+    if key == "DeviceArch" || key == "TargetArch" {
+        let v: str = f.value.str_or(c.target_arch)
+        if v.len() > 0 {
+            c.target_arch = v.clone()
+            c.device_arches = [v]
+        }
+    } else if key == "DeviceSecondaryArch" {
+        let v2: str = f.value.str_or("")
+        if v2.len() > 0 && !arch_list_contains(c, v2) {
+            c.device_arches.push(v2)
+        }
+    } else if key == "HostArch" {
+        c.host_arch = f.value.str_or(c.host_arch)
+    } else if key == "TargetOS" || key == "TargetOs" {
+        c.target_os = f.value.str_or(c.target_os)
+    } else if key == "PlatformVersion" {
+        match value_text(f.value) {
+            .Some(t) => set_product_var(mut c, "platform_version_name", .Str(t)),
+            .None => (),
+        }
+    } else {
+        match f.value {
+            .Struct(_) => (),
+            other => {
+                set_product_var(mut c, lower_key(key.clone()), other.clone())
+                if (key == "DeviceName" || key == "ProductDevice") && other is .Str(_) {
+                    set_product_var(mut c, "target_device", other.clone())
+                }
+            },
+        }
     }
 }
 
@@ -215,7 +635,11 @@ priv fn apply_one(mut c: Config, f: Prop) {
     } else if key == "out_dir" {
         c.out_dir = f.value.str_or(c.out_dir)
     } else if key == "target_arch" {
-        c.target_arch = f.value.str_or(c.target_arch)
+        let v: str = f.value.str_or(c.target_arch)
+        c.target_arch = v.clone()
+        if v.len() > 0u64 {
+            c.device_arches = [v]
+        }
     } else if key == "target_os" {
         c.target_os = f.value.str_or(c.target_os)
     } else if key == "host_arch" {
@@ -238,6 +662,24 @@ priv fn apply_one(mut c: Config, f: Prop) {
         c.python3 = f.value.str_or(c.python3)
     } else if key == "ninja" {
         c.ninja = f.value.str_or(c.ninja)
+    } else if key == "jobs" {
+        // JSON jobs (int or numeric string); 0/malformed keeps the
+        // current value. CLI -j (apply_opts) still wins over this,
+        // and SLICE_JOBS only fills a zero (apply_env).
+        match f.value {
+            .Int(n) => {
+                if n > 0i64 {
+                    c.jobs = n.to_u64()
+                }
+            },
+            .Str(s) => {
+                let jv: u64 = parse_u64_or(s, 0u64)
+                if jv > 0u64 {
+                    c.jobs = jv
+                }
+            },
+            _ => (),
+        }
     } else if key == "android_sysroot" {
         c.android_sysroot = f.value.str_or(c.android_sysroot)
     } else if key == "android_cc" {
@@ -256,59 +698,190 @@ priv fn apply_one(mut c: Config, f: Prop) {
             },
             _ => (),
         }
+    } else if key == "BuildFlags" {
+        apply_build_flags(mut c, f.value, false)
+    } else if key == "BuildFlagTypes" {
+        apply_build_flags(mut c, f.value, true)
+    } else if key == "VendorVars" || key == "VendorVarTypes" {
+        // Folded in by apply_json (needs the types pass first).
+        ()
+    } else if is_pascal_key(key) {
+        apply_pascal(mut c, f)
     }
 }
 
-/// Stable text form used for the generation fingerprint.
-pub fn Config.canonical(c: Config) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str(c.top)
-    b.push_str("\n")
-    b.push_str(c.out_dir)
-    b.push_str("\n")
-    b.push_str(c.product)
-    b.push_str("\n")
-    b.push_str(c.target_os)
-    b.push_str("\n")
-    b.push_str(c.target_arch)
-    b.push_str("\n")
-    b.push_str(c.host_os)
-    b.push_str("\n")
-    b.push_str(c.host_arch)
-    b.push_str("\n")
-    b.push_str(join_strs(c.device_arches.clone(), ","))
-    b.push_str("\n")
+/// Seeds product variables from the simple assignments of a
+/// BoardConfig.mk-style makefile. Only literal `NAME :=`/`=`/`?=`/
+/// `+=` lines are read; values containing `$(...)` expansion or
+/// backticks, includes and conditionals are skipped (the native
+/// mk evaluator / kati own those). Each stored variable lands in
+/// `product_variables` under its lowercased name, so it feeds the
+/// fingerprint and `product_variables{}` evaluation; `TARGET_ARCH`
+/// additionally seeds the target arch when it is still the default.
+pub fn Config.apply_board_config_text(mut c: Config, text: str) {
+    for raw_line in text.split("\n") {
+        let mut_line: str = raw_line.trim()
+        match find_str_from(mut_line, "#", 0u64) {
+            .Some(at) => {
+                mut_line = mut_line[0..at].trim()
+            },
+            .None => (),
+        }
+        if mut_line.len() == 0 {
+            continue
+        }
+        let d: [u8] = mut_line
+        let n: u64 = d.len()
+        let i: u64 = 0
+        while i < n && ((d[i] >= 'A' && d[i] <= 'Z') || (d[i] >= 'a' && d[i] <= 'z') || (d[i] >= '0' && d[i] <= '9') || d[i] == '_') {
+            i += 1
+        }
+        if i == 0 {
+            continue
+        }
+        let name: str = mut_line[0..i].clone()
+        let j: u64 = i
+        while j < n && d[j] == ' ' {
+            j += 1
+        }
+        let op: u64 = 0
+        if j + 1u64 < n && d[j] == ':' && d[j + 1u64] == '=' {
+            op = 1
+            j += 2u64
+        } else if j + 1u64 < n && d[j] == '?' && d[j + 1u64] == '=' {
+            op = 2
+            j += 2u64
+        } else if j + 1u64 < n && d[j] == '+' && d[j + 1u64] == '=' {
+            op = 3
+            j += 2u64
+        } else if j < n && d[j] == '=' {
+            op = 4
+            j += 1u64
+        }
+        if op == 0 {
+            continue
+        }
+        let value: str = mut_line[j..n].trim()
+        if value.len() == 0 {
+            continue
+        }
+        let vb: [u8] = value
+        let vi: u64 = 0
+        let skip: bool = false
+        while vi < vb.len() {
+            if vb[vi] == '\u{24}' && vi + 1u64 < vb.len() && vb[vi + 1u64] == '(' {
+                skip = true
+            }
+            if vb[vi] == '`' {
+                skip = true
+            }
+            vi += 1
+        }
+        if skip {
+            continue
+        }
+        if name == "TARGET_ARCH" && op != 3u64 && !c.target_arch_explicit && c.target_arch == "arm64" && c.device_arches.len() == 1u64 && c.device_arches[0] == "arm64" {
+            c.target_arch = value.clone()
+            c.device_arches = [value.clone()]
+        }
+        let lname: str = lower_key(name)
+        if op == 2u64 {
+            if !product_var_present(c, lname) {
+                set_product_var(mut c, lname, .Str(value.clone()))
+            }
+        } else if op == 3u64 {
+            match product_var_str(c, lname.clone()) {
+                .Some(old) => {
+                    value = "$old $value"
+                    set_product_var(mut c, lname, .Str(value.clone()))
+                },
+                .None => set_product_var(mut c, lname, .Str(value.clone())),
+            }
+        } else {
+            set_product_var(mut c, lname, .Str(value.clone()))
+        }
+    }
+}
+
+priv fn product_var_str(c: Config, name: str) -> Option<str> {
     for p in c.product_variables {
-        b.push_str(p.name)
-        b.push_str("=")
-        b.push_str(p.value.render())
-        b.push_str("\n")
+        if p.name == name {
+            match p.value {
+                .Str(s) => return .Some(s.clone()),
+                _ => return .None,
+            }
+        }
     }
-    b.push_str(c.cc)
-    b.push_str("\n")
-    b.push_str(c.cxx)
-    b.push_str("\n")
-    b.push_str(c.ar)
-    b.push_str("\n")
-    b.push_str(c.javac)
-    b.push_str("\n")
-    b.push_str(c.jar)
-    b.push_str("\n")
-    b.push_str(c.rustc)
-    b.push_str("\n")
-    b.push_str(c.python3)
-    b.push_str("\n")
-    b.push_str(c.kati_mode)
-    b.push_str("\n")
+    .None
+}
+
+priv fn sorted_map_keys(m: Map<str, str>) -> Vec<str> {
+    let ks: Vec<str> = []
+    for k in m.keys_view() {
+        ks.push(k.clone())
+    }
+    ks.sort()
+    ks
+}
+
+priv fn canon_field(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64(s.len())
+    b.push_byte(':')
+    b.push_str(s)
+    b.push_byte('\n')
+}
+
+/// Stable text form used for the generation fingerprint. Every
+/// component is length-prefixed so values containing newlines or
+/// separators cannot collide with neighbouring fields.
+pub fn Config.canonical(c: Config) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    canon_field(mut b, c.top)
+    canon_field(mut b, c.out_dir)
+    canon_field(mut b, c.product)
+    canon_field(mut b, c.target_os)
+    canon_field(mut b, c.target_arch)
+    canon_field(mut b, c.host_os)
+    canon_field(mut b, c.host_arch)
+    canon_field(mut b, join_strs(c.device_arches, ","))
+    for p in c.product_variables {
+        canon_field(mut b, p.name)
+        canon_field(mut b, p.value.render())
+    }
+    canon_field(mut b, c.cc)
+    canon_field(mut b, c.cxx)
+    canon_field(mut b, c.ar)
+    canon_field(mut b, c.javac)
+    canon_field(mut b, c.jar)
+    canon_field(mut b, c.rustc)
+    canon_field(mut b, c.python3)
+    canon_field(mut b, c.kati_mode)
     if c.lenient {
-        b.push_str("lenient")
+        canon_field(mut b, "lenient")
     }
-    b.push_str("\n")
-    b.push_str(c.android_sysroot)
-    b.push_str("\n")
-    b.push_str(c.android_cc)
-    b.push_str("\n")
-    b.push_str(c.android_cxx)
+    canon_field(mut b, c.android_sysroot)
+    canon_field(mut b, c.android_cc)
+    canon_field(mut b, c.android_cxx)
+    if c.build_flags.len() > 0u64 {
+        canon_field(mut b, "flags")
+        for k in sorted_map_keys(c.build_flags) {
+            canon_field(mut b, k)
+            match c.build_flags.get_view_str(k) {
+                .Some(v) => canon_field(mut b, v),
+                .None => canon_field(mut b, ""),
+            }
+        }
+    }
+    if c.build_flag_types.len() > 0u64 {
+        canon_field(mut b, "flagtypes")
+        for k2 in sorted_map_keys(c.build_flag_types) {
+            canon_field(mut b, k2)
+            match c.build_flag_types.get_view_str(k2) {
+                .Some(v2) => canon_field(mut b, v2),
+                .None => canon_field(mut b, ""),
+            }
+        }
+    }
     bytes_to_str(b)
 }
 
@@ -318,4 +891,36 @@ pub fn Config.out_path(c: Config, rel: str) -> str from {} {
 
 pub fn Config.slice_dir(c: Config) -> str from {} {
     std.path.join(c.out_dir, "slice")
+}
+
+test "value_text length-prefixes space-containing list elements" {
+    let a: Vec<Value> = [.Str("a b"), .Str("c")]
+    let b: Vec<Value> = [.Str("a"), .Str("b c")]
+    let ta: str = match value_text(.List(a)) {
+        .Some(t) => t,
+        .None => "",
+    }
+    let tb: str = match value_text(.List(b)) {
+        .Some(t) => t,
+        .None => "",
+    }
+    assert ta != tb
+    assert ta == "3:a b\n1:c\n"
+    let plain: Vec<Value> = [.Str("a"), .Str("b")]
+    let tp: str = match value_text(.List(plain)) {
+        .Some(t) => t,
+        .None => "",
+    }
+    assert tp == "a b"
+}
+
+test "board config TARGET_ARCH does not override explicit arch" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    c.target_arch_explicit = true
+    c.apply_board_config_text("TARGET_ARCH := arm\n")
+    assert c.target_arch == "arm64"
+    let c2: Config = Config.defaults(".", "linux", "x86_64")
+    c2.apply_board_config_text("TARGET_ARCH := arm\nTARGET_DEVICE := dev1\n")
+    assert c2.target_arch == "arm"
+    assert c2.target_device() == "dev1"
 }

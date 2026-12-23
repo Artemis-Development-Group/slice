@@ -50,95 +50,209 @@ pub fn Module.named(kind: str, name: str, dir: str) -> Module {
     }
 }
 
+/// Index of the first property named `key` (property lists are short;
+/// a linear scan beats building a map per module).
+priv fn prop_index(m: Module, key: str) -> Option<u64> {
+    let i: u64 = 0
+    let n: u64 = m.props.len()
+    while i < n {
+        if m.props[i].name == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
 /// The string at `key`, or `fallback` when absent or not a string.
 pub fn Module.str_prop(m: Module, key: str, fallback: str) -> str from {} {
-    for p in m.props {
-        if p.name == key {
-            if p.value is .Str(s) {
-                return s.clone()
-            }
-            return fallback.clone()
-        }
+    match prop_index(m, key) {
+        .Some(i) => match m.props[i].value {
+            .Str(s) => s.clone(),
+            _ => fallback.clone(),
+        },
+        .None => fallback.clone(),
     }
-    fallback.clone()
+}
+
+/// The string at `key` borrowed from the module, or `""` when absent
+/// or not a string. No allocation; prefer this over `str_prop` when the
+/// caller only reads the value.
+pub fn Module.str_view(m: Module, key: str) -> view str from { m } {
+    match prop_index(m, key) {
+        .Some(i) => match m.props[i].value {
+            .Str(s) => s,
+            _ => "",
+        },
+        .None => "",
+    }
 }
 
 /// The strings of the list at `key` (non-string items are skipped).
 pub fn Module.list_prop(m: Module, key: str) -> Vec<str> from {} {
     let out: Vec<str> = []
-    for p in m.props {
-        if p.name == key {
-            if p.value is .List(items) {
+    match prop_index(m, key) {
+        .Some(i) => match m.props[i].value {
+            .List(items) => {
+                let acc: Vec<str> = Vec.with_capacity(items.len())
                 for item in items {
                     if item is .Str(s) {
-                        out.push(s.clone())
+                        acc.push(s.clone())
                     }
                 }
-            }
-            return out
-        }
+                acc
+            },
+            // A lone string (`srcs: "a.c"`) is a one-element list.
+            .Str(s) => [s.clone()],
+            _ => out,
+        },
+        .None => out,
     }
-    out
+}
+
+/// Alias for `str_view` (the `*_view` naming used elsewhere).
+pub fn Module.str_prop_view(m: Module, key: str) -> view str from { m } {
+    m.str_view(key)
+}
+
+/// Calls `f` on each string in the list at `key` (borrowed, no clones),
+/// for callers that only inspect the elements.
+pub fn Module.for_each_str(m: Module, key: str, f: |str| -> ()) {
+    match prop_index(m, key) {
+        .Some(i) => match m.props[i].value {
+            .List(items) => {
+                for item in items {
+                    if item is .Str(s) {
+                        f(s)
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+}
+
+/// True when the list at `key` contains `needle`, without cloning the
+/// list into a fresh `Vec<str>` the way `list_prop(...).contains(..)` does.
+pub fn Module.list_contains(m: Module, key: str, needle: str) -> bool {
+    match prop_index(m, key) {
+        .Some(i) => match m.props[i].value {
+            .List(items) => {
+                for item in items {
+                    if item is .Str(s) && s == needle {
+                        return true
+                    }
+                }
+                false
+            },
+            _ => false,
+        },
+        .None => false,
+    }
 }
 
 pub fn Module.bool_prop(m: Module, key: str, fallback: bool) -> bool {
-    for p in m.props {
-        if p.name == key {
-            if p.value is .Bool(b) {
-                return b
-            }
-            return fallback
-        }
+    match prop_index(m, key) {
+        .Some(i) => match m.props[i].value {
+            .Bool(b) => b,
+            _ => fallback,
+        },
+        .None => fallback,
     }
-    fallback
 }
 
 pub fn Module.has_prop(m: Module, key: str) -> bool {
-    for p in m.props {
-        if p.name == key {
-            return true
-        }
-    }
-    false
+    prop_index(m, key).is_some()
 }
 
 /// The nested struct at `key`, if any, as its property list.
 pub fn Module.struct_prop(m: Module, key: str) -> Vec<Prop> from {} {
-    let out: Vec<Prop> = []
-    for p in m.props {
-        if p.name == key {
-            if p.value is .Struct(fields) {
-                return fields.clone()
-            }
-            return out
+    match prop_index(m, key) {
+        .Some(i) => match m.props[i].value {
+            .Struct(fields) => fields.clone(),
+            _ => [],
+        },
+        .None => [],
+    }
+}
+
+/// Sets (or replaces) the property `key`, preserving property order.
+/// The replacement writes the slot in place: one clone of `value`,
+/// no new `Prop`, no `Vec.replace` round-trip.
+/// Drops same-name props after index `keep` (shadow duplicates left
+/// by merges/conditionals), scanning backwards so removals do not
+/// disturb indices still to visit.
+priv fn drop_later_dup_props(mut m: Module, key: str, keep: u64) {
+    let j: u64 = m.props.len()
+    while j > keep + 1u64 {
+        j -= 1u64
+        if m.props[j].name == key {
+            let _gone: Option<Prop> = std.Vec.try_remove(mut m.props, j)
         }
+    }
+}
+
+pub fn Module.set_prop(mut m: Module, key: str, value: Value) {
+    match prop_index(m, key) {
+        .Some(i) => {
+            m.props[i].value = value.clone()
+            drop_later_dup_props(mut m, key, i)
+        },
+        .None => {
+            m.props.push(Prop { name: key.clone(), value: value.clone() })
+        },
+    }
+}
+
+/// Like `set_prop`, but takes ownership of `value` instead of cloning
+/// it. The existing property name is kept; `key` is still cloned on insert.
+pub fn Module.set_prop_owned(mut m: Module, key: str, move value: Value) {
+    match prop_index(m, key) {
+        .Some(i) => {
+            m.props[i].value = move value
+            drop_later_dup_props(mut m, key, i)
+        },
+        .None => {
+            m.props.push(Prop { name: key.clone(), value: move value })
+        },
+    }
+}
+
+/// Removes and returns the property `key` if present (empty string
+/// otherwise). All duplicates are removed; the first removed value
+/// is the return value and later duplicates are discarded, so no
+/// shadow duplicate lingers for a later reader to trip over.
+pub fn Module.take_prop(mut m: Module, key: str) -> Value {
+    let out: Value = .Str("")
+    let taken: bool = false
+    let i: u64 = 0
+    while i < m.props.len() {
+        if m.props[i].name == key {
+            let old: Prop = std.Vec.remove(mut m.props, i) ?? Prop { name: "", value: .Str("") }
+            if !taken {
+                out = move old.value
+                taken = true
+            }
+            // Removal shifts the next prop into slot `i`; do not advance.
+            continue
+        }
+        i += 1
     }
     out
 }
 
-/// Sets (or replaces) the property `key`, preserving property order.
-pub fn Module.set_prop(mut m: Module, key: str, value: Value) {
-    let i: u64 = 0
-    while i < m.props.len() {
-        if m.props[i].name == key {
-            prop_replace_at(mut m.props, i, Prop { name: key.clone(), value: value.clone() })
-            return
-        }
-        i += 1
-    }
-    m.props.push(Prop { name: key.clone(), value: value.clone() })
-}
-
-/// Removes `key` if present.
+/// Removes `key` if present. Removes matching slots in place (usually
+/// zero or one); previously this deep-cloned every property first.
 pub fn Module.drop_prop(mut m: Module, key: str) {
-    let kept: Vec<Prop> = []
-    let old_props: Vec<Prop> = m.props.clone()
-    for p in move old_props {
-        if p.name != key {
-            kept.push(Prop { name: move p.name, value: move p.value })
+    loop {
+        match prop_index(m, key) {
+            .Some(i) => {
+                let _gone: Option<Prop> = std.Vec.try_remove(mut m.props, i)
+            },
+            .None => break,
         }
     }
-    m.props = move kept
 }
 
 pub fn Value.str_or(v: Value, fallback: str) -> str from {} {
@@ -148,20 +262,29 @@ pub fn Value.str_or(v: Value, fallback: str) -> str from {} {
     }
 }
 
+/// The string inside a `.Str` value borrowed from `v`, or `""`.
+pub fn Value.view_str(v: Value) -> view str from { v } {
+    match v {
+        .Str(s) => s,
+        _ => "",
+    }
+}
+
 /// The strings inside a list value (empty for other shapes).
 pub fn Value.strings(v: Value) -> Vec<str> from {} {
     let out: Vec<str> = []
     match v {
         .List(items) => {
+            let acc: Vec<str> = Vec.with_capacity(items.len())
             for item in items {
                 if item is .Str(s) {
-                    out.push(s.clone())
+                    acc.push(s.clone())
                 }
             }
+            acc
         },
-        _ => (),
+        _ => out,
     }
-    out
 }
 
 pub fn Value.is_empty_list(v: Value) -> bool {
@@ -171,34 +294,118 @@ pub fn Value.is_empty_list(v: Value) -> bool {
     }
 }
 
+/// Upper bound on the rendered length of `v`, used to size the output
+/// buffer once instead of regrowing it while rendering.
+priv fn rendered_len(v: Value) -> u64 {
+    match v {
+        .Str(s) => {
+            let d: [u8] = s
+            let extra: u64 = 0
+            let i: u64 = 0
+            while i < d.len() {
+                let c: u8 = d[i]
+                if c < 0x20u8 && c != '\n' && c != '\t' && c != '\r' {
+                    // Rendered as `\u00XX` (6 bytes instead of 1).
+                    extra += 5u64
+                } else if c == '"' || c == '\\' || c == '\n' || c == '\t' || c == '\r' {
+                    extra += 1
+                }
+                i += 1
+            }
+            d.len() + 2u64 + extra
+        },
+        .Bool(t) => {
+            if t { 4u64 } else { 5u64 }
+        },
+        .Int(_) => 20u64,
+        .List(items) => {
+            let total: u64 = 2u64
+            for item in items {
+                total += rendered_len(item) + 2u64
+            }
+            total
+        },
+        .Struct(fields) => {
+            let total: u64 = 2u64
+            for f in fields {
+                total += 2u64 * f.name.len() + 6u64 + rendered_len(f.value)
+            }
+            total
+        },
+    }
+}
+
 /// Renders a value back to Blueprint syntax. The parse cache stores
 /// modules in this form, so rendering must round-trip through the
-/// parser in `bp.blood`.
+/// parser in `bp.blood`. The output buffer is pre-sized and moved
+/// into the result string (rendered text is ASCII-safe UTF-8 by
+/// construction), so no second copy is made.
 pub fn Value.render(v: Value) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rendered_len(v))
     Value.write_rendered(v, mut b)
-    bytes_to_str(b)
+    b.into_str_lossy()
+}
+
+/// Appends `s` as a quoted, escaped string literal (no allocation:
+/// plain runs are copied in bulk, only escape bytes are special-cased).
+priv fn hex_digit_byte(n: u64) -> u8 {
+    if n < 10u64 {
+        ('0' + n.to_u8())
+    } else {
+        ('a' + (n - 10u64).to_u8())
+    }
+}
+
+priv fn write_quoted_str(s: str, mut b: std.bytes.Bytes) {
+    let d: [u8] = s
+    b.push_byte('"')
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let c: u8 = d[i]
+        // Other control bytes render as `\u00XX` (the parser's
+        // `read_string` supports 4-hex `\u` escapes), keeping the
+        // cache/canonical form text-clean instead of embedding raw
+        // control bytes.
+        if c < 0x20u8 && c != '\n' && c != '\t' && c != '\r' {
+            if start < i {
+                b.push_bytes(d[start..i])
+            }
+            b.push_str("\\u00")
+            b.push_byte(hex_digit_byte((c / 16u8).to_u64()))
+            b.push_byte(hex_digit_byte((c % 16u8).to_u64()))
+            i += 1
+            start = i
+            continue
+        }
+        let esc: str = match d[i] {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\t' => "\\t",
+            '\r' => "\\r",
+            _ => "",
+        }
+        if esc.len() > 0u64 {
+            if start < i {
+                b.push_bytes(d[start..i])
+            }
+            b.push_str(esc)
+            i += 1
+            start = i
+            continue
+        }
+        i += 1
+    }
+    if start < d.len() {
+        b.push_bytes(d[start..d.len()])
+    }
+    b.push_byte('"')
 }
 
 priv fn Value.write_rendered(v: Value, mut b: std.bytes.Bytes) {
     match v {
-        .Str(s) => {
-            b.push_byte('"')
-            let i: u64 = 0
-            while i < s.len() {
-                let c: u8 = s.byte(i)
-                match c {
-                    '"' => b.push_str("\\\""),
-                    '\\' => b.push_str("\\\\"),
-                    '\n' => b.push_str("\\n"),
-                    '\t' => b.push_str("\\t"),
-                    '\r' => b.push_str("\\r"),
-                    _ => b.push_byte(c),
-                }
-                i += 1
-            }
-            b.push_byte('"')
-        },
+        .Str(s) => write_quoted_str(s, mut b),
         .Bool(t) => {
             if t {
                 b.push_str("true")
@@ -227,8 +434,8 @@ priv fn Value.write_rendered(v: Value, mut b: std.bytes.Bytes) {
                     b.push_str(", ")
                 }
                 first = false
-                if needs_quoted_key(f.name.clone()) {
-                    Value.write_rendered(.Str(f.name.clone()), mut b)
+                if needs_quoted_key(f.name) {
+                    write_quoted_str(f.name, mut b)
                 } else {
                     b.push_str(f.name)
                 }
@@ -243,17 +450,18 @@ priv fn Value.write_rendered(v: Value, mut b: std.bytes.Bytes) {
 /// True when a property name cannot be rendered bare (identifiers
 /// only; internal `$select_*` markers must be quoted to reparse).
 pub fn needs_quoted_key(name: str) -> bool {
-    if name.len() == 0 {
+    let d: [u8] = name
+    if d.len() == 0 {
         return true
     }
     let i: u64 = 0
-    while i < name.len() {
-        let c: u8 = name.byte(i)
+    while i < d.len() {
+        let c: u8 = d[i]
         let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
         if !ok {
             return true
         }
-        if i == 0u64 && c >= '0' && c <= '9' {
+        if i == 0u64 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
             return true
         }
         i += 1
@@ -269,6 +477,14 @@ pub fn bytes_to_str(b: std.bytes.Bytes) -> str {
     } catch {
         std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
     }
+}
+
+/// Zero-copy variant of `bytes_to_str` for callers that own the buffer
+/// and know it is valid UTF-8 (everything built from `str` pieces):
+/// the buffer storage moves into the result instead of being copied.
+/// Invalid sequences become U+FFFD, exactly like the fallback above.
+pub fn bytes_into_str(move b: std.bytes.Bytes) -> str {
+    b.into_str_lossy()
 }
 
 /// `str.find` as an `Option` (the failure is `NotFound`).
@@ -289,7 +505,14 @@ pub fn find_str_from(s: str, sep: str, from: u64) -> Option<u64> {
 }
 
 pub fn join_strs(items: Vec<str>, sep: str) -> str from {} {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total: u64 = 0
+    for item in items {
+        total += item.len()
+    }
+    if items.len() > 1u64 {
+        total += sep.len() * (items.len() - 1u64)
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
     let first: bool = true
     for item in items {
         if !first {
@@ -298,33 +521,53 @@ pub fn join_strs(items: Vec<str>, sep: str) -> str from {} {
         first = false
         b.push_str(item)
     }
-    bytes_to_str(b)
+    b.into_str_lossy()
 }
 
 pub fn indent_lines(text: str, pad: str) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    let at: u64 = 0
-    let n: u64 = text.len()
-    let fresh: bool = true
-    while at < n {
-        if fresh {
-            b.push_str(pad)
-            fresh = false
+    let d: [u8] = text
+    let lines: u64 = 1u64
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\n' {
+            lines += 1
         }
-        let c: u8 = text.byte(at)
-        b.push_byte(c)
-        if c == '\n' {
-            fresh = true
-        }
-        at += 1
+        i += 1
     }
-    bytes_to_str(b)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len() + pad.len() * lines)
+    let at: u64 = 0
+    let n: u64 = d.len()
+    while at < n {
+        b.push_str(pad)
+        let end: u64 = std.bytes.find_byte(d, at, n, '\n')
+        if end < n {
+            b.push_bytes(d[at..end + 1u64])
+            at = end + 1u64
+            continue
+        }
+        b.push_bytes(d[at..n])
+        at = n
+    }
+    b.into_str_lossy()
 }
 
 /// `std.Vec.replace` that cannot fail the caller (index is checked).
+/// NOTE: `p` is borrowed here, so the clone is unavoidable; callers that
+/// no longer need `p` afterwards should use `prop_replace_at_owned`.
 pub fn prop_replace_at(mut v: Vec<Prop>, i: u64, p: Prop) {
     let _done: bool = try {
         let _old: Prop = std.Vec.replace(mut v, i, p.clone())?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+/// Zero-clone `prop_replace_at`: takes ownership of `p` and swaps it
+/// straight into the slot.
+pub fn prop_replace_at_owned(mut v: Vec<Prop>, i: u64, move p: Prop) {
+    let _done: bool = try {
+        let _old: Prop = std.Vec.replace(mut v, i, move p)?
         true
     } catch {
         std.NotFound { .. } => false,
@@ -349,6 +592,8 @@ pub fn bool_replace_at(mut v: Vec<bool>, i: u64, x: bool) {
     }
 }
 
+/// Borrowed replacement (clones `x`); prefer `pair_replace_at_owned`
+/// when the caller does not reuse `x` (e.g. insertion-sort shifts).
 pub fn pair_replace_at(mut v: Vec<(u64, str)>, i: u64, x: (u64, str)) {
     let _done: bool = try {
         let _old: (u64, str) = std.Vec.replace(mut v, i, x.clone())?
@@ -358,6 +603,18 @@ pub fn pair_replace_at(mut v: Vec<(u64, str)>, i: u64, x: (u64, str)) {
     }
 }
 
+/// Zero-clone `pair_replace_at`: takes ownership of `x`.
+pub fn pair_replace_at_owned(mut v: Vec<(u64, str)>, i: u64, move x: (u64, str)) {
+    let _done: bool = try {
+        let _old: (u64, str) = std.Vec.replace(mut v, i, move x)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+/// Borrowed replacement (clones `x`); prefer `filehash_replace_at_owned`
+/// when the caller does not reuse `x` (e.g. insertion-sort shifts).
 pub fn filehash_replace_at(mut v: Vec<FileHash>, i: u64, x: FileHash) {
     let _done: bool = try {
         let _old: FileHash = std.Vec.replace(mut v, i, x.clone())?
@@ -365,4 +622,98 @@ pub fn filehash_replace_at(mut v: Vec<FileHash>, i: u64, x: FileHash) {
     } catch {
         std.NotFound { .. } => false,
     }
+}
+
+/// Zero-clone `filehash_replace_at`: takes ownership of `x`.
+pub fn filehash_replace_at_owned(mut v: Vec<FileHash>, i: u64, move x: FileHash) {
+    let _done: bool = try {
+        let _old: FileHash = std.Vec.replace(mut v, i, move x)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+test "value rendering round-trips escapes and quoted keys" {
+    let v: Value = .Struct([
+        Prop { name: "srcs", value: .List([.Str("a\"b.c"), .Str("back\\slash"), .Str("nl\nx")]) },
+        Prop { name: "\u{24}select_cond", value: .Str("arch()") },
+        Prop { name: "count", value: .Int(-42i64) },
+        Prop { name: "on", value: .Bool(true) },
+    ])
+    assert v.render() == "{srcs: [\"a\\\"b.c\", \"back\\\\slash\", \"nl\\nx\"], \"\u{24}select_cond\": \"arch()\", count: -42, on: true}"
+    assert Value.view_str(.Str("v")) == "v"
+    assert Value.view_str(.Int(3i64)) == ""
+    // Control bytes (except \n\t\r) escape as \u00XX so rendered
+    // text stays clean; the parser's \uHHHH reader round-trips them.
+    assert Value.Str("a\u{1}b\u{b}c\u{1f}").render() == "\"a\\u0001b\\u000bc\\u001f\""
+    // INT64_MIN renders in canonical decimal form.
+    let min_i64: i64 = -9223372036854775807i64 - 1i64
+    assert Value.Int(min_i64).render() == "-9223372036854775808"
+}
+
+test "module prop helpers: in-place set, owned set, drop, borrowed reads" {
+    let m: Module = Module.named("cc_library", "libx", "pkg")
+    m.set_prop("srcs", .List([.Str("a.c"), .Str("b.c")]))
+    m.set_prop("srcs", .List([.Str("only.c")]))
+    assert m.props.len() == 1u64
+    assert m.list_prop("srcs")[0] == "only.c"
+    assert m.list_contains("srcs", "only.c")
+    assert !m.list_contains("srcs", "a.c")
+    assert !m.list_contains("missing", "only.c")
+    assert m.str_view("srcs") == ""
+    assert m.str_prop_view("srcs") == ""
+    let total_len: u64 = 0u64
+    m.for_each_str("srcs", { s => total_len += s.len() })
+    assert total_len == 6u64
+    m.for_each_str("missing", { s => total_len += s.len() })
+    assert total_len == 6u64
+    let owned: Value = .Str("yes")
+    m.set_prop_owned("enabled", move owned)
+    assert m.str_view("enabled") == "yes"
+    m.set_prop_owned("enabled", .Str("no"))
+    assert m.str_view("enabled") == "no"
+    assert m.props.len() == 2u64
+    m.drop_prop("srcs")
+    assert !m.has_prop("srcs")
+    assert m.has_prop("enabled")
+    m.drop_prop("missing")
+    assert m.props.len() == 1u64
+    // Shadow duplicates: set_prop/set_prop_owned replace the first
+    // and drop later same-name props; take_prop returns the first
+    // and removes every duplicate.
+    let dup: Module = Module.named("cc_library", "libd", "pkg")
+    dup.props.push(Prop { name: "srcs", value: .Str("old.c") })
+    dup.props.push(Prop { name: "other", value: .Str("keep") })
+    dup.props.push(Prop { name: "srcs", value: .Str("shadow.c") })
+    dup.props.push(Prop { name: "srcs", value: .Str("shadow2.c") })
+    dup.set_prop("srcs", .List([.Str("new.c")]))
+    assert dup.props.len() == 2u64
+    assert dup.list_prop("srcs")[0] == "new.c"
+    assert dup.str_view("other") == "keep"
+    dup.props.push(Prop { name: "srcs", value: .Str("shadow3.c") })
+    dup.set_prop_owned("srcs", .Str("solo.c"))
+    assert dup.props.len() == 2u64
+    // Lone string reads as a one-element list.
+    assert dup.list_prop("srcs").len() == 1u64
+    assert dup.list_prop("srcs")[0] == "solo.c"
+    dup.props.push(Prop { name: "srcs", value: .Str("shadow4.c") })
+    let took: Value = dup.take_prop("srcs")
+    assert took.view_str() == "solo.c"
+    assert !dup.has_prop("srcs")
+    assert dup.props.len() == 1u64
+    assert dup.str_view("other") == "keep"
+}
+
+test "join and indent helpers" {
+    assert join_strs([], " ") == ""
+    assert join_strs(["one"], " ") == "one"
+    assert join_strs(["a", "b", "c"], ",") == "a,b,c"
+    assert indent_lines("", "  ") == ""
+    assert indent_lines("a", "  ") == "  a"
+    assert indent_lines("a\nb\n", "--") == "--a\n--b\n"
+    assert indent_lines("\n", "--") == "--\n"
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("xy")
+    assert bytes_into_str(move b) == "xy"
 }

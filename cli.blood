@@ -19,6 +19,10 @@ pub struct Options {
     pub lenient: bool,
     pub sysroot: str,
     pub jobs: u64,
+    pub log_path: str,
+    pub board_config: str,
+    pub out_explicit: bool,
+    pub target_arch_explicit: bool,
     pub targets: Vec<str>,
 }
 
@@ -40,11 +44,15 @@ pub fn Options.empty() -> Options {
         lenient: false,
         sysroot: "",
         jobs: 0u64,
+        log_path: "",
+        board_config: "",
+        out_explicit: false,
+        target_arch_explicit: false,
         targets: [],
     }
 }
 
-pub const HELP_TEXT: str = "slice - a fast Soong-compatible Android build generator\n\nusage: slice [options] [targets...]\n\nDiscovers Android.bp (and Android.mk) files under the top\ndirectory, resolves the module graph, and writes a Ninja\nmanifest to <out>/slice/build.ninja. With --run it then\ninvokes ninja. Targets are module names; with no targets\neverything is generated.\n\noptions:\n  --top DIR            tree root (default: .)\n  --out DIR            output root (default: out, or SLICE_OUT env)\n  --config FILE        JSON config (soong.variables subset)\n  --product NAME       product name (kati suffix, makevars)\n  --target-arch ARCH   default arm64\n  --host-arch ARCH     default x86_64\n  --target-os OS       default android\n  --host-os OS         default: this host\n  --kati auto|on|off   Android.mk fallback delegation (auto)\n  --run                run ninja after generating\n  --all                generate every module (default with no targets)\n  --force              regenerate even if the fingerprint matches\n  --lenient            skip unknown module deps with warnings (partial trees)\n  --sysroot DIR        Android sysroot (NDK) for device variants\n  -j, --jobs N         ninja parallelism (0 = ninja default)\n  -v, --verbose        extra diagnostics\n  --help               this text\n  --version            print slice version\n"
+pub const HELP_TEXT: str = "slice - a fast Soong-compatible Android build generator\n\nusage: slice [options] [targets...]\n\nDiscovers Android.bp (and Android.mk) files under the top\ndirectory, resolves the module graph, and writes a Ninja\nmanifest to <out>/slice/build.ninja. With --run it then\ninvokes ninja. Targets are module names; with no targets\neverything is generated.\n\noptions:\n  --top DIR            tree root (default: .)\n  --out DIR            output root (default: out, or SLICE_OUT env)\n  --config FILE        JSON config (soong.variables subset)\n  --product NAME       product name (kati suffix, makevars)\n  --target-arch ARCH   default arm64\n  --host-arch ARCH     default x86_64\n  --target-os OS       default android\n  --host-os OS         default: this host\n  --kati auto|on|off   Android.mk fallback delegation (auto)\n  --run                run ninja after generating\n  --all                generate every module (default with no targets)\n  --force              regenerate even if the fingerprint matches\n  --lenient            skip unknown module deps with warnings (partial trees)\n  --sysroot DIR        Android sysroot (NDK) for device variants\n  -j[N], --jobs N      parallelism (0 = auto; also SLICE_JOBS env)\n  -v, --verbose        extra diagnostics and stage progress\n  --log FILE           write full diagnostics/progress log to FILE\n  --board-config FILE  seed config from a BoardConfig.mk (simple\n                         assignments only); with TARGET_DEVICE set,\n                         device/<vendor>/<device>/BoardConfig.mk is\n                         located automatically when present\n  --help               this text\n  --version            print slice version\n"
 
 pub fn parse_args(args: Vec<str>) -> Options fails { Fault } {
     let opts: Options = Options.empty()
@@ -77,11 +85,22 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Fault } {
             opts.sysroot = need_value(args, i, "--sysroot")?
         } else if arg.starts_with("--sysroot=") {
             opts.sysroot = arg[10..arg.len()].clone()
+        } else if arg == "--log" {
+            i += 1
+            opts.log_path = need_value(args, i, "--log")?
+        } else if arg.starts_with("--log=") {
+            opts.log_path = arg[6..arg.len()].clone()
+        } else if arg == "--board-config" {
+            i += 1
+            opts.board_config = need_value(args, i, "--board-config")?
+        } else if arg.starts_with("--board-config=") {
+            opts.board_config = arg[15..arg.len()].clone()
         } else if arg == "--top" {
             i += 1
             opts.top = need_value(args, i, "--top")?
         } else if arg == "--out" {
             i += 1
+            opts.out_explicit = true
             opts.out_dir = need_value(args, i, "--out")?
         } else if arg == "--config" {
             i += 1
@@ -91,6 +110,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Fault } {
             opts.product = need_value(args, i, "--product")?
         } else if arg == "--target-arch" || arg == "--arch" {
             i += 1
+            opts.target_arch_explicit = true
             opts.target_arch = need_value(args, i, "--target-arch")?
         } else if arg == "--host-arch" {
             i += 1
@@ -104,13 +124,33 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Fault } {
         } else if arg == "--kati" {
             i += 1
             opts.kati_mode = need_value(args, i, "--kati")?
-        } else if arg == "-j" || arg == "--jobs" {
+        } else if arg == "-j" {
+            // Bare -j means auto: consume a following value only when
+            // it is all digits, so `-j <target>` keeps <target> a
+            // target instead of swallowing it as a (bogus) jobs value.
+            // A digit-led but malformed value (`-j 8x`) is an error.
+            if i + 1u64 < args.len() {
+                let nxt: str = args[i + 1u64].clone()
+                if jobs_all_digits(nxt) {
+                    i += 1
+                    opts.jobs = parse_jobs_strict(nxt, "-j")?
+                } else if nxt.len() > 0u64 && nxt.byte(0u64) >= '0' && nxt.byte(0u64) <= '9' {
+                    fail Fault { msg: "invalid jobs value `$nxt` for -j (expected a non-negative integer, e.g. -j8)" }
+                }
+            }
+        } else if arg == "--jobs" {
+            let nxt: str = need_value(args, i + 1u64, "--jobs")?
+            if !jobs_all_digits(nxt) {
+                fail Fault { msg: "invalid jobs value `$nxt` for --jobs (expected a non-negative integer, e.g. --jobs 8; use bare -j for auto parallelism)" }
+            }
             i += 1
-            let txt: str = need_value(args, i, "--jobs")?
-            opts.jobs = parse_u64_or(txt, 0u64)
+            opts.jobs = parse_jobs_strict(nxt, "--jobs")?
         } else if arg.starts_with("--jobs=") {
-            opts.jobs = parse_u64_or(arg[7..arg.len()].clone(), 0u64)
+            opts.jobs = parse_jobs_strict(arg[7..arg.len()].clone(), "--jobs=")?
+        } else if arg.starts_with("-j") && arg.len() > 2u64 {
+            opts.jobs = parse_jobs_strict(arg[2..arg.len()].clone(), "-j")?
         } else if arg.starts_with("--out=") {
+            opts.out_explicit = true
             opts.out_dir = arg[6..arg.len()].clone()
         } else if arg.starts_with("--top=") {
             opts.top = arg[6..arg.len()].clone()
@@ -128,9 +168,83 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Fault } {
     opts
 }
 
+priv fn jobs_all_digits(txt: str) -> bool {
+    let t: str = trim(txt)
+    if t.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < t.len() {
+        let ch: u8 = t.byte(i)
+        if ch < '0' || ch > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Strict jobs parse: all-digits (after trim) and in range, else a
+/// Fault naming the flag. Used for every `-j` spelling and for
+/// `SLICE_JOBS`, so a typo never silently becomes "auto" (0).
+pub fn parse_jobs_strict(txt: str, flag: str) -> u64 fails { Fault } {
+    let t: str = trim(txt)
+    if !jobs_all_digits(t) {
+        fail Fault { msg: "invalid jobs value `$txt` for $flag (expected a non-negative integer, e.g. -j8)" }
+    }
+    try {
+        std.num.parse_u64(t)?
+    } catch {
+        _ => fail Fault { msg: "jobs value `$txt` for $flag is too large" },
+    }
+}
+
 priv fn need_value(args: Vec<str>, i: u64, flag: str) -> str fails { Fault } {
     if i >= args.len() {
         fail Fault { msg: "option $flag needs a value" }
     }
     args[i].clone()
+}
+
+test "jobs parsing is strict and bare -j keeps following target" {
+    let o1: Options = try {
+        parse_args(["-j", "mytarget"])?
+    } catch {
+        _ => Options.empty(),
+    }
+    assert o1.jobs == 0u64
+    assert o1.targets.len() == 1u64 && o1.targets[0] == "mytarget"
+    let o2: Options = try {
+        parse_args(["-j", "8", "mytarget"])?
+    } catch {
+        _ => Options.empty(),
+    }
+    assert o2.jobs == 8u64 && o2.targets.len() == 1u64
+    let o3: Options = try {
+        parse_args(["-j8"])?
+    } catch {
+        _ => Options.empty(),
+    }
+    assert o3.jobs == 8u64
+    let bad1: bool = try {
+        let _o: Options = parse_args(["-jabc"])?
+        false
+    } catch {
+        Fault { .. } => true,
+    }
+    assert bad1
+    let bad2: bool = try {
+        let _o: Options = parse_args(["--jobs", "mytarget"])?
+        false
+    } catch {
+        Fault { .. } => true,
+    }
+    assert bad2
+    let bad3: bool = try {
+        let _o: Options = parse_args(["-j", "8x"])?
+        false
+    } catch {
+        Fault { .. } => true,
+    }
+    assert bad3
 }

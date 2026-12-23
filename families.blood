@@ -12,10 +12,63 @@ pub struct EmitStat {
 
 /// Generates the full Ninja manifest at `tmp_path` (the driver
 /// renames it into place only when its content changed).
-pub fn emit_graph(g: Graph, c: Config, tmp_path: str, targets: Vec<str>) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+/// Per-emission caches: glob-expansion results keyed by
+/// `dir + pattern` and module outputs keyed by instance index. A
+/// fresh cache per top-level call keeps the public wrappers
+/// stateless while the private emitters share one cache, so a
+/// `srcs` glob is walked once per emission instead of once per
+/// dependent/variant/phony pass. `global_includes` memoises the
+/// 9 `exists` probes `include_flags` would otherwise repeat for
+/// every cc module.
+pub struct EmitCache {
+    pub pattern_hits: Map<str, Vec<str>>,
+    pub outs: Map<u64, Vec<str>>,
+    pub outs_active: Map<u64, bool>,
+    pub global_includes: Vec<str>,
+    pub global_ready: bool,
+    pub inc_flags: Map<u64, Vec<str>>,
+    pub exp_dirs: Map<u64, Vec<str>>,
+    pub exp_cflags: Map<u64, Vec<str>>,
+    pub link_ins: Map<u64, LinkIns>,
+    pub static_closure: Map<u64, Vec<(u64, str)>>,
+}
+
+/// Memoised result of `cc_link_inputs` for one instance.
+pub struct LinkIns {
+    pub shared: Vec<str>,
+    pub static_ins: Vec<str>,
+    pub wholes: Vec<str>,
+    pub syslibs: Vec<str>,
+}
+
+priv fn new_emit_cache() -> EmitCache {
+    EmitCache {
+        pattern_hits: Map.new<str, Vec<str>>(),
+        outs: Map.new<u64, Vec<str>>(),
+        outs_active: Map.new<u64, bool>(),
+        global_includes: [],
+        global_ready: false,
+        inc_flags: Map.new<u64, Vec<str>>(),
+        exp_dirs: Map.new<u64, Vec<str>>(),
+        exp_cflags: Map.new<u64, Vec<str>>(),
+        link_ins: Map.new<u64, LinkIns>(),
+        static_closure: Map.new<u64, Vec<(u64, str)>>(),
+    }
+}
+
+/// One parallel chunk of precomputed `module_outputs` (see
+/// `emit_outs_chunk`); `err` carries the first fault in chunk
+/// order, mirroring the dep-resolution chunks in `graph.blood`.
+pub struct OutChunk {
+    pub idxs: Vec<u64>,
+    pub outs: Vec<Vec<str>>,
+    pub err: str,
+}
+
+pub fn emit_graph(g: Graph, c: Config, tmp_path: str, targets: Vec<str>, mut lg: Logger) -> EmitStat needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
     let w: NinjaWriter = NinjaWriter.open(tmp_path.clone())?
     let stat: EmitStat = try {
-        emit_graph_inner(mut w, g.clone(), c.clone(), targets.clone())?
+        emit_graph_inner(mut w, g, c.clone(), targets.clone(), mut lg)?
     } catch {
         Fault { msg } => {
             NinjaWriter.abort(move w)
@@ -26,33 +79,96 @@ pub fn emit_graph(g: Graph, c: Config, tmp_path: str, targets: Vec<str>) -> Emit
     stat
 }
 
-priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<str>) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<str>, mut lg: Logger) -> EmitStat needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
     w.line(ninja_rules_text(c))?
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
+    let kept: Vec<u64> = []
+    for idx in g.order.view_of() {
+        if g.keep[idx] {
+            kept.push(idx)
+        }
+    }
+    // Prefill module outputs in parallel chunk order (the same
+    // bounded-chunk shape as dep resolution). Each chunk expands
+    // its globs with a private cache; results are merged into the
+    // shared cache by instance index, so the edge loop, dep
+    // lookups and the phony pass below never re-walk a glob.
+    // Edge order and duplicate handling are unchanged: chunks
+    // return in index order and insertion is keyed by idx.
+    let cache: EmitCache = new_emit_cache()
+    let chunk_size: u64 = 128u64
+    let num_chunks: u64 = if kept.len() == 0u64 {
+        0u64
+    } else {
+        (kept.len() + chunk_size - 1u64) / chunk_size
+    }
+    if num_chunks > 0u64 {
+        let tw: u64 = std.tasks.Tasks.width()
+        let desired_conc: u64 = if c.jobs > 0u64 {
+            c.jobs
+        } else if tw > 0u64 {
+            tw
+        } else {
+            8u64
+        }
+        let capped_conc: u64 = if tw > 0u64 && desired_conc > tw { tw } else { desired_conc }
+        let max_conc: u64 = if capped_conc > 16u64 {
+            16u64
+        } else if capped_conc == 0u64 {
+            1u64
+        } else {
+            capped_conc
+        }
+        let chunks: Vec<OutChunk> = std.tasks.for_n_bounded(num_chunks, max_conc, { ci => emit_outs_chunk(g, kept, c, ci * chunk_size, if (ci + 1u64) * chunk_size < kept.len() { (ci + 1u64) * chunk_size } else { kept.len() }) })
+        for ch in move chunks {
+            let OutChunk { idxs: cidxs, outs: couts, err: cerr } = move ch
+            if cerr.len() > 0u64 {
+                fail Fault { msg: cerr }
+            }
+            let ci2: u64 = 0u64
+            while ci2 < cidxs.len() {
+                let one_out: Vec<str> = std.Vec.replace(mut couts, ci2, []) ?? []
+                cache.outs.insert(cidxs[ci2], one_out)
+                ci2 += 1
+            }
+        }
+    }
     let emitted: Map<str, bool> = Map.new<str, bool>()
-    for idx in g.order.clone() {
-        if !g.keep[idx] {
-            continue
+    status(mut lg, "slice: emitting 0/${kept.len()} instances")
+    log_flush(mut lg)
+    let emit_done: u64 = 0
+    for idx in kept.view_of() {
+        emit_done += 1
+        if emit_done % 5000u64 == 0u64 {
+            status(mut lg, "slice: emitting $emit_done/${kept.len()} instances")
+            log_flush(mut lg)
         }
         // Safety net: never emit two rules for the same output
-        // (Ninja rejects duplicate outputs outright).
-        let outs: Vec<str> = module_outputs(g, idx, c)?
+        // (Ninja rejects duplicate outputs outright). Marker-only
+        // aliases (ndk_library, whose outputs are its companion
+        // cc_* module's outputs) must not consume the producer's
+        // outputs: neither skip on their account nor mark them
+        // emitted, or the real companion rule would be suppressed.
+        let is_ndk: bool = g.instances[idx].module.kind == "ndk_library"
+        let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
         let dup: bool = false
-        for o in outs.clone() {
-            if emitted.contains(o.clone()) {
+        for o in outs.view_of() {
+            if emitted.contains(o) {
                 dup = true
                 break
             }
         }
-        if dup && outs.len() > 0 {
+        if dup && outs.len() > 0 && !is_ndk {
             stat.dup_skipped += 1u64
             continue
         }
-        let one: EmitStat = emit_instance(mut w, g, idx, c)?
+        let one: EmitStat = emit_instance_c(mut w, g, idx, c, mut cache)?
         stat.edges += one.edges
         stat.unknown += one.unknown
-        for o in outs {
-            emitted.insert(o.clone(), true)
+        if !is_ndk {
+            for o in outs.view_of() {
+                emitted.insert(o.clone(), true)
+            }
         }
     }
     // Phony aliases: module name -> its outputs (all variants).
@@ -61,13 +177,13 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
         if !g.keep[idx] {
             continue
         }
-        let outs: Vec<str> = module_outputs(g, idx, c)?
+        let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
         let base: str = g.instances[idx].base.clone()
         match bases.get_cloned(base.clone()) {
             .Some(existing) => {
                 let all: Vec<str> = existing
                 for o in outs {
-                    if !all.contains(o.clone()) {
+                    if !all.contains(o) {
                         all.push(o.clone())
                     }
                 }
@@ -78,7 +194,12 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
             },
         }
     }
+    let base_names: Vec<str> = []
     for name in bases.keys_view() {
+        base_names.push(name.clone())
+    }
+    base_names.sort()
+    for name in base_names {
         let outs: Vec<str> = bases.get_cloned(name.clone()) ?? []
         if outs.len() > 0 {
             write_edge(mut w, [name.clone()], "phony", outs, [])?
@@ -89,6 +210,36 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
     }
     stat
 
+}
+
+/// Computes `module_outputs` for instances `kept[start..end]` with
+/// a chunk-local cache. Faults are encoded in `OutChunk.err`
+/// (first fault in range wins) because `for_n_bounded` closures
+/// cannot fail; the caller re-raises in chunk order.
+priv fn emit_outs_chunk(g: Graph, kept: Vec<u64>, c: Config, start: u64, end: u64) -> OutChunk needs { std.sys.Fs } {
+    let cache: EmitCache = new_emit_cache()
+    let idxs: Vec<u64> = []
+    let outs: Vec<Vec<str>> = []
+    let err: str = ""
+    let pos: u64 = start
+    while pos < end {
+        let idx: u64 = kept[pos]
+        let r: Vec<str> = try {
+            module_outputs_c(g, idx, c, mut cache)?
+        } catch {
+            Fault { msg } => {
+                err = msg
+                []
+            },
+        }
+        idxs.push(idx)
+        outs.push(r)
+        if err.len() > 0u64 {
+            break
+        }
+        pos += 1
+    }
+    OutChunk { idxs: move idxs, outs: move outs, err: move err }
 }
 
 pub fn variant_key(v: Variant) -> str from {} {
@@ -144,56 +295,83 @@ pub fn java_jar_path(c: Config, inst: Instance) -> str {
 }
 
 pub fn find_inst(g: Graph, from: Variant, name: str, c: Config) -> Option<u64> {
-    let i: u64 = 0
-    while i < g.instances.len() {
-        let inst: Instance = g.instances[i].clone()
-        if inst.base == name && inst.variant.os == from.os && inst.variant.arch == from.arch {
+    let candidates: Vec<u64> = match g.by_name.get_cloned(name) {
+        .Some(v) => v,
+        .None => [],
+    }
+    let common: Option<u64> = .None
+    let host: Option<u64> = .None
+    let any: Option<u64> = .None
+    for i in candidates {
+        if any.is_none() {
+            any = .Some(i)
+        }
+        let v: Variant = g.instances[i].variant
+        // Exact match outranks every fallback, so the first one
+        // wins outright without scanning the remaining candidates.
+        if v.os == from.os && v.arch == from.arch {
             return .Some(i)
         }
-        i += 1
-    }
-    let j: u64 = 0
-    while j < g.instances.len() {
-        let inst2: Instance = g.instances[j].clone()
-        if inst2.base == name && inst2.variant.os.len() == 0 {
-            return .Some(j)
+        if common.is_none() && v.os.len() == 0 {
+            common = .Some(i)
+        } else if host.is_none() && v.os == c.host_os && v.arch == c.host_arch {
+            host = .Some(i)
         }
-        j += 1
     }
-    let hostv: Variant = Variant { os: c.host_os.clone(), arch: c.host_arch.clone() }
-    let k: u64 = 0
-    while k < g.instances.len() {
-        let inst3: Instance = g.instances[k].clone()
-        if inst3.base == name && inst3.variant.os == hostv.os && inst3.variant.arch == hostv.arch {
-            return .Some(k)
-        }
-        k += 1
+    if common.is_some() {
+        return common
     }
-    let m: u64 = 0
-    while m < g.instances.len() {
-        if g.instances[m].base == name {
-            return .Some(m)
-        }
-        m += 1
+    if host.is_some() {
+        return host
     }
-    .None
+    any
 }
 
 /// Plain source files of a module (`srcs` entries that are files,
 /// globs expanded; `:module` references excluded).
 pub fn src_files(m: Module, c: Config) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
-    src_files_excluding(m, c, [])?
+    let cache: EmitCache = new_emit_cache()
+    src_files_c(m, c, mut cache)?
 }
 
 pub fn src_files_excluding(m: Module, c: Config, exclude_patterns: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
-    let excl: Vec<str> = expand_patterns(m, exclude_patterns)?
+    let cache: EmitCache = new_emit_cache()
+    src_files_excl_c(m, c, exclude_patterns, mut cache)?
+}
+
+priv fn src_files_c(m: Module, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    src_files_excl_c(m, c, [], mut cache)?
+}
+
+/// `expand_pattern` memoised by (dir, pattern): variant instances
+/// of a module share `srcs`, and the same glob is otherwise
+/// re-walked for every dependent, phony alias and stub pass.
+priv fn expand_pattern_c(dir: str, pattern: str, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let key: str = "$dir\u{1}$pattern"
+    match cache.pattern_hits.lookup_str(key) {
+        .Some(hit) => return hit,
+        .None => (),
+    }
+    let hit2: Vec<str> = expand_pattern(dir, pattern)?
+    cache.pattern_hits.insert(move key, hit2.clone())
+    hit2
+}
+
+priv fn src_files_excl_c(m: Module, c: Config, exclude_patterns: Vec<str>, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let excl_list: Vec<str> = expand_patterns_c(m, exclude_patterns, mut cache)?
+    let excl: Map<str, bool> = Map.new<str, bool>()
+    for e in excl_list {
+        excl.insert(e.clone(), true)
+    }
+    let seen: Map<str, bool> = Map.new<str, bool>()
     let out: Vec<str> = []
     for pat in m.list_prop("srcs") {
         if pat.starts_with(":") || pat.contains(":") {
             continue
         }
-        for f in expand_pattern(m.dir, pat)? {
-            if !excl.contains(f.clone()) && !out.contains(f.clone()) {
+        for f in expand_pattern_c(m.dir, pat, mut cache)? {
+            if !excl.contains(f) && !seen.contains(f) {
+                seen.insert(f.clone(), true)
                 out.push(f.clone())
             }
         }
@@ -201,20 +379,20 @@ pub fn src_files_excluding(m: Module, c: Config, exclude_patterns: Vec<str>) -> 
     out
 }
 
-priv fn expand_patterns(m: Module, patterns: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+priv fn expand_patterns_c(m: Module, patterns: Vec<str>, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
     let out: Vec<str> = []
     for pat in patterns {
         if pat.starts_with(":") || pat.contains(":") {
             continue
         }
-        for f in expand_pattern(m.dir, pat)? {
+        for f in expand_pattern_c(m.dir, pat, mut cache)? {
             out.push(f.clone())
         }
     }
     // `exclude_srcs` follows the same conventions.
     for pat in m.list_prop("exclude_srcs") {
         if !pat.starts_with(":") && !pat.contains(":") {
-            for f in expand_pattern(m.dir, pat)? {
+            for f in expand_pattern_c(m.dir, pat, mut cache)? {
                 out.push(f.clone())
             }
         }
@@ -224,15 +402,18 @@ priv fn expand_patterns(m: Module, patterns: Vec<str>) -> Vec<str> needs { std.s
 
 /// Outputs referenced by a `:name` / `name:file` source reference.
 pub fn ref_outputs(g: Graph, from: Variant, reference: str, c: Config) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
-    let name_b: std.bytes.Bytes = std.bytes.Bytes.new()
-    name_b.push_str(reference)
-    let name: str = bytes_to_str(name_b)
+    let cache: EmitCache = new_emit_cache()
+    ref_outputs_c(g, from, reference, c, mut cache)?
+}
+
+priv fn ref_outputs_c(g: Graph, from: Variant, reference: str, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let name: str = reference.clone()
     if name.starts_with(":") {
         let stripped: str = name[1..name.len()].clone()
         name = stripped
     }
     let file_part: str = ""
-    let head: str = before_colon(name.clone())
+    let head: str = before_colon(name)
     let rest: str = if name.len() > head.len() {
         name[(head.len() + 1)..name.len()].clone()
     } else {
@@ -243,18 +424,61 @@ pub fn ref_outputs(g: Graph, from: Variant, reference: str, c: Config) -> Vec<st
     match find_inst(g, from, name.clone(), c) {
         .Some(idx) => {
             if file_part.len() > 0 {
-                let inst: Instance = g.instances[idx].clone()
+                let inst: Instance = g.instances[idx]
                 return ["${gen_dir(c, inst)}/$file_part"]
             }
-            module_outputs(g, idx, c)?
+            module_outputs_c(g, idx, c, mut cache)?
         },
         .None => [],
     }
 }
 
 pub fn module_outputs(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+    let cache: EmitCache = new_emit_cache()
+    module_outputs_c(g, idx, c, mut cache)?
+}
+
+priv fn module_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    match cache.outs.lookup(idx) {
+        .Some(hit) => return hit,
+        .None => (),
+    }
+    if cache.outs_active.contains(idx) {
+        fail Fault { msg: "cycle in module outputs involving module ${g.instances[idx].base}" }
+    }
+    cache.outs_active.insert(idx, true)
+    let result: Vec<str> = module_outputs_compute_c(g, idx, c, mut cache)?
+    let _gone: Option<bool> = cache.outs_active.remove(idx)
+    cache.outs.insert(idx, result.clone())
+    result
+}
+
+/// Filegroup contents: plain `srcs` files plus outputs of
+/// `:name` / `name:file` references (which `src_files` excludes),
+/// deduped in first-occurrence order.
+priv fn filegroup_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let out: Vec<str> = src_files_c(inst.module, c, mut cache)?
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for o in out.view_of() {
+        seen.insert(o.clone(), true)
+    }
+    for r in inst.module.list_prop("srcs") {
+        if r.starts_with(":") || r.contains(":") {
+            for o in ref_outputs_c(g, inst.variant, r.clone(), c, mut cache)? {
+                if !seen.contains(o) {
+                    seen.insert(o.clone(), true)
+                    out.push(o.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
     let kind: str = m.kind.clone()
     if kind == "cc_library" {
         return [cc_shared_path(c, inst), cc_static_path(c, inst)]
@@ -269,24 +493,24 @@ pub fn module_outputs(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys
         return [cc_exec_path(c, inst)]
     }
     if kind == "cc_object" {
-        return cc_object_paths(g, idx, c)?
+        return cc_object_paths_c(g, idx, c, mut cache)?
     }
     if kind == "cc_library_headers" || kind == "cc_prebuilt_library_headers" {
-        let empty: Vec<str> = []
-        return empty
+        return [headers_marker(c, inst)]
     }
     if kind == "genrule" || kind.ends_with("_genrule") {
+        let gd: str = gen_dir(c, inst)
         let outs: Vec<str> = []
         for o in m.list_prop("out") {
-            outs.push("${gen_dir(c, inst)}/$o")
+            outs.push("$gd/$o")
         }
         return outs
     }
     if kind == "gensrcs" {
-        return gensrcs_outputs(g, idx, c)?
+        return gensrcs_outputs_c(g, idx, c, mut cache)?
     }
     if kind == "filegroup" {
-        return src_files(m, c)?
+        return filegroup_outputs_c(g, idx, c, mut cache)?
     }
     if kind == "java_library" || kind == "java_library_host" || kind == "java_library_static" || kind == "java_binary" || kind == "java_binary_host" || kind == "android_app" || kind == "android_library" || kind == "java_test" || kind == "java_test_host" {
         return [java_jar_path(c, inst)]
@@ -308,7 +532,7 @@ pub fn module_outputs(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys
         return [rust_output(c, inst)]
     }
     if kind == "python_library" || kind == "python_library_host" {
-        return src_files(m, c)?
+        return src_files_c(m, c, mut cache)?
     }
     if kind.starts_with("python_") {
         let fname: str = m.str_prop("filename", "")
@@ -332,10 +556,18 @@ pub fn module_outputs(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys
         return ["${gen_dir(c, inst)}/$out_name2"]
     }
     if kind == "ndk_library" {
-        return companion_cc_outputs(g, idx, c)?
+        return companion_cc_outputs_c(g, idx, c, mut cache)?
     }
     if is_prebuilt_kind(kind) {
-        return [prebuilt_dest(c, inst)]
+        let pairs: Vec<(str, str)> = prebuilt_src_dests_c(g, idx, c, mut cache)?
+        if pairs.len() == 0 {
+            return [prebuilt_dest(c, inst)]
+        }
+        let dests: Vec<str> = []
+        for pr in pairs {
+            dests.push(pr.1.clone())
+        }
+        return dests
     }
     let empty2: Vec<str> = []
     empty2
@@ -343,13 +575,22 @@ pub fn module_outputs(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys
 
 /// Outputs of the same-named `cc_*` companion (ndk_library wraps one).
 pub fn companion_cc_outputs(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let cache: EmitCache = new_emit_cache()
+    companion_cc_outputs_c(g, idx, c, mut cache)?
+}
+
+priv fn companion_cc_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    // `by_name` candidates are in instance order, so the first
+    // same-base cc_* hit matches the old linear scan exactly.
     let base: str = g.instances[idx].base.clone()
-    let i: u64 = 0
-    while i < g.instances.len() {
-        if g.instances[i].base == base && g.instances[i].module.kind.starts_with("cc_") && i != idx {
-            return module_outputs(g, i, c)?
+    let candidates: Vec<u64> = match g.by_name.get_cloned(base) {
+        .Some(v) => v,
+        .None => [],
+    }
+    for i in candidates {
+        if i != idx && g.instances[i].module.kind.starts_with("cc_") {
+            return module_outputs_c(g, i, c, mut cache)?
         }
-        i += 1
     }
     let empty: Vec<str> = []
     empty
@@ -389,7 +630,7 @@ pub fn crate_type_of(kind: str) -> str {
 pub fn rust_output(c: Config, inst: Instance) -> str {
     let kind: str = inst.module.kind.clone()
     let ct: str = crate_type_of(kind.clone())
-    let dir: str = gen_dir(c, inst.clone())
+    let dir: str = gen_dir(c, inst)
     if ct == "bin" {
         let stem: str = inst.module.str_prop("stem", "")
         let name: str = if stem.len() > 0 {
@@ -399,7 +640,7 @@ pub fn rust_output(c: Config, inst: Instance) -> str {
         }
         return "$dir/$name"
     }
-    let crate_name: str = crate_name_of(inst.clone())
+    let crate_name: str = crate_name_of(inst)
     if ct == "rlib" {
         return "$dir/lib$crate_name.rlib"
     }
@@ -407,6 +648,35 @@ pub fn rust_output(c: Config, inst: Instance) -> str {
         return "$dir/lib$crate_name.a"
     }
     "$dir/lib$crate_name.so"
+}
+
+/// Glob-expanded crate root plus the other `.rs` sources:
+/// `lib.rs`/`main.rs` wins, else the first expanded `.rs` file.
+priv fn rust_root_c(m: Module, c: Config, mut cache: EmitCache) -> (str, Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let files: Vec<str> = src_files_c(m, c, mut cache)?
+    let rs: Vec<str> = []
+    for f in files {
+        if f.ends_with(".rs") {
+            rs.push(f.clone())
+        }
+    }
+    let root: str = ""
+    for f in rs.view_of() {
+        if f.ends_with("lib.rs") || f.ends_with("main.rs") {
+            root = f.clone()
+            break
+        }
+    }
+    if root.len() == 0 && rs.len() > 0 {
+        root = rs[0].clone()
+    }
+    let others: Vec<str> = []
+    for f in rs.view_of() {
+        if f != root {
+            others.push(f.clone())
+        }
+    }
+    (root, others)
 }
 
 pub fn rust_root(m: Module) -> str {
@@ -428,15 +698,16 @@ pub fn is_prebuilt_kind(kind: str) -> bool {
     kind.starts_with("prebuilt_") || kind == "prebuilt" || kind == "prebuilt_host" || kind.starts_with("cc_prebuilt")
 }
 
-priv fn gensrcs_outputs(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+priv fn gensrcs_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
     let ext: str = m.str_prop("output_extension", "")
+    let gd: str = gen_dir(c, inst)
     let outs: Vec<str> = []
-    for f in src_files(m, c)? {
+    for f in src_files_c(m, c, mut cache)? {
         let bn: str = notdir_of(f.clone())
         let stem: str = strip_extension(bn.clone())
-        outs.push("${gen_dir(c, inst)}/$stem$ext")
+        outs.push("$gd/$stem$ext")
     }
     outs
 }
@@ -456,11 +727,31 @@ pub fn strip_extension(name: str) -> str {
     name[0..last.to_u64()]
 }
 
+/// Marker output of a header-only library: a real phony output so
+/// the module name resolves (`--run <name>`, alias pass) even
+/// though headers produce no compile/link edges.
+pub fn headers_marker(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/${inst.base}.headers"
+}
+
 pub fn prebuilt_dest(c: Config, inst: Instance) -> str {
-    let m: Module = inst.module.clone()
+    let m: Module = inst.module
     let kind: str = m.kind.clone()
     let fname_prop: str = m.str_prop("filename", "")
     if kind == "cc_prebuilt_library_shared" || kind == "cc_library_host_shared" {
+        return cc_shared_path(c, inst)
+    }
+    if kind == "cc_prebuilt_library_static" || kind == "cc_library_host_static" {
+        return cc_static_path(c, inst)
+    }
+    if kind == "cc_prebuilt_library" {
+        // Generic prebuilt library: shared in Soong, but a `.a`
+        // source means the static flavour — advertise the path
+        // consumers will actually link.
+        let src0: str = m.str_prop("src", "")
+        if src0.ends_with(".a") {
+            return cc_static_path(c, inst)
+        }
         return cc_shared_path(c, inst)
     }
     if !kind.starts_with("prebuilt_") && kind != "prebuilt" && kind != "prebuilt_host" {
@@ -479,7 +770,7 @@ pub fn prebuilt_dest(c: Config, inst: Instance) -> str {
     } else {
         notdir_of(m.str_prop("src", inst.base.clone()))
     }
-    join_fs(join_fs(join_fs(install_root, partition_of(m.clone())), sub), fname)
+    join_fs(join_fs(join_fs(install_root, partition_of(m)), sub), fname)
 }
 
 /// Install partition from Soong's partition props.
@@ -538,17 +829,19 @@ priv fn first_nonempty(a: str, b: str) -> str {
     }
 }
 
-priv fn cc_object_paths(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
+priv fn cc_object_paths_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let gd: str = gen_dir(c, inst)
     let outs: Vec<str> = []
-    let (files, refs) = cc_compile_inputs(g, idx, c)?
+    let (files, refs) = cc_compile_inputs_c(g, idx, c, mut cache)?
     for f in files {
-        outs.push(obj_path(c, inst, f.clone()))
+        let rel: str = sanitize_rel(f)
+        outs.push("$gd/obj/${rel}.o")
     }
     for r in refs {
-        if r.ends_with(".c") || is_cpp_source(r.clone()) || r.ends_with(".s") || r.ends_with(".S") {
-            let p: str = obj_path(c, inst, r.clone())
-            if !outs.contains(p.clone()) {
+        if r.ends_with(".c") || is_cpp_source(r) || r.ends_with(".s") || r.ends_with(".S") {
+            let p: str = "$gd/obj/${sanitize_rel(r.clone())}.o"
+            if !outs.contains(p) {
                 outs.push(p)
             }
         }
@@ -619,21 +912,31 @@ pub fn sanitize_rel(p: str) -> str {
 
 /// (source files, generated inputs) for a CC compile.
 pub fn cc_compile_inputs(g: Graph, idx: u64, c: Config) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
-    let files: Vec<str> = src_files(m.clone(), c)?
+    let cache: EmitCache = new_emit_cache()
+    cc_compile_inputs_c(g, idx, c, mut cache)?
+}
+
+priv fn cc_compile_inputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let files: Vec<str> = src_files_c(m, c, mut cache)?
     let extra: Vec<str> = []
+    let extra_seen: Map<str, bool> = Map.new<str, bool>()
     for key in ["generated_sources", "generated_headers"] {
         for r in m.list_prop(key) {
-            for o in ref_outputs(g, inst.variant, r.clone(), c)? {
-                extra.push(o.clone())
+            for o in ref_outputs_c(g, inst.variant, r.clone(), c, mut cache)? {
+                if !extra_seen.contains(o) {
+                    extra_seen.insert(o.clone(), true)
+                    extra.push(o.clone())
+                }
             }
         }
     }
     for r in m.list_prop("srcs") {
         if r.starts_with(":") || r.contains(":") {
-            for o in ref_outputs(g, inst.variant, r.clone(), c)? {
-                if !extra.contains(o.clone()) {
+            for o in ref_outputs_c(g, inst.variant, r.clone(), c, mut cache)? {
+                if !extra_seen.contains(o) {
+                    extra_seen.insert(o.clone(), true)
                     extra.push(o.clone())
                 }
             }
@@ -733,10 +1036,42 @@ pub fn extra_deps_dir(m_dir: str, pat: str) -> str {
 
 /// Adds a dependency's exported include dirs, following
 /// `export_*_lib_headers` transitively (Soong propagates them).
-priv fn collect_exported(g: Graph, dep: Instance, c: Config, mut dirs: Vec<str>, depth: u64) needs { std.sys.Fs } fails { Fault } {
-    if depth > 8u64 {
+/// Exported include dirs contributed by `dep_idx`, memoised per
+/// instance: every dependent of a popular header/static lib would
+/// otherwise recompute the same transitive walk. Only depth-0
+/// (top-level) results are cached; recursive walks keep the
+/// depth guard that cuts cycles.
+priv fn exported_dirs_c(g: Graph, dep_idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    match cache.exp_dirs.lookup(dep_idx) {
+        .Some(hit) => return hit,
+        .None => (),
+    }
+    let dirs: Vec<str> = []
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    collect_exported_c(g, dep_idx, c, mut dirs, 0u64, mut cache, mut seen)?
+    cache.exp_dirs.insert(dep_idx, dirs.clone())
+    dirs
+}
+
+priv fn collect_exported_c(g: Graph, dep_idx: u64, c: Config, mut dirs: Vec<str>, depth: u64, mut cache: EmitCache, mut seen: Map<u64, bool>) needs { std.sys.Fs } fails { Fault } {
+    // No depth cutoff: the per-walk seen set bounds the walk to
+    // one visit per instance and cuts cycles, so a depth limit
+    // only truncated legitimate transitive dirs (and cached
+    // results depended on the entry depth).
+    if seen.contains(dep_idx) {
         return
     }
+    seen.insert(dep_idx, true)
+    match cache.exp_dirs.lookup(dep_idx) {
+        .Some(hit) => {
+            for d in hit {
+                push_unique_str(mut dirs, d)
+            }
+            return
+        },
+        .None => (),
+    }
+    let dep: Instance = g.instances[dep_idx]
     for d in dep.module.list_prop("export_include_dirs") {
         push_unique_str(mut dirs, join_fs(dep.module.dir, d.clone()))
     }
@@ -744,12 +1079,12 @@ priv fn collect_exported(g: Graph, dep: Instance, c: Config, mut dirs: Vec<str>,
         push_unique_str(mut dirs, extra_deps_dir(dep.module.dir, pat.clone()))
     }
     if dep.module.kind.contains("headers") || dep.module.kind == "filegroup" {
-        for f in src_files(dep.module.clone(), c)? {
+        for f in src_files_c(dep.module, c, mut cache)? {
             push_unique_str(mut dirs, dir_part(f.clone()))
         }
     }
     for r in dep.module.list_prop("export_generated_headers") {
-        for o in ref_outputs(g, dep.variant, r.clone(), c)? {
+        for o in ref_outputs_c(g, dep.variant, r.clone(), c, mut cache)? {
             push_unique_str(mut dirs, dir_part(o.clone()))
         }
     }
@@ -757,8 +1092,7 @@ priv fn collect_exported(g: Graph, dep: Instance, c: Config, mut dirs: Vec<str>,
         for hname in dep.module.list_prop(key) {
             match find_inst(g, dep.variant, hname.clone(), c) {
                 .Some(hidx) => {
-                    let hinst: Instance = g.instances[hidx].clone()
-                    collect_exported(g, hinst, c, mut dirs, depth + 1u64)?
+                    collect_exported_c(g, hidx, c, mut dirs, depth + 1u64, mut cache, mut seen)?
                 },
                 .None => (),
             }
@@ -770,8 +1104,7 @@ priv fn collect_exported(g: Graph, dep: Instance, c: Config, mut dirs: Vec<str>,
         for hname in dep.module.list_prop(key) {
             match find_inst(g, dep.variant, hname.clone(), c) {
                 .Some(hidx) => {
-                    let hinst: Instance = g.instances[hidx].clone()
-                    collect_exported(g, hinst, c, mut dirs, depth + 1u64)?
+                    collect_exported_c(g, hidx, c, mut dirs, depth + 1u64, mut cache, mut seen)?
                 },
                 .None => (),
             }
@@ -779,9 +1112,37 @@ priv fn collect_exported(g: Graph, dep: Instance, c: Config, mut dirs: Vec<str>,
     }
 }
 
-priv fn include_flags(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+/// `COMMON_GLOBAL_INCLUDES` filtered by existence, computed once
+/// per emission instead of 9 filesystem probes per cc module.
+priv fn global_includes_c(c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } {
+    if cache.global_ready {
+        return cache.global_includes.clone()
+    }
+    let out: Vec<str> = []
+    for gd in COMMON_GLOBAL_INCLUDES {
+        let gp: str = join_fs(c.top, gd.clone())
+        if exists_f(gp.clone()) {
+            out.push(gp)
+        }
+    }
+    cache.global_includes = out.clone()
+    cache.global_ready = true
+    out
+}
+
+priv fn include_flags_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    match cache.inc_flags.lookup(idx) {
+        .Some(hit) => return hit,
+        .None => (),
+    }
+    let result: Vec<str> = include_flags_compute_c(g, idx, c, mut cache)?
+    cache.inc_flags.insert(idx, result.clone())
+    result
+}
+
+priv fn include_flags_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
     let dirs: Vec<str> = []
     for d in m.list_prop("local_include_dirs") {
         push_unique_str(mut dirs, join_fs(m.dir, d.clone()))
@@ -792,18 +1153,19 @@ priv fn include_flags(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys
     // Own generated headers/sources live in the gen dir.
     for key in ["generated_headers", "generated_sources"] {
         for r in m.list_prop(key) {
-            for o in ref_outputs(g, inst.variant, r.clone(), c)? {
+            for o in ref_outputs_c(g, inst.variant, r.clone(), c, mut cache)? {
                 push_unique_str(mut dirs, dir_part(o.clone()))
             }
         }
     }
-    // Header-only deps contribute the directories of their headers.
+    // Header-only deps contribute their exported dirs (which for
+    // header-only kinds are the directories of their headers),
+    // transitively, via the memoised exported-dirs walk.
     for hname in m.list_prop("header_libs") {
         match find_inst(g, inst.variant, hname.clone(), c) {
             .Some(hidx) => {
-                let hinst: Instance = g.instances[hidx].clone()
-                for f in src_files(hinst.module.clone(), c)? {
-                    push_unique_str(mut dirs, dir_part(f.clone()))
+                for d in exported_dirs_c(g, hidx, c, mut cache)? {
+                    push_unique_str(mut dirs, d)
                 }
             },
             .None => (),
@@ -819,8 +1181,9 @@ priv fn include_flags(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys
         for dep_name in m.list_prop(key) {
             match find_inst(g, inst.variant, dep_name.clone(), c) {
                 .Some(didx) => {
-                    let dep: Instance = g.instances[didx].clone()
-                    collect_exported(g, dep, c, mut dirs, 0u64)?
+                    for d in exported_dirs_c(g, didx, c, mut cache)? {
+                        push_unique_str(mut dirs, d)
+                    }
                 },
                 .None => (),
             }
@@ -828,11 +1191,8 @@ priv fn include_flags(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys
     }
     // Soong's CommonGlobalIncludes: added to every cc compile when
     // the directory exists in this tree (cc/config/global.go).
-    for gd in COMMON_GLOBAL_INCLUDES {
-        let gp: str = join_fs(c.top, gd.clone())
-        if exists_f(gp.clone()) {
-            push_unique_str(mut dirs, gp)
-        }
+    for gp in global_includes_c(c, mut cache) {
+        push_unique_str(mut dirs, gp)
     }
     let flags: Vec<str> = []
     for d in dirs {
@@ -843,29 +1203,94 @@ priv fn include_flags(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys
     flags
 }
 
-priv fn exported_cflags(g: Graph, idx: u64, c: Config) -> Vec<str> {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+/// Transitive union of `export_cflags` inherited by `idx` from its
+/// cc deps (excluding `idx`'s own, which its compile flags already
+/// carry), memoised per instance like `exported_dirs_c`. The walk
+/// is depth-first over shared/static/header deps with a per-walk
+/// visited set (cuts cycles and repeated subtrees) and a seen set
+/// over flag strings (dep lists can repeat a name via defaults
+/// merge, and the same flag can arrive via several deps).
+/// `exp_cflags[idx]` caches the inherited set for `idx`; a dep's
+/// full contribution is its own `export_cflags` plus its cached
+/// inherited set, so a cache hit short-circuits the subtree.
+priv fn exported_cflags_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> {
+    match cache.exp_cflags.lookup(idx) {
+        .Some(hit) => return hit,
+        .None => (),
+    }
+    let inst: Instance = g.instances[idx]
     let out: Vec<str> = []
+    let seen_flags: Map<str, bool> = Map.new<str, bool>()
+    let visited: Map<u64, bool> = Map.new<u64, bool>()
+    visited.insert(idx, true)
     for key in ["shared_libs", "static_libs", "header_libs"] {
-        for dep_name in m.list_prop(key) {
+        for dep_name in inst.module.list_prop(key) {
             match find_inst(g, inst.variant, dep_name.clone(), c) {
                 .Some(didx) => {
-                    for f in g.instances[didx].module.list_prop("export_cflags") {
-                        out.push(f.clone())
-                    }
+                    collect_exported_cflags_c(g, didx, c, mut out, mut seen_flags, mut visited, mut cache)
                 },
                 .None => (),
             }
         }
     }
+    cache.exp_cflags.insert(idx, out.clone())
     out
 }
 
+priv fn collect_exported_cflags_c(g: Graph, dep_idx: u64, c: Config, mut out: Vec<str>, mut seen_flags: Map<str, bool>, mut visited: Map<u64, bool>, mut cache: EmitCache) {
+    if visited.contains(dep_idx) {
+        return
+    }
+    visited.insert(dep_idx, true)
+    let dep: Instance = g.instances[dep_idx]
+    for f in dep.module.list_prop("export_cflags") {
+        if !seen_flags.contains(f) {
+            seen_flags.insert(f.clone(), true)
+            out.push(f.clone())
+        }
+    }
+    match cache.exp_cflags.lookup(dep_idx) {
+        .Some(hit) => {
+            for f in hit {
+                if !seen_flags.contains(f) {
+                    seen_flags.insert(f.clone(), true)
+                    out.push(f.clone())
+                }
+            }
+            return
+        },
+        .None => (),
+    }
+    for key in ["shared_libs", "static_libs", "header_libs"] {
+        for dep_name in dep.module.list_prop(key) {
+            match find_inst(g, dep.variant, dep_name.clone(), c) {
+                .Some(didx) => {
+                    collect_exported_cflags_c(g, didx, c, mut out, mut seen_flags, mut visited, mut cache)
+                },
+                .None => (),
+            }
+        }
+    }
+}
+
 priv fn push_unique_str(mut v: Vec<str>, s: str) {
-    if !v.contains(s.clone()) {
+    if !v.contains(s) {
         v.push(s.clone())
     }
+}
+
+/// Order-preserving dedup of exact duplicate strings (first
+/// occurrence wins), via a seen set rather than O(n^2) contains.
+priv fn dedup_strs(v: Vec<str>) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let out: Vec<str> = []
+    for s in v.view_of() {
+        if !seen.contains(s) {
+            seen.insert(s.clone(), true)
+            out.push(s.clone())
+        }
+    }
+    out
 }
 
 priv fn flag_list(m: Module, keys: Vec<str>) -> Vec<str> {
@@ -885,64 +1310,71 @@ priv fn is_cpp_source(path: str) -> bool {
 // ---------------------------------------------------------------------
 // Emitters
 
-priv fn emit_instance(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+priv fn emit_instance_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
     let kind: str = m.kind.clone()
+    if kind == "cc_library_headers" || kind == "cc_prebuilt_library_headers" {
+        let empty: Vec<str> = []
+        write_edge(mut w, [headers_marker(c, inst)], "phony", empty, [])?
+        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64 }
+    }
     if kind.starts_with("cc_") && !kind.starts_with("cc_prebuilt") {
-        return emit_cc(mut w, g, idx, c)?
+        return emit_cc_c(mut w, g, idx, c, mut cache)?
     }
     if kind.starts_with("cc_prebuilt") || is_prebuilt_kind(kind) {
-        return emit_prebuilt(mut w, g, idx, c)?
+        return emit_prebuilt(mut w, g, idx, c, mut cache)?
     }
     if kind.starts_with("java_") || kind.starts_with("android_") {
-        return emit_java(mut w, g, idx, c)?
+        return emit_java_c(mut w, g, idx, c, mut cache)?
     }
     if kind == "genrule" || kind == "gensrcs" || kind.ends_with("_genrule") {
-        return emit_genrule(mut w, g, idx, c)?
+        return emit_genrule_c(mut w, g, idx, c, mut cache)?
     }
     if kind == "ndk_library" {
-        let outs: Vec<str> = module_outputs(g, idx, c)?
+        let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
         write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.ndkstub"], "phony", outs, [])?
         return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64 }
     }
     if kind.starts_with("rust_") {
-        return emit_rust(mut w, g, idx, c)?
+        return emit_rust_c(mut w, g, idx, c, mut cache)?
     }
     if kind.starts_with("python_") {
-        return emit_python(mut w, g, idx, c)?
+        return emit_python_c(mut w, g, idx, c, mut cache)?
     }
     if kind.starts_with("sh_") {
         return emit_sh(mut w, g, idx, c)?
     }
     if kind == "filegroup" {
-        let files: Vec<str> = src_files(m.clone(), c)?
+        let files: Vec<str> = filegroup_outputs_c(g, idx, c, mut cache)?
         let marker: str = "${gen_dir(c, inst)}/${inst.base}.group"
         write_edge(mut w, [marker], "phony", files, [])?
         return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64 }
     }
     if kind == "phony" {
-        let ins: Vec<str> = dep_outputs(g, idx, c)?
+        let ins: Vec<str> = dep_outputs_c(g, idx, c, mut cache)?
         write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.phony"], "phony", ins, [])?
-        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64 }
-    }
-    if kind == "cc_library_headers" {
-        let empty: Vec<str> = []
-        write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.headers"], "phony", empty, [])?
         return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64 }
     }
     // Unknown to Slice so far: keep the graph connected with a phony
     // edge over its resolved dependencies rather than failing.
-    let ins2: Vec<str> = dep_outputs(g, idx, c)?
+    let ins2: Vec<str> = dep_outputs_c(g, idx, c, mut cache)?
     write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.unknown"], "phony", ins2, [])?
     EmitStat { edges: 1u64, unknown: 1u64, dup_skipped: 0u64 }
 }
 
 pub fn dep_outputs(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let cache: EmitCache = new_emit_cache()
+    dep_outputs_c(g, idx, c, mut cache)?
+}
+
+priv fn dep_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
     let out: Vec<str> = []
-    for d in g.deps[idx] {
-        for o in module_outputs(g, d, c)? {
-            if !out.contains(o.clone()) {
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for d in g.deps[idx].view_of() {
+        for o in module_outputs_c(g, d, c, mut cache)? {
+            if !seen.contains(o) {
+                seen.insert(o.clone(), true)
                 out.push(o.clone())
             }
         }
@@ -950,21 +1382,35 @@ pub fn dep_outputs(g: Graph, idx: u64, c: Config) -> Vec<str> needs { std.sys.Fs
     out
 }
 
-priv fn emit_cc(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+priv fn emit_cc_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
-    let incs: Vec<str> = include_flags(g, idx, c)?
-    let exp: Vec<str> = exported_cflags(g, idx, c)
+    let incs: Vec<str> = include_flags_c(g, idx, c, mut cache)?
+    let exp: Vec<str> = exported_cflags_c(g, idx, c, mut cache)
     // Soong supplies tree-wide defaults from product config; without
     // one, default to modern standards so AOSP code compiles.
     let c_std: str = m.str_prop("c_std", "gnu17")
     let cpp_std: str = m.str_prop("cpp_std", "gnu++20")
-    let cflags_c: Vec<str> = flag_list(m.clone(), ["cflags", "conlyflags", "clang_cflags"])
+    let base_flags: Vec<str> = m.list_prop("cflags")
+    let cflags_c: Vec<str> = base_flags.clone()
+    for fl in m.list_prop("conlyflags") {
+        cflags_c.push(fl.clone())
+    }
+    for fl in m.list_prop("clang_cflags") {
+        cflags_c.push(fl.clone())
+    }
     if c_std.len() > 0 {
         cflags_c.push("-std=$c_std")
     }
-    let cflags_cpp: Vec<str> = flag_list(m.clone(), ["cflags", "cppflags", "clang_cppflags"])
+    let cpp_flags_list: Vec<str> = m.list_prop("cppflags")
+    let cflags_cpp: Vec<str> = base_flags
+    for fl in cpp_flags_list.clone() {
+        cflags_cpp.push(fl.clone())
+    }
+    for fl in m.list_prop("clang_cppflags") {
+        cflags_cpp.push(fl.clone())
+    }
     if cpp_std.len() > 0 {
         cflags_cpp.push("-std=$cpp_std")
     }
@@ -972,7 +1418,7 @@ priv fn emit_cc(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat n
         cflags_c.push("-fPIC")
         cflags_cpp.push("-fPIC")
     }
-    for f in incs.clone() {
+    for f in incs {
         cflags_c.push(f.clone())
         cflags_cpp.push(f.clone())
     }
@@ -982,75 +1428,92 @@ priv fn emit_cc(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat n
     }
     cflags_c.push("-Wno-unknown-warning-option")
     cflags_cpp.push("-Wno-unknown-warning-option")
-    for f in NO_OVERRIDE_GLOBAL_CFLAGS {
-        cflags_c.push(f.clone())
-        cflags_cpp.push(f.clone())
-    }
-    let edge_cc: str = cc_tool_for(c.clone(), inst.variant.clone())
-    let edge_cxx: str = cxx_tool_for(c.clone(), inst.variant.clone())
-    let edge_sysroot: str = sysroot_flag(c.clone(), inst.variant.clone())
-    let (files, refs) = cc_compile_inputs(g, idx, c)?
+    // NO_OVERRIDE_GLOBAL_CFLAGS is no longer appended per edge: it
+    // is emitted once as the top-level `global_cflags` Ninja
+    // variable and prefixed by the slice_cc_c/slice_cc_cpp rules
+    // (see emit.blood). Keeping the 47 flags off every edge is
+    // the single largest manifest-size saving.
+    // Exact-duplicate flags (defaults merge, repeated -I/-D) are
+    // dropped keeping first occurrence; order is otherwise kept.
+    cflags_c = dedup_strs(cflags_c)
+    cflags_cpp = dedup_strs(cflags_cpp)
+    // Joined once per module instead of once per source edge.
+    let cflags_c_text: str = join_strs(cflags_c, " ")
+    let cflags_cpp_text: str = join_strs(cflags_cpp, " ")
+    let gd: str = gen_dir(c, inst)
+    let edge_cc: str = cc_tool_for(c, inst.variant)
+    let edge_cxx: str = cxx_tool_for(c, inst.variant)
+    let edge_sysroot: str = sysroot_flag(c, inst.variant)
+    let (files, refs) = cc_compile_inputs_c(g, idx, c, mut cache)?
     let objs: Vec<str> = []
-    let all_srcs: Vec<str> = []
-    for f in files.clone() {
-        all_srcs.push(f.clone())
-    }
-    for f in refs.clone() {
-        all_srcs.push(f.clone())
+    let all_srcs: Vec<str> = files
+    for r in refs.view_of() {
+        all_srcs.push(r.clone())
     }
     // Generated `.c`/`.cpp` inputs compile too (`.java` etc. don't);
     // generated headers are implicit deps so they exist before compiling.
     let gen_headers: Vec<str> = []
-    for r in refs.clone() {
+    let gen_seen: Map<str, bool> = Map.new<str, bool>()
+    for r in refs.view_of() {
         if !(r.ends_with(".c") || is_cpp_source(r) || r.ends_with(".s") || r.ends_with(".S")) {
-            if !gen_headers.contains(r.clone()) {
+            if !gen_seen.contains(r) {
+                gen_seen.insert(r.clone(), true)
                 gen_headers.push(r.clone())
             }
         }
     }
     let cc_target: str = c.cc_target(inst.variant)
+    let has_cpp: bool = false
+    let own_rels: Map<str, bool> = Map.new<str, bool>()
     for src in all_srcs {
-        if !(src.ends_with(".c") || is_cpp_source(src) || src.ends_with(".s") || src.ends_with(".S")) {
+        let is_cpp: bool = is_cpp_source(src)
+        if !(src.ends_with(".c") || is_cpp || src.ends_with(".s") || src.ends_with(".S")) {
             continue
         }
-        let obj: str = obj_path(c, inst, src.clone())
-        let (rule, flags): (str, Vec<str>) = if is_cpp_source(src) {
-            ("slice_cc_cpp", cflags_cpp.clone())
+        if is_cpp {
+            has_cpp = true
+        }
+        let rel: str = sanitize_rel(src.clone())
+        // A repeated source (or two sources sanitising to the
+        // same rel) would emit a second rule for the same obj.
+        if own_rels.contains(rel.clone()) {
+            continue
+        }
+        own_rels.insert(rel.clone(), true)
+        let obj: str = "$gd/obj/${rel}.o"
+        let (rule, flags_text): (str, str) = if is_cpp {
+            ("slice_cc_cpp", cflags_cpp_text.clone())
         } else {
-            ("slice_cc_c", cflags_c.clone())
+            ("slice_cc_c", cflags_c_text.clone())
         }
         write_edge_imp(mut w, [obj.clone()], rule, [src.clone()], gen_headers.clone(), [
             Prop { name: "cc_target", value: .Str(cc_target.clone()) },
             Prop { name: "sysroot_flag", value: .Str(edge_sysroot.clone()) },
             Prop { name: "cc", value: .Str(edge_cc.clone()) },
             Prop { name: "cxx", value: .Str(edge_cxx.clone()) },
-            Prop { name: "cflags", value: .Str(join_strs(flags, " ")) },
+            Prop { name: "cflags", value: .Str(flags_text) },
         ])?
-        objs.push(obj.clone())
+        objs.push(obj)
         stat.edges += 1u64
     }
     let kind: str = m.kind.clone()
-    let ld: Vec<str> = flag_list(m.clone(), ["ldflags"])
+    let ld: Vec<str> = dedup_strs(flag_list(m, ["ldflags"]))
     // Dependency link inputs by list kind.
-    let (shared_ins, static_ins, wholes, syslibs) = cc_link_inputs(g, idx, c)?
+    let (shared_ins, static_ins, wholes, syslibs) = cc_link_inputs_c(g, idx, c, mut cache)?
+    let ld_text: str = join_strs(ld, " ")
     let libflags: Vec<str> = []
-    libflags.push(join_strs(syslibs, " "))
+    libflags.push(join_strs(dedup_strs(syslibs), " "))
     if inst.variant.os == c.host_os {
-        for f in m.list_prop("host_ldlibs") {
+        for f in dedup_strs(m.list_prop("host_ldlibs")) {
             libflags.push(f.clone())
         }
     }
-    if wholes.len() > 0 {
-        libflags.push("--whole-archive ${join_strs(escape_paths(wholes.clone()), " ")} --no-whole-archive")
+    let wholes_d: Vec<str> = dedup_strs(wholes.clone())
+    if wholes_d.len() > 0 {
+        libflags.push("--whole-archive ${join_strs(escape_paths(wholes_d.view_of()), " ")} --no-whole-archive")
     }
-    let libs_text: str = join_strs(libflags, " ")
-    let has_cpp: bool = false
-    for s in all_srcs.clone() {
-        if is_cpp_source(s.clone()) {
-            has_cpp = true
-        }
-    }
-    if m.list_prop("cppflags").len() > 0 || m.has_prop("cpp_std") {
+    let libs_text: str = join_strs(dedup_strs(libflags), " ")
+    if cpp_flags_list.len() > 0 || m.has_prop("cpp_std") {
         has_cpp = true
     }
     let shared_rule: str = if has_cpp { "slice_cc_link_shared_cpp" } else { "slice_cc_link_shared" }
@@ -1058,23 +1521,17 @@ priv fn emit_cc(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat n
     // Object/archive outputs referenced via srcs (e.g. cc_object
     // asm from :bcm_object) link directly, unless we already
     // compiled the same source ourselves (duplicate symbols).
-    let own_rels: Vec<str> = []
-    for s in all_srcs.clone() {
-        if s.ends_with(".c") || is_cpp_source(s.clone()) || s.ends_with(".s") || s.ends_with(".S") {
-            let rel: str = sanitize_rel(s.clone())
-            if !own_rels.contains(rel.clone()) {
-                own_rels.push(rel)
-            }
-        }
-    }
+    // `own_rels` was collected in the compile loop above.
     let ref_objs: Vec<str> = []
-    for r in refs.clone() {
+    let ref_seen: Map<str, bool> = Map.new<str, bool>()
+    for r in refs.view_of() {
         if r.ends_with(".o") || r.ends_with(".a") {
             let rel2: str = obj_rel_of(r.clone())
-            if own_rels.contains(rel2.clone()) {
+            if own_rels.contains(rel2) {
                 continue
             }
-            if !ref_objs.contains(r.clone()) {
+            if !ref_seen.contains(r) {
+                ref_seen.insert(r.clone(), true)
                 ref_objs.push(r.clone())
             }
         }
@@ -1082,24 +1539,25 @@ priv fn emit_cc(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat n
     if kind == "cc_library" || kind == "cc_library_shared" || kind == "cc_library_host_shared" {
         let shared_out: str = cc_shared_path(c, inst)
         let ins: Vec<str> = []
-        for o in objs.clone() {
+        for o in objs.view_of() {
             ins.push(o.clone())
         }
-        for o in ref_objs.clone() {
+        for o in ref_objs.view_of() {
             ins.push(o.clone())
         }
-        for o in shared_ins.clone() {
+        for o in shared_ins.view_of() {
             ins.push(o.clone())
         }
-        for o in static_ins.clone() {
+        for o in static_ins.view_of() {
             ins.push(o.clone())
         }
+        let ins: Vec<str> = dedup_strs(ins)
         write_edge(mut w, [shared_out], shared_rule, ins, [
             Prop { name: "cc_target", value: .Str(cc_target.clone()) },
             Prop { name: "sysroot_flag", value: .Str(edge_sysroot.clone()) },
             Prop { name: "cc", value: .Str(edge_cc.clone()) },
             Prop { name: "cxx", value: .Str(edge_cxx.clone()) },
-            Prop { name: "ldflags", value: .Str(join_strs(ld.clone(), " ")) },
+            Prop { name: "ldflags", value: .Str(ld_text.clone()) },
             Prop { name: "libs", value: .Str(libs_text.clone()) },
         ])?
         stat.edges += 1u64
@@ -1107,35 +1565,37 @@ priv fn emit_cc(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat n
     if kind == "cc_library" || kind == "cc_library_static" || kind == "cc_library_host_static" {
         let static_out: str = cc_static_path(c, inst)
         let ar_ins: Vec<str> = []
-        for o in objs.clone() {
+        for o in objs.view_of() {
             ar_ins.push(o.clone())
         }
-        for o in ref_objs.clone() {
+        for o in ref_objs.view_of() {
             ar_ins.push(o.clone())
         }
+        let ar_ins: Vec<str> = dedup_strs(ar_ins)
         write_edge(mut w, [static_out], "slice_cc_ar", ar_ins, [])?
         stat.edges += 1u64
     }
     if kind == "cc_binary" || kind == "cc_test" || kind == "cc_binary_host" || kind == "cc_test_host" || kind == "cc_benchmark" || kind == "cc_benchmark_host" {
         let ins2: Vec<str> = []
-        for o in objs.clone() {
+        for o in objs.view_of() {
             ins2.push(o.clone())
         }
-        for o in ref_objs.clone() {
+        for o in ref_objs.view_of() {
             ins2.push(o.clone())
         }
-        for o in shared_ins.clone() {
+        for o in shared_ins.view_of() {
             ins2.push(o.clone())
         }
-        for o in static_ins.clone() {
+        for o in static_ins.view_of() {
             ins2.push(o.clone())
         }
+        let ins2: Vec<str> = dedup_strs(ins2)
         write_edge(mut w, [cc_exec_path(c, inst)], exec_rule, ins2, [
             Prop { name: "cc_target", value: .Str(cc_target.clone()) },
             Prop { name: "sysroot_flag", value: .Str(edge_sysroot.clone()) },
             Prop { name: "cc", value: .Str(edge_cc.clone()) },
             Prop { name: "cxx", value: .Str(edge_cxx.clone()) },
-            Prop { name: "ldflags", value: .Str(join_strs(ld.clone(), " ")) },
+            Prop { name: "ldflags", value: .Str(ld_text.clone()) },
             Prop { name: "libs", value: .Str(libs_text.clone()) },
         ])?
         stat.edges += 1u64
@@ -1144,9 +1604,19 @@ priv fn emit_cc(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat n
 }
 
 /// (shared inputs, static inputs, whole-archive inputs, -l flags)
-priv fn cc_link_inputs(g: Graph, idx: u64, c: Config) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>) needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+priv fn cc_link_inputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    match cache.link_ins.lookup(idx) {
+        .Some(e) => return (e.shared, e.static_ins, e.wholes, e.syslibs),
+        .None => (),
+    }
+    let r: (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = cc_link_inputs_compute_c(g, idx, c, mut cache)?
+    cache.link_ins.insert(idx, LinkIns { shared: r.0.clone(), static_ins: r.1.clone(), wholes: r.2.clone(), syslibs: r.3.clone() })
+    r
+}
+
+priv fn cc_link_inputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
     let shared_ins: Vec<str> = []
     let static_ins: Vec<str> = []
     let wholes: Vec<str> = []
@@ -1155,11 +1625,13 @@ priv fn cc_link_inputs(g: Graph, idx: u64, c: Config) -> (Vec<str>, Vec<str>, Ve
         cc_link_dep(g, inst, name.clone(), c, mut shared_ins, mut syslibs)
     }
     let static_pairs: Vec<(u64, str)> = []
-    for name in m.list_prop("static_libs") {
-        match find_inst(g, inst.variant, name.clone(), c) {
+    let pair_seen: Map<u64, bool> = Map.new<u64, bool>()
+    let static_names: Vec<str> = m.list_prop("static_libs")
+    for name in static_names.view_of() {
+        match find_inst(g, inst.variant, name, c) {
             .Some(didx) => {
-                let dep: Instance = g.instances[didx].clone()
-                push_pair(mut static_pairs, didx, cc_static_path(c, dep))
+                let dep: Instance = g.instances[didx]
+                push_pair(mut static_pairs, mut pair_seen, didx, cc_static_path(c, dep))
             },
             .None => syslibs.push("-l$name"),
         }
@@ -1167,74 +1639,112 @@ priv fn cc_link_inputs(g: Graph, idx: u64, c: Config) -> (Vec<str>, Vec<str>, Ve
     for name in m.list_prop("whole_static_libs") {
         match find_inst(g, inst.variant, name.clone(), c) {
             .Some(didx) => {
-                let dep: Instance = g.instances[didx].clone()
-                wholes.push(cc_static_path(c, dep))
+                let dep: Instance = g.instances[didx]
+                let wp: str = cc_static_path(c, dep)
+                if !wholes.contains(wp.clone()) {
+                    wholes.push(wp)
+                }
             },
             .None => (),
         }
     }
     for name in m.list_prop("system_shared_libs") {
-        syslibs.push("-l$name")
+        let sl: str = "-l$name"
+        if !syslibs.contains(sl.clone()) {
+            syslibs.push(sl)
+        }
     }
     // Transitive static deps: archives needed by our static deps must
     // follow them on the link line (single-pass archive semantics).
     // Final order is reverse-topological (dependents first) so that
     // defaults-merged library lists cannot invert the order.
-    let seen: Map<u64, bool> = Map.new<u64, bool>()
-    seen.insert(idx, true)
-    for key in ["static_libs", "whole_static_libs"] {
-        for name in m.list_prop(key) {
-            match find_inst(g, inst.variant, name.clone(), c) {
-                .Some(didx) => {
-                    collect_static_transitive(g, didx, c, mut static_pairs, mut seen, 0u64)?
-                },
-                .None => (),
-            }
+    // Each direct dep's ordered closure is memoised per instance
+    // (`static_closure_c`) and merged here with pair-seen dedup;
+    // the final rank sort makes merge order irrelevant.
+    pair_seen.insert(idx, true)
+    for name in static_names.view_of() {
+        match find_inst(g, inst.variant, name, c) {
+            .Some(didx) => {
+                for pr in static_closure_c(g, didx, c, mut cache) {
+                    push_pair(mut static_pairs, mut pair_seen, pr.0, pr.1.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    for name in m.list_prop("whole_static_libs") {
+        match find_inst(g, inst.variant, name.clone(), c) {
+            .Some(didx) => {
+                for pr in static_closure_c(g, didx, c, mut cache) {
+                    push_pair(mut static_pairs, mut pair_seen, pr.0, pr.1.clone())
+                }
+            },
+            .None => (),
         }
     }
     sort_pairs_by_rank_desc(g, mut static_pairs)
-    for pr in static_pairs.clone() {
+    for pr in static_pairs.view_of() {
         static_ins.push(pr.1.clone())
     }
-    (shared_ins, static_ins, wholes, syslibs)
+    (shared_ins, dedup_strs(static_ins), wholes, dedup_strs(syslibs))
 }
 
-priv fn push_pair(mut pairs: Vec<(u64, str)>, idx: u64, path: str) {
-    for pr in pairs.clone() {
-        if pr.1 == path {
-            return
-        }
+/// Appends `(idx, path)` unless `idx` is already in `seen`
+/// (Map dedup, replacing the old O(n) contains scan per insert).
+priv fn push_pair(mut pairs: Vec<(u64, str)>, mut seen: Map<u64, bool>, idx: u64, path: str) {
+    if seen.contains(idx) {
+        return
     }
+    seen.insert(idx, true)
     pairs.push((idx, path.clone()))
 }
 
+/// Reverse-topological order (dependents first): builtin sort by
+/// rank descending. Ranks are unique per instance (topo position),
+/// so the comparator never ties and stability is irrelevant.
 priv fn sort_pairs_by_rank_desc(g: Graph, mut pairs: Vec<(u64, str)>) {
-    let i: u64 = 1
-    while i < pairs.len() {
-        let key: (u64, str) = pairs[i].clone()
-        let j: i64 = i.to_i64() - 1i64
-        while j >= 0i64 && g.rank[pairs[j.to_u64()].0] < g.rank[key.0] {
-            let prev: (u64, str) = pairs[j.to_u64()].clone()
-            pair_replace_at(mut pairs, (j + 1i64).to_u64(), prev)
-            j -= 1i64
-        }
-        pair_replace_at(mut pairs, (j + 1i64).to_u64(), key.clone())
-        i += 1
+    pairs.sort_by { a, b => g.rank[b.0].cmp(g.rank[a.0]) }
+}
+
+/// Ordered transitive static closure of `dep_idx` (itself plus
+/// everything reachable via deps), memoised per instance: a
+/// popular static lib's walk is paid once per emission instead of
+/// once per dependent. Only depth-0 results are cached; recursive
+/// walks keep the per-walk seen guard that cuts cycles (the seen
+/// set bounds the walk, so the old depth-24 cutoff — which
+/// truncated legitimate long chains and made results depend on
+/// the entry depth — is gone).
+priv fn static_closure_c(g: Graph, dep_idx: u64, c: Config, mut cache: EmitCache) -> Vec<(u64, str)> {
+    match cache.static_closure.lookup(dep_idx) {
+        .Some(hit) => return hit,
+        .None => (),
     }
+    let out: Vec<(u64, str)> = []
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    let pair_seen: Map<u64, bool> = Map.new<u64, bool>()
+    collect_static_transitive(g, dep_idx, c, mut out, mut seen, mut pair_seen, mut cache)
+    cache.static_closure.insert(dep_idx, out.clone())
+    out
 }
 
 /// Depth-first collection of transitive static archives (and shared
 /// leaves), dependents before dependencies. Only cc archive/object
 /// producers contribute paths; other kinds are leaves.
-priv fn collect_static_transitive(g: Graph, dep_idx: u64, c: Config, mut out: Vec<(u64, str)>, mut seen: Map<u64, bool>, depth: u64) needs { std.sys.Fs } fails { Fault } {
-    if depth > 24u64 {
-        return
-    }
+priv fn collect_static_transitive(g: Graph, dep_idx: u64, c: Config, mut out: Vec<(u64, str)>, mut seen: Map<u64, bool>, mut pair_seen: Map<u64, bool>, mut cache: EmitCache) {
     if seen.contains(dep_idx) {
         return
     }
     seen.insert(dep_idx, true)
-    let dep: Instance = g.instances[dep_idx].clone()
+    match cache.static_closure.lookup(dep_idx) {
+        .Some(hit) => {
+            for pr in hit {
+                push_pair(mut out, mut pair_seen, pr.0, pr.1.clone())
+            }
+            return
+        },
+        .None => (),
+    }
+    let dep: Instance = g.instances[dep_idx]
     let kind: str = dep.module.kind.clone()
     if kind == "cc_object" {
         // Object outputs are already inside the parent archive (via
@@ -1242,77 +1752,98 @@ priv fn collect_static_transitive(g: Graph, dep_idx: u64, c: Config, mut out: Ve
         return
     }
     if kind.contains("shared") && !kind.contains("static") {
-        push_pair(mut out, dep_idx, cc_shared_path(c, dep))
+        push_pair(mut out, mut pair_seen, dep_idx, cc_shared_path(c, dep))
         return
     }
     let is_archive: bool = kind == "cc_library" || kind == "cc_library_static" || kind == "cc_library_host_static" || kind == "cc_prebuilt_library_static" || kind == "cc_prebuilt_library"
     if is_archive {
-        push_pair(mut out, dep_idx, cc_static_path(c, dep))
+        push_pair(mut out, mut pair_seen, dep_idx, cc_static_path(c, dep))
     }
     if !kind.starts_with("cc_") {
         return
     }
-    for child in g.deps[dep_idx].clone() {
-        collect_static_transitive(g, child, c, mut out, mut seen, depth + 1u64)?
+    for child in g.deps[dep_idx].view_of() {
+        collect_static_transitive(g, child, c, mut out, mut seen, mut pair_seen, mut cache)
     }
 }
 
 priv fn cc_link_dep(g: Graph, from: Instance, name: str, c: Config, mut shared_ins: Vec<str>, mut syslibs: Vec<str>) {
+    // Dep lists may repeat a name (defaults merge); keep the
+    // first occurrence only so link lines do not duplicate.
     if is_system_lib(name.clone()) {
-        syslibs.push("-l$name")
+        let sl: str = "-l$name"
+        if !syslibs.contains(sl.clone()) {
+            syslibs.push(sl)
+        }
         return
     }
     match find_inst(g, from.variant, name.clone(), c) {
         .Some(didx) => {
-            let dep: Instance = g.instances[didx].clone()
-            if dep.module.kind == "cc_library_static" || dep.module.kind == "cc_library_host_static" || dep.module.kind == "cc_prebuilt_library_static" {
-                shared_ins.push(cc_static_path(c, dep))
+            let dep: Instance = g.instances[didx]
+            let p: str = if dep.module.kind == "cc_library_static" || dep.module.kind == "cc_library_host_static" || dep.module.kind == "cc_prebuilt_library_static" {
+                cc_static_path(c, dep)
             } else {
-                shared_ins.push(cc_shared_path(c, dep))
+                cc_shared_path(c, dep)
+            }
+            if !shared_ins.contains(p.clone()) {
+                shared_ins.push(p)
             }
         },
-        .None => syslibs.push("-l$name"),
+        .None => {
+            let sl2: str = "-l$name"
+            if !syslibs.contains(sl2.clone()) {
+                syslibs.push(sl2)
+            }
+        },
     }
 }
 
-priv fn emit_java(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+priv fn emit_java_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
     let kind: str = m.kind.clone()
     if kind == "java_import" || kind == "java_import_host" || kind == "android_library_import" || kind == "android_app_import" || kind == "android_test_import" {
         // Prebuilt jars/apks: expose the source files directly (no
         // generation edges; `module_outputs` names them).
-        let _outs: Vec<str> = module_outputs(g, idx, c)?
+        let _outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
         return stat
     }
-    let srcs_all: Vec<str> = src_files(m.clone(), c)?
+    let srcs_all: Vec<str> = src_files_c(m, c, mut cache)?
     let javas: Vec<str> = []
     for f in srcs_all {
         if f.ends_with(".java") {
             javas.push(f.clone())
         }
     }
+    // Classpath jars are the deps' real outputs (java_import
+    // source jars included) and implicit inputs of the javac edge,
+    // so parallel Ninja cannot start javac before they exist.
+    // Unknown names are omitted from -cp (and not implicit):
+    // a literal name there would point at a nonexistent path.
     let cp_parts: Vec<str> = []
     for key in ["libs", "static_libs"] {
         for name in m.list_prop(key) {
             match find_inst(g, inst.variant, name.clone(), c) {
                 .Some(didx) => {
-                    let dep: Instance = g.instances[didx].clone()
-                    cp_parts.push(java_jar_path(c, dep))
+                    for o in module_outputs_c(g, didx, c, mut cache)? {
+                        cp_parts.push(o.clone())
+                    }
                 },
-                .None => cp_parts.push(name.clone()),
+                .None => (),
             }
         }
     }
-    let javacflags: Vec<str> = flag_list(m.clone(), ["javacflags"])
+    cp_parts = dedup_strs(cp_parts)
+    let javacflags: Vec<str> = flag_list(m, ["javacflags"])
     if cp_parts.len() > 0 {
         javacflags.push("-cp")
-        javacflags.push(join_strs(cp_parts, ":"))
+        javacflags.push(join_strs(cp_parts.clone(), ":"))
     }
-    let classesdir: str = "${gen_dir(c, inst)}/${inst.base}.classes"
-    let stamp: str = "${gen_dir(c, inst)}/${inst.base}.classes.stamp"
-    write_edge(mut w, [stamp.clone()], "slice_javac", javas, [
+    let gd: str = gen_dir(c, inst)
+    let classesdir: str = "$gd/${inst.base}.classes"
+    let stamp: str = "$gd/${inst.base}.classes.stamp"
+    write_edge_imp(mut w, [stamp.clone()], "slice_javac", javas, cp_parts.clone(), [
         Prop { name: "javacflags", value: .Str(join_strs(javacflags, " ")) },
         Prop { name: "classesdir", value: .Str(classesdir.clone()) },
     ])?
@@ -1324,23 +1855,71 @@ priv fn emit_java(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat
     stat
 }
 
-priv fn emit_genrule(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+priv fn emit_genrule_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
     let cmd_template: str = m.str_prop("cmd", "")
-    let inputs: Vec<str> = []
-    for f in src_files(m.clone(), c)? {
-        inputs.push(f.clone())
+    let files: Vec<str> = src_files_c(m, c, mut cache)?
+    if m.kind.clone() == "gensrcs" {
+        let ext: str = m.str_prop("output_extension", "")
+        let gd: str = gen_dir(c, inst)
+        // Tools/tool_files and $(location) labels are implicit
+        // inputs of every per-file gensrcs edge.
+        let extra: Vec<str> = []
+        for pat in m.list_prop("tool_files") {
+            if pat.starts_with(":") || pat.contains(":") {
+                for o in ref_outputs_c(g, inst.variant, pat.clone(), c, mut cache)? {
+                    extra.push(o.clone())
+                }
+            } else {
+                for f2 in expand_pattern_c(m.dir, pat.clone(), mut cache)? {
+                    extra.push(f2.clone())
+                }
+            }
+        }
+        for tname in m.list_prop("tools") {
+            if tname.starts_with(":") || tname.contains(":") {
+                for o in ref_outputs_c(g, inst.variant, tname.clone(), c, mut cache)? {
+                    extra.push(o.clone())
+                }
+            } else {
+                match find_inst(g, inst.variant, tname.clone(), c) {
+                    .Some(tidx) => {
+                        for o in module_outputs_c(g, tidx, c, mut cache)? {
+                            extra.push(o.clone())
+                        }
+                    },
+                    .None => extra.push(join_fs(m.dir, tname.clone())),
+                }
+            }
+        }
+        for f in move files {
+            let bn: str = strip_extension(notdir_of(f.clone()))
+            let out: str = "$gd/$bn$ext"
+            let collected: Vec<str> = []
+            let cmd: str = substitute_genrule_cmd_c(cmd_template, g, inst, [f.clone()], [out.clone()], c, mut cache, mut collected)?
+            let implicit: Vec<str> = extra.clone()
+            for o in label_outputs_c(g, inst, collected, [f.clone(), out.clone()], c, mut cache)? {
+                implicit.push(o.clone())
+            }
+            implicit = dedup_strs(implicit)
+            write_edge_imp(mut w, [out], "slice_genrule", [f.clone()], implicit, [
+                Prop { name: "cmd", value: .Str(cmd) },
+            ])?
+            stat.edges += 1u64
+        }
+        return stat
     }
+    let inputs: Vec<str> = files
     for key in ["tool_files"] {
         for pat in m.list_prop(key) {
-            if pat.starts_with(":") {
-                for o in ref_outputs(g, inst.variant, pat.clone(), c)? {
+            if pat.starts_with(":") || pat.contains(":") {
+                for o in ref_outputs_c(g, inst.variant, pat.clone(), c, mut cache)? {
                     inputs.push(o.clone())
                 }
             } else {
-                for f in expand_pattern(m.dir, pat)? {
+                for f in expand_pattern_c(m.dir, pat, mut cache)? {
                     inputs.push(f.clone())
                 }
             }
@@ -1348,7 +1927,7 @@ priv fn emit_genrule(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitS
     }
     for r in m.list_prop("srcs") {
         if r.starts_with(":") || r.contains(":") {
-            for o in ref_outputs(g, inst.variant, r.clone(), c)? {
+            for o in ref_outputs_c(g, inst.variant, r.clone(), c, mut cache)? {
                 if !inputs.contains(o.clone()) {
                     inputs.push(o.clone())
                 }
@@ -1356,38 +1935,37 @@ priv fn emit_genrule(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitS
         }
     }
     for tname in m.list_prop("tools") {
-        match find_inst(g, inst.variant, tname.clone(), c) {
-            .Some(tidx) => {
-                for o in module_outputs(g, tidx, c)? {
-                    inputs.push(o.clone())
-                }
-            },
-            .None => inputs.push(join_fs(m.dir, tname.clone())),
+        if tname.starts_with(":") || tname.contains(":") {
+            for o in ref_outputs_c(g, inst.variant, tname.clone(), c, mut cache)? {
+                inputs.push(o.clone())
+            }
+        } else {
+            match find_inst(g, inst.variant, tname.clone(), c) {
+                .Some(tidx) => {
+                    for o in module_outputs_c(g, tidx, c, mut cache)? {
+                        inputs.push(o.clone())
+                    }
+                },
+                .None => inputs.push(join_fs(m.dir, tname.clone())),
+            }
         }
     }
-    if m.kind.clone() == "gensrcs" {
-        let ext: str = m.str_prop("output_extension", "")
-        let files: Vec<str> = src_files(m.clone(), c)?
-        for f in move files {
-            let bn: str = strip_extension(notdir_of(f.clone()))
-            let out: str = "${gen_dir(c, inst)}/$bn$ext"
-            let cmd: str = substitute_genrule_cmd(cmd_template, g, inst, [f.clone()], [out.clone()], c)?
-            write_edge(mut w, [out], "slice_genrule", [f.clone()], [
-                Prop { name: "cmd", value: .Str(cmd) },
-            ])?
-            stat.edges += 1u64
-        }
-        return stat
-    }
+    let gd: str = gen_dir(c, inst)
     let outs: Vec<str> = []
     for o in m.list_prop("out") {
-        outs.push("${gen_dir(c, inst)}/$o")
+        outs.push("$gd/$o")
     }
     if outs.len() == 0 {
         return stat
     }
-    let cmd2: str = substitute_genrule_cmd(cmd_template.clone(), g, inst, inputs.view_of(), outs.view_of(), c)?
-    write_edge(mut w, outs.clone(), "slice_genrule", inputs, [
+    let collected2: Vec<str> = []
+    let cmd2: str = substitute_genrule_cmd_c(cmd_template.clone(), g, inst, inputs.view_of(), outs.view_of(), c, mut cache, mut collected2)?
+    let mut_exclude: Vec<str> = inputs.clone()
+    for o in outs.view_of() {
+        mut_exclude.push(o.clone())
+    }
+    let implicit2: Vec<str> = label_outputs_c(g, inst, collected2, mut_exclude, c, mut cache)?
+    write_edge_imp(mut w, outs.clone(), "slice_genrule", inputs, implicit2, [
         Prop { name: "cmd", value: .Str(cmd2) },
     ])?
     stat.edges += 1u64
@@ -1399,6 +1977,50 @@ priv fn emit_genrule(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitS
 /// rule commands, not inside edge variable values like ours. Any
 /// other `$` is escaped for Ninja first, so shell `$(...)` survives.
 pub fn substitute_genrule_cmd(cmd: str, g: Graph, inst: Instance, inputs: [str], outs: [str], c: Config) -> str needs { std.sys.Fs } fails { Fault } {
+    let cache: EmitCache = new_emit_cache()
+    let collected: Vec<str> = []
+    substitute_genrule_cmd_c(cmd, g, inst, inputs, outs, c, mut cache, mut collected)?
+}
+
+/// Outputs of labels collected from `$(location)`/`$(locations)`
+/// substitution, normalised (`:name`, `name:file`, `//pkg:name`)
+/// through `ref_outputs_c`, deduped and minus `exclude` (the
+/// edge's explicit inputs/outputs). These become implicit deps so
+/// the files the command embeds exist before the edge runs.
+priv fn label_outputs_c(g: Graph, inst: Instance, labels: Vec<str>, exclude: Vec<str>, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let excl: Map<str, bool> = Map.new<str, bool>()
+    for e in exclude.view_of() {
+        excl.insert(e.clone(), true)
+    }
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for label in labels {
+        let norm: str = label.clone()
+        if norm.starts_with("//") {
+            let colon: i64 = -1i64
+            let i: u64 = 0
+            while i < norm.len() {
+                if colon < 0i64 && norm.byte(i) == ':' {
+                    colon = i.to_i64()
+                }
+                i += 1
+            }
+            if colon >= 0i64 {
+                let stripped: str = norm[(colon.to_u64() + 1u64)..norm.len()].clone()
+                norm = stripped
+            }
+        }
+        for o in ref_outputs_c(g, inst.variant, norm.clone(), c, mut cache)? {
+            if !excl.contains(o) && !seen.contains(o) {
+                seen.insert(o.clone(), true)
+                out.push(o.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn substitute_genrule_cmd_c(cmd: str, g: Graph, inst: Instance, inputs: [str], outs: [str], c: Config, mut cache: EmitCache, mut collected: Vec<str>) -> str needs { std.sys.Fs } fails { Fault } {
     // Protect original `$$`, escape remaining `$` for Ninja, then
     // substitute macros (now spelled `$$(...)`), then restore.
     let dd: str = "\u{24}\u{24}"
@@ -1414,7 +2036,8 @@ pub fn substitute_genrule_cmd(cmd: str, g: Graph, inst: Instance, inputs: [str],
                         let inside: str = out[after..end].clone()
                         let repl_parts: Vec<str> = []
                         for label in split_words(inside) {
-                            repl_parts.push(resolve_label(g, inst.clone(), label, c)?)
+                            collected.push(label.clone())
+                            repl_parts.push(resolve_label_c(g, inst, label, c, mut cache)?)
                         }
                         let repl: str = join_strs(repl_parts, " ")
                         out = "${out[0..start]}$repl${out[(end + 1)..out.len()]}"
@@ -1433,7 +2056,8 @@ pub fn substitute_genrule_cmd(cmd: str, g: Graph, inst: Instance, inputs: [str],
                 match find_str_from(out.clone(), ")", after) {
                     .Some(end) => {
                         let name: str = trim(out[after..end].clone())
-                        let repl: str = resolve_label(g, inst.clone(), name, c)?
+                        collected.push(name.clone())
+                        let repl: str = resolve_label_c(g, inst, name, c, mut cache)?
                         out = "${out[0..start]}$repl${out[(end + 1)..out.len()]}"
                     },
                     .None => break,
@@ -1456,6 +2080,11 @@ pub fn substitute_genrule_cmd(cmd: str, g: Graph, inst: Instance, inputs: [str],
 /// Resolves a genrule label (`:name`, `//pkg:name`, `name`) to its
 /// escaped output paths, or the bare name when unknown.
 pub fn resolve_label(g: Graph, inst: Instance, label: str, c: Config) -> str needs { std.sys.Fs } fails { Fault } {
+    let cache: EmitCache = new_emit_cache()
+    resolve_label_c(g, inst, label, c, mut cache)?
+}
+
+priv fn resolve_label_c(g: Graph, inst: Instance, label: str, c: Config, mut cache: EmitCache) -> str needs { std.sys.Fs } fails { Fault } {
     let name: str = label.clone()
     if name.starts_with("//") {
         let last_colon: i64 = -1i64
@@ -1476,25 +2105,63 @@ pub fn resolve_label(g: Graph, inst: Instance, label: str, c: Config) -> str nee
         name = stripped2
     }
     match find_inst(g, inst.variant, name.clone(), c) {
-        .Some(idx2) => join_paths_ninja(module_outputs(g, idx2, c)?),
+        .Some(idx2) => join_paths_ninja(module_outputs_c(g, idx2, c, mut cache)?),
         .None => name.clone(),
     }
 }
 
-priv fn emit_prebuilt(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
-    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
+/// (source, dest) pairs a prebuilt module copies: the single
+/// `src` (dest = `prebuilt_dest`) or every expanded `srcs`
+/// glob/ref file (dest = gen dir + sanitised module-relative
+/// path, so subdirectories cannot collide). `module_outputs`
+/// advertises exactly these dests.
+priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<(str, str)> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let gd: str = gen_dir(c, inst)
+    let pairs: Vec<(str, str)> = []
+    let seen_dest: Map<str, bool> = Map.new<str, bool>()
     let src: str = m.str_prop("src", "")
-    let dest: str = prebuilt_dest(c, inst)
     if src.len() > 0 {
-        write_edge(mut w, [dest], "slice_copy", [join_fs(m.dir, src)], [])?
-        stat.edges += 1u64
-        return stat
+        if src.starts_with(":") || src.contains(":") {
+            for o in ref_outputs_c(g, inst.variant, src.clone(), c, mut cache)? {
+                let d: str = "$gd/${sanitize_rel(o.clone())}"
+                if !seen_dest.contains(d) {
+                    seen_dest.insert(d.clone(), true)
+                    pairs.push((o.clone(), d))
+                }
+            }
+        } else {
+            pairs.push((join_fs(m.dir, src), prebuilt_dest(c, inst)))
+        }
+        return pairs
     }
-    for s in m.list_prop("srcs") {
-        let d: str = "${gen_dir(c, inst)}/${notdir_of(s.clone())}"
-        write_edge(mut w, [d], "slice_copy", [join_fs(m.dir, s.clone())], [])?
+    for pat in m.list_prop("srcs") {
+        if pat.starts_with(":") || pat.contains(":") {
+            for o in ref_outputs_c(g, inst.variant, pat.clone(), c, mut cache)? {
+                let d2: str = "$gd/${sanitize_rel(o.clone())}"
+                if !seen_dest.contains(d2) {
+                    seen_dest.insert(d2.clone(), true)
+                    pairs.push((o.clone(), d2))
+                }
+            }
+        } else {
+            for f in expand_pattern_c(m.dir, pat.clone(), mut cache)? {
+                let d3: str = "$gd/${sanitize_rel(module_rel(m.dir, f.clone()))}"
+                if !seen_dest.contains(d3) {
+                    seen_dest.insert(d3.clone(), true)
+                    pairs.push((f.clone(), d3))
+                }
+            }
+        }
+    }
+    pairs
+}
+
+priv fn emit_prebuilt(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
+    for pr in prebuilt_src_dests_c(g, idx, c, mut cache)? {
+        write_edge(mut w, [pr.1.clone()], "slice_copy", [pr.0.clone()], [])?
         stat.edges += 1u64
     }
     stat
@@ -1503,11 +2170,13 @@ priv fn emit_prebuilt(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> Emit
 // ---------------------------------------------------------------------
 // Bridge outputs (Soong's singletons, Slice-sized)
 
-priv fn emit_rust(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
-    let root: str = rust_root(m.clone())
+    // Expand `srcs` globs first (`src/**/*.rs` is the norm);
+    // the raw-pattern `rust_root` fallback only sees literals.
+    let (root, other_rs) = rust_root_c(m, c, mut cache)?
     if root.len() == 0 {
         stat.unknown += 1u64
         return stat
@@ -1518,8 +2187,8 @@ priv fn emit_rust(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat
         for dep_name in m.list_prop(key) {
             match find_inst(g, inst.variant, dep_name.clone(), c) {
                 .Some(didx) => {
-                    let dep: Instance = g.instances[didx].clone()
-                    let crate_name: str = crate_name_of(dep.clone())
+                    let dep: Instance = g.instances[didx]
+                    let crate_name: str = crate_name_of(dep)
                     let path: str = rust_output(c, dep)
                     externs.push("--extern $crate_name=$path")
                     implicit.push(path.clone())
@@ -1528,24 +2197,30 @@ priv fn emit_rust(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat
             }
         }
     }
+    // $in is the crate root only; sibling sources and shared-lib
+    // outputs are implicit deps (ordering, not positional input).
     let ins: Vec<str> = [root.clone()]
+    for f in other_rs.view_of() {
+        implicit.push(f.clone())
+    }
     for dep_name in m.list_prop("shared_libs") {
         match find_inst(g, inst.variant, dep_name.clone(), c) {
             .Some(didx) => {
-                for o in module_outputs(g, didx, c)? {
-                    ins.push(o.clone())
+                for o in module_outputs_c(g, didx, c, mut cache)? {
+                    implicit.push(o.clone())
                 }
             },
             .None => (),
         }
     }
+    implicit = dedup_strs(implicit)
     let edition: str = m.str_prop("edition", "2021")
     let opt_level: str = m.str_prop("opt_level", "2")
-    let out: str = rust_output(c, inst.clone())
+    let out: str = rust_output(c, inst)
     write_edge_imp(mut w, [out], "slice_rustc", ins, implicit, [
         Prop { name: "edition", value: .Str(edition) },
         Prop { name: "crate_type", value: .Str(crate_type_of(m.kind.clone())) },
-        Prop { name: "crate_name", value: .Str(crate_name_of(inst.clone())) },
+        Prop { name: "crate_name", value: .Str(crate_name_of(inst)) },
         Prop { name: "rustflags", value: .Str(join_strs(m.list_prop("rustflags"), " ")) },
         Prop { name: "opt_level", value: .Str(opt_level) },
         Prop { name: "externs", value: .Str(join_strs(externs, " ")) },
@@ -1554,39 +2229,40 @@ priv fn emit_rust(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat
     stat
 }
 
-priv fn emit_python(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+priv fn emit_python_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
     if m.kind.clone() == "python_library" || m.kind.clone() == "python_library_host" {
-        let files: Vec<str> = src_files(m.clone(), c)?
-        write_edge(mut w, ["${gen_dir(c, inst.clone())}/${inst.base}.pylib"], "phony", files, [])?
+        let files: Vec<str> = src_files_c(m, c, mut cache)?
+        write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.pylib"], "phony", files, [])?
         stat.edges += 1u64
         return stat
     }
     // Stage sources preserving module-relative layout (packages).
-    let stagedir: str = "${gen_dir(c, inst.clone())}/pyroot"
+    let stagedir: str = "${gen_dir(c, inst)}/pyroot"
+    let files: Vec<str> = src_files_c(m, c, mut cache)?
     let ins: Vec<str> = []
-    for f in src_files(m.clone(), c)? {
-        let rel: str = module_rel(m.dir.clone(), f.clone())
+    for f in files.view_of() {
+        let rel: str = module_rel(m.dir, f)
         let dest: str = "$stagedir/$rel"
         write_edge(mut w, [dest.clone()], "slice_copy", [f.clone()], [])?
         stat.edges += 1u64
         if !ins.contains(dest.clone()) {
-            ins.push(dest.clone())
+            ins.push(dest)
         }
     }
     for dep_name in m.list_prop("libs") {
         match find_inst(g, inst.variant, dep_name.clone(), c) {
             .Some(didx) => {
-                let dep: Instance = g.instances[didx].clone()
-                for o in module_outputs(g, didx, c)? {
+                let dep: Instance = g.instances[didx]
+                for o in module_outputs_c(g, didx, c, mut cache)? {
                     let rel2: str = module_rel(dep.module.dir.clone(), o.clone())
                     let dest2: str = "$stagedir/$rel2"
                     write_edge(mut w, [dest2.clone()], "slice_copy", [o.clone()], [])?
                     stat.edges += 1u64
                     if !ins.contains(dest2.clone()) {
-                        ins.push(dest2.clone())
+                        ins.push(dest2)
                     }
                 }
             },
@@ -1601,13 +2277,13 @@ priv fn emit_python(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitSt
     }
     let main_name: str = m.str_prop("main", "")
     let main_py: str = ""
-    for f in src_files(m.clone(), c)? {
+    for f in files.view_of() {
         let bn: str = notdir_of(f.clone())
         if bn == main_name || bn == "$main_name.py" {
-            main_py = module_rel(m.dir.clone(), f.clone())
+            main_py = module_rel(m.dir, f)
         }
     }
-    write_edge(mut w, ["${gen_dir(c, inst.clone())}/$out_name"], "slice_python_zip", ins, [
+    write_edge(mut w, ["${gen_dir(c, inst)}/$out_name"], "slice_python_zip", ins, [
         Prop { name: "main_py", value: .Str(main_py) },
         Prop { name: "srcdir", value: .Str(stagedir.clone()) },
     ])?
@@ -1627,8 +2303,8 @@ pub fn module_rel(m_dir: str, f: str) -> str {
 
 
 priv fn emit_sh(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx].clone()
-    let m: Module = inst.module.clone()
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64 }
     let src: str = m.str_prop("src", "")
     if src.len() == 0 {
@@ -1641,7 +2317,7 @@ priv fn emit_sh(mut w: NinjaWriter, g: Graph, idx: u64, c: Config) -> EmitStat n
     } else {
         notdir_of(src.clone())
     }
-    write_edge(mut w, ["${gen_dir(c, inst.clone())}/$out_name"], "slice_copy_exec", [join_fs(m.dir, src)], [])?
+    write_edge(mut w, ["${gen_dir(c, inst)}/$out_name"], "slice_copy_exec", [join_fs(m.dir, src)], [])?
     stat.edges += 1u64
     stat
 }
@@ -1668,43 +2344,57 @@ pub fn make_class(kind: str) -> str {
 /// Emits `Android-<product>.mk`-style stubs so `Android.mk` files can
 /// depend on Slice modules by name (Soong's `androidmk` singleton).
 pub fn emit_mk_stubs(g: Graph, c: Config, path: str) -> u64 needs { std.sys.Fs } fails { Fault } {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("# Generated by Slice. Do not edit.\n")
+    let w: NinjaWriter = NinjaWriter.open(path.clone())?
+    let cache: EmitCache = new_emit_cache()
+    let count: u64 = try {
+        emit_mk_stubs_inner(mut w, g, c, mut cache)?
+    } catch {
+        Fault { msg } => {
+            NinjaWriter.abort(move w)
+            fail Fault { msg: msg.clone() }
+        },
+    }
+    NinjaWriter.finish(move w)?
+    count
+}
+
+priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: EmitCache) -> u64 needs { std.sys.Fs } fails { Fault } {
+    w.line("# Generated by Slice. Do not edit.")?
     let seen: Map<str, bool> = Map.new<str, bool>()
     let count: u64 = 0u64
     for idx in 0..g.instances.len() {
         if !g.keep[idx] {
             continue
         }
-        let inst: Instance = g.instances[idx].clone()
-        if seen.contains(inst.base.clone()) {
+        let inst: Instance = g.instances[idx]
+        if seen.contains(inst.base) {
             continue
         }
         seen.insert(inst.base.clone(), true)
-        let outs: Vec<str> = module_outputs(g, idx, c)?
+        let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
         let primary: str = if outs.len() > 0 {
             outs[0].clone()
         } else {
             ""
         }
-        b.push_str("include $(CLEAR_VARS)\n")
-        b.push_str("LOCAL_MODULE := ${inst.base}\n")
-        b.push_str("LOCAL_MODULE_CLASS := ${make_class(inst.module.kind.clone())}\n")
+        w.line("include $(CLEAR_VARS)")?
+        w.line("LOCAL_MODULE := ${inst.base}")?
+        w.line("LOCAL_MODULE_CLASS := ${make_class(inst.module.kind.clone())}")?
         if primary.len() > 0 {
-            b.push_str("LOCAL_PREBUILT_MODULE_FILE := $primary\n")
+            w.line("LOCAL_PREBUILT_MODULE_FILE := $primary")?
         }
         let reqs: Vec<str> = []
-        for d in g.deps[idx] {
+        for d in g.deps[idx].view_of() {
             reqs.push(g.instances[d].base.clone())
         }
         if reqs.len() > 0 {
             let req_text: str = join_strs(reqs, " ")
-            b.push_str("LOCAL_REQUIRED_MODULES := $req_text\n")
+            w.line("LOCAL_REQUIRED_MODULES := $req_text")?
         }
-        b.push_str("include $(BUILD_PREBUILT)\n\n")
+        w.line("include $(BUILD_PREBUILT)")?
+        w.line("")?
         count += 1u64
     }
-    write_text_f(path, bytes_to_str(b))?
     count
 }
 
@@ -1740,8 +2430,22 @@ pub fn json_escape(s: str) -> str {
 
 /// Emits a `module-info.json` in Kati's shape (subset).
 pub fn emit_module_info(g: Graph, c: Config, path: str) -> u64 needs { std.sys.Fs } fails { Fault } {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("{\"modules\": [")
+    let w: NinjaWriter = NinjaWriter.open(path.clone())?
+    let cache: EmitCache = new_emit_cache()
+    let count: u64 = try {
+        emit_module_info_inner(mut w, g, c, mut cache)?
+    } catch {
+        Fault { msg } => {
+            NinjaWriter.abort(move w)
+            fail Fault { msg: msg.clone() }
+        },
+    }
+    NinjaWriter.finish(move w)?
+    count
+}
+
+priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: EmitCache) -> u64 needs { std.sys.Fs } fails { Fault } {
+    w.buf.push_str("{\"modules\": [")
     let seen: Map<str, bool> = Map.new<str, bool>()
     let count: u64 = 0u64
     let first: bool = true
@@ -1749,23 +2453,23 @@ pub fn emit_module_info(g: Graph, c: Config, path: str) -> u64 needs { std.sys.F
         if !g.keep[idx] {
             continue
         }
-        let inst: Instance = g.instances[idx].clone()
+        let inst: Instance = g.instances[idx]
         let base: str = inst.base.clone()
         // One entry per (name, variant) for cc; dedupe identical names
         // of the plain variant.
         let key: str = "${inst.base}@${variant_key(inst.variant)}"
-        if seen.contains(key.clone()) {
+        if seen.contains(key) {
             continue
         }
-        seen.insert(key.clone(), true)
-        let outs: Vec<str> = module_outputs(g, idx, c)?
+        seen.insert(move key, true)
+        let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
         let primary: str = if outs.len() > 0 {
             outs[0].clone()
         } else {
             ""
         }
         if !first {
-            b.push_str(", ")
+            w.buf.push_str(", ")
         }
         first = false
         let kind_text: str = json_escape(inst.module.kind.clone())
@@ -1776,19 +2480,21 @@ pub fn emit_module_info(g: Graph, c: Config, path: str) -> u64 needs { std.sys.F
         } else {
             "false"
         }
-        b.push_str("{\"name\": \"${json_escape(base)}\", \"kind\": \"$kind_text\", \"class\": \"$class_text\", \"path\": \"$path_text\", \"from_mk\": $from_mk_text, \"deps\": [")
+        w.buf.push_str("{\"name\": \"${json_escape(base)}\", \"kind\": \"$kind_text\", \"class\": \"$class_text\", \"path\": \"$path_text\", \"from_mk\": $from_mk_text, \"deps\": [")
         let first_dep: bool = true
-        for d in g.deps[idx] {
+        for d in g.deps[idx].view_of() {
             if !first_dep {
-                b.push_str(", ")
+                w.buf.push_str(", ")
             }
             first_dep = false
-            b.push_str("\"${json_escape(g.instances[d].base.clone())}\"")
+            w.buf.push_str("\"${json_escape(g.instances[d].base.clone())}\"")
         }
-        b.push_str("]}")
+        w.buf.push_str("]}")
+        if w.buf.len() >= FLUSH_AT {
+            NinjaWriter.flush(mut w)?
+        }
         count += 1u64
     }
-    b.push_str("]}\n")
-    write_text_f(path, bytes_to_str(b))?
+    w.buf.push_str("]}\n")
     count
 }

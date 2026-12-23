@@ -29,12 +29,16 @@ priv fn test_config() -> Config {
     Config.defaults(".", "linux", "x86_64")
 }
 
+priv fn graph_of(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all: bool) -> Graph needs { std.tasks.Tasks } fails { Fault } {
+    build_graph(move raw, c, targets, emit_all)?
+}
+
 test "defaults lists prepend and scalars are inherited" {
     let defaults: Module = with_prop(mod1("cc_defaults", "libfoo_defaults", "pkg"), "cflags", strs_value(["-DDEF"]))
     let lib: Module = with_prop(mod1("cc_library", "libfoo", "pkg"), "defaults", strs_value(["libfoo_defaults"]))
     let lib2: Module = with_prop(lib, "srcs", strs_value(["foo.c"]))
     let lib3: Module = with_prop(lib2, "cflags", strs_value(["-DOWN"]))
-    let g: Graph = build_graph([defaults, lib3], test_config(), [], true)?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [defaults, lib3], test_config(), [], true)? }
     // cc_library expands to android/arm64 + linux/x86_64 variants.
     assert g.instances.len() == 2u64
     let flags: Vec<str> = g.instances[0].module.list_prop("cflags")
@@ -47,7 +51,7 @@ test "variant-aware dependency resolution" {
     let lib: Module = with_prop(mod1("cc_library", "libfoo", "pkg"), "srcs", strs_value(["foo.c"]))
     let bin: Module = with_prop(mod1("cc_binary", "tool", "pkg"), "shared_libs", strs_value(["libfoo"]))
     let bin2: Module = with_prop(bin, "srcs", strs_value(["main.c"]))
-    let g: Graph = build_graph([lib, bin2], test_config(), [], true)?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib, bin2], test_config(), [], true)? }
     // libfoo: device+host variants; tool: device only. One dep edge.
     let dep_edges: u64 = 0u64
     for e in g.deps {
@@ -61,7 +65,7 @@ test "conditional arch properties apply per variant" {
     lib = with_prop(lib, "srcs", strs_value(["foo.c"]))
     let arch_fields: Vec<Prop> = [Prop { name: "arm64", value: .Struct([Prop { name: "srcs", value: strs_value(["arm64.c"]) }]) }]
     lib = with_prop(lib, "arch", .Struct(arch_fields))
-    let g: Graph = build_graph([lib], test_config(), [], true)?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], test_config(), [], true)? }
     let saw_arm64_src: bool = false
     for inst in g.instances {
         if inst.variant.arch == "arm64" && inst.module.list_prop("srcs").contains("arm64.c") {
@@ -75,7 +79,7 @@ test "dependency cycles are reported" {
     let a: Module = with_prop(mod1("cc_library", "a", "pkg"), "shared_libs", strs_value(["b"]))
     let b: Module = with_prop(mod1("cc_library", "b", "pkg"), "shared_libs", strs_value(["a"]))
     let err: bool = try {
-        let _g: Graph = build_graph([a, b], test_config(), [], true)?
+        let _g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [a, b], test_config(), [], true)? }
         false
     } catch {
         Fault { .. } => true,
@@ -90,7 +94,7 @@ test "generated_headers references pull genrules into the closure" {
     let lib1: Module = with_prop(lib0, "srcs", strs_value(["foo.c"]))
     let lib: Module = with_prop(lib1, "generated_headers", strs_value([":genhdr"]))
     // Target-directed: building only libfoo must include the genrule.
-    let g: Graph = build_graph([gen, lib], test_config(), ["libfoo"], false)?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [gen, lib], test_config(), ["libfoo"], false)? }
     let found_gen: bool = false
     let i: u64 = 0
     while i < g.instances.len() {
@@ -105,7 +109,7 @@ test "generated_headers references pull genrules into the closure" {
 test "companion types may share a module name" {
     let ndk: Module = mod1("ndk_library", "libz", "pkg")
     let lib: Module = with_prop(mod1("cc_library", "libz", "pkg"), "srcs", strs_value(["z.c"]))
-    let g: Graph = build_graph([ndk, lib], test_config(), [], true)?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [ndk, lib], test_config(), [], true)? }
     // ndk_library (common) + cc_library (android + host variants).
     assert g.instances.len() == 3u64
 }
@@ -134,7 +138,7 @@ test "soong_config variables apply by namespace" {
         Prop { name: "soong_config.acme.board", value: .Str("soc_a") },
         Prop { name: "soong_config.acme.feature", value: .Bool(true) },
     ]
-    let g: Graph = build_graph([ctype, lib], cfg, [], true)?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [ctype, lib], cfg, [], true)? }
     assert g.instances.len() == 1u64
     let flags: Vec<str> = g.instances[0].module.list_prop("cflags")
     assert flags.contains("-DSOC_A")
@@ -142,12 +146,1097 @@ test "soong_config variables apply by namespace" {
     assert !flags.contains("-DGENERIC")
 }
 
+test "tuple select any bindings substitute condition values" {
+    let text: str = "genrule {\n    name: \"g\",\n    out: [\"out.txt\"],\n    cmd: select((\n        soong_config_variable(\"sdk\", \"PLATFORM_SDK_VERSION\"),\n        soong_config_variable(\"sdk\", \"PLATFORM_VERSION_CODENAME\"),\n    ), {\n        (any @ sdk_ver, any @ codename): \"echo \" + sdk_ver + \" \" + codename,\n        (default, default): \"false\",\n    }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let sel: Value = prop_value(mods[0], "cmd")
+    let sel_fields: Vec<Prop> = match sel { .Struct(fs) => fs, _ => [] }
+    assert sel_fields.len() == 2u64
+    let case_fields: Vec<Prop> = match sel_fields[1].value { .Struct(fs) => fs, _ => [] }
+    assert case_fields.len() == 2u64
+    assert case_fields[0].name == "(any @sdk_ver,any @codename)"
+    assert case_fields[1].name == "(default,default)"
+    let cfg: Config = test_config()
+    cfg.product_variables = [
+        Prop { name: "soong_config.sdk.PLATFORM_SDK_VERSION", value: .Str("36") },
+        Prop { name: "soong_config.sdk.PLATFORM_VERSION_CODENAME", value: .Str("Baklava") },
+    ]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, cfg, [], true)? }
+    assert g.instances.len() == 1u64
+    assert g.instances[0].module.str_prop("cmd", "") == "echo 36 Baklava"
+}
+
+test "select any skips undefined values and unset drops properties" {
+    let text: str = "genrule {\n    name: \"g\",\n    out: [\"out.txt\"],\n    cmd: select(soong_config_variable(\"sdk\", \"MISSING\"), {\n        any @ v: \"bound \" + v,\n        default: \"fallback\",\n    }),\n    enabled: select(arch(), {\n        default: unset,\n    }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    assert g.instances.len() == 1u64
+    assert g.instances[0].module.str_prop("cmd", "") == "fallback"
+    assert !g.instances[0].module.has_prop("enabled")
+}
+
+test "par_map with captured value" {
+    let note: str = "x"
+    let out: Vec<u64> = provide { std.tasks.PoolTasks } {
+        std.tasks.par_map([1u64, 2u64, 3u64], { v => v + note.len() })
+    }
+    assert out.len() == 3u64
+    assert out[0] == 2u64
+}
+
 test "unknown targets are reported" {
     let err: bool = try {
-        let _g: Graph = build_graph([], test_config(), ["nope"], false)?
+        let _g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [], test_config(), ["nope"], false)? }
         false
     } catch {
         Fault { .. } => true,
     }
     assert err
 }
+
+// ---------------------------------------------------------------------
+// Additional regression/parity coverage (helpers prefixed gt_).
+// ---------------------------------------------------------------------
+
+priv fn gt_num(n: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u64(n)
+    bytes_to_str(b)
+}
+
+priv fn gt_variant(os: str, arch: str) -> Variant {
+    Variant { os: os.clone(), arch: arch.clone() }
+}
+
+/// 0 when absent, else instance index + 1 (so 0 remains "not found").
+priv fn gt_find(g: Graph, name: str) -> u64 {
+    let i: u64 = 0u64
+    while i < g.instances.len() {
+        if g.instances[i].base == name {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn gt_find_variant(g: Graph, name: str, os: str, arch: str) -> u64 {
+    let i: u64 = 0u64
+    while i < g.instances.len() {
+        let inst: Instance = g.instances[i]
+        if inst.base == name && inst.variant.os == os && inst.variant.arch == arch {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn gt_edges_total(g: Graph) -> u64 {
+    let total: u64 = 0u64
+    for e in g.deps {
+        total += e.len()
+    }
+    total
+}
+
+priv fn gt_keep_count(g: Graph) -> u64 {
+    let kept: u64 = 0u64
+    for k in g.keep {
+        if k {
+            kept += 1u64
+        }
+    }
+    kept
+}
+
+priv fn gt_warn_has(g: Graph, needle: str) -> bool {
+    for w in g.warnings {
+        if w.contains(needle.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn gt_err(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all: bool) -> bool needs { std.tasks.Tasks } {
+    try {
+        let _g: Graph = graph_of(move raw, c, targets, emit_all)?
+        false
+    } catch {
+        Fault { .. } => true,
+    }
+}
+
+priv fn gt_same_u64s(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gt_same_strs(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gt_list_of(v: Value) -> Vec<str> {
+    match v {
+        .List(items) => {
+            let out: Vec<str> = []
+            for it in items {
+                if it is .Str(s) {
+                    out.push(s.clone())
+                }
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn gt_struct_list(v: Value, key: str) -> Vec<str> {
+    match v {
+        .Struct(fields) => {
+            for f in fields {
+                if f.name == key {
+                    return gt_list_of(f.value.clone())
+                }
+            }
+            []
+        },
+        _ => [],
+    }
+}
+
+priv fn gt_str_of(v: Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn gt_depmod(kind: str, name: str, deps: Vec<str>) -> Module {
+    let m: Module = with_prop(mod1(kind, name, "pkg"), "srcs", strs_value(["x.c"]))
+    if deps.len() > 0u64 {
+        with_prop(m, "shared_libs", strs_value(deps))
+    } else {
+        m
+    }
+}
+
+/// Fresh a->b->c chain plus unrelated d, as genrules using `deps`.
+priv fn gt_chain() -> Vec<Module> {
+    let a: Module = with_prop(with_prop(mod1("genrule", "a", "pkg"), "out", strs_value(["a.out"])), "deps", strs_value(["b"]))
+    let b: Module = with_prop(with_prop(mod1("genrule", "b", "pkg"), "out", strs_value(["b.out"])), "deps", strs_value(["c"]))
+    let c: Module = with_prop(mod1("genrule", "c", "pkg"), "out", strs_value(["c.out"]))
+    let d: Module = with_prop(mod1("genrule", "d", "pkg"), "out", strs_value(["d.out"]))
+    [a, b, c, d]
+}
+
+/// `n` genrules g0..g(n-1); gi (i>0) depends on g(i-1); every 100th
+/// also depends on the system library `libc`.
+priv fn gt_chain_n(n: u64) -> Vec<Module> {
+    let mods: Vec<Module> = []
+    let prev: str = ""
+    let i: u64 = 0u64
+    while i < n {
+        let name: str = "g${gt_num(i)}"
+        let m0: Module = with_prop(mod1("genrule", name.clone(), "pkg"), "out", strs_value(["${name}.out"]))
+        let deps: Vec<str> = []
+        if i > 0u64 {
+            deps.push(prev.clone())
+        }
+        if i > 0u64 && i % 100u64 == 0u64 {
+            deps.push("libc".clone())
+        }
+        let m: Module = m0.clone()
+        if deps.len() > 0u64 {
+            m = with_prop(m0, "deps", strs_value(deps.clone()))
+        }
+        mods.push(m)
+        prev = name
+        i += 1u64
+    }
+    mods
+}
+
+test "defaults chain orders lists deepest-first and own scalar wins" {
+    let text: str = "cc_defaults {\n    name: \"d_base\",\n    cflags: [\"-DBASE\"],\n    flavor: \"base\",\n}\ncc_defaults {\n    name: \"d_mid\",\n    defaults: [\"d_base\"],\n    cflags: [\"-DMID\"],\n    flavor: \"mid\",\n}\ncc_library {\n    name: \"libx\",\n    defaults: [\"d_mid\"],\n    srcs: [\"x.c\"],\n    cflags: [\"-DOWN\"],\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    assert g.instances.len() == 2u64
+    let flags: Vec<str> = g.instances[0].module.list_prop("cflags")
+    assert gt_same_strs(flags, ["-DBASE", "-DMID", "-DOWN"])
+    assert g.instances[0].module.str_prop("flavor", "") == "mid"
+    assert !g.instances[0].module.has_prop("defaults")
+}
+
+test "multiple defaults prepend in list order" {
+    let da: Module = with_prop(mod1("cc_defaults", "da", "pkg"), "cflags", strs_value(["-DA"]))
+    let db: Module = with_prop(mod1("cc_defaults", "db", "pkg"), "cflags", strs_value(["-DB"]))
+    let lib: Module = mod1("cc_library", "libx", "pkg")
+    lib = with_prop(lib, "srcs", strs_value(["x.c"]))
+    lib = with_prop(lib, "defaults", strs_value(["da", "db"]))
+    lib = with_prop(lib, "cflags", strs_value(["-DOWN"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [da, db, lib], test_config(), [], true)? }
+    let flags: Vec<str> = g.instances[0].module.list_prop("cflags")
+    assert gt_same_strs(flags, ["-DB", "-DA", "-DOWN"])
+}
+
+test "unknown defaults warn and are skipped, not fatal" {
+    let gen: Module = mod1("genrule", "g", "pkg")
+    gen = with_prop(gen, "out", strs_value(["g.out"]))
+    gen = with_prop(gen, "defaults", strs_value(["missing_defaults"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [gen], test_config(), [], true)? }
+    assert g.instances.len() == 1u64
+    assert gt_warn_has(g.clone(), "uses unknown defaults `missing_defaults`")
+    assert !g.instances[0].module.has_prop("defaults")
+}
+
+test "defaults self-reference is reported instead of looping" {
+    let d: Module = mod1("cc_defaults", "loopd", "pkg")
+    d = with_prop(d, "defaults", strs_value(["loopd"]))
+    d = with_prop(d, "cflags", strs_value(["-DLOOP"]))
+    let lib: Module = mod1("cc_library", "liby", "pkg")
+    lib = with_prop(lib, "defaults", strs_value(["loopd"]))
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(move [d, lib], test_config(), [], true) }
+    assert err
+}
+
+test "merge_under prepends and keeps base scalar; merge_over appends lists" {
+    let under: Vec<str> = gt_list_of(merge_under_value(move strs_value(["own"]), move strs_value(["low"])))
+    assert gt_same_strs(under, ["low", "own"])
+    let over: Vec<str> = gt_list_of(merge_over_value(move strs_value(["base"]), move strs_value(["over"])))
+    assert gt_same_strs(over, ["base", "over"])
+    let base_scalar: Value = .Str("base")
+    let low_scalar: Value = .Str("low")
+    assert gt_str_of(merge_under_value(move base_scalar, move low_scalar)) == "base"
+    // Mismatched shapes keep the base shape under both merges.
+    let base_list: Value = strs_value(["keep"])
+    let scalar_val: Value = .Str("scalar")
+    assert gt_same_strs(gt_list_of(merge_under_value(move base_list, move scalar_val)), ["keep"])
+    // Structs merge by key, recursing into list values.
+    let base_s: Value = .Struct([Prop { name: "x", value: strs_value(["bx"]) }])
+    let low_s: Value = .Struct([
+        Prop { name: "x", value: strs_value(["lx"]) },
+        Prop { name: "y", value: strs_value(["ly"]) },
+    ])
+    let merged: Value = merge_under_value(move base_s, move low_s)
+    assert gt_same_strs(gt_struct_list(merged.clone(), "x"), ["lx", "bx"])
+    assert gt_same_strs(gt_struct_list(merged, "y"), ["ly"])
+}
+
+test "variant expansion respects host and device flags" {
+    let bin: Module = gt_depmod("cc_binary", "tool", [])
+    let host_lib: Module = gt_depmod("cc_library_host", "hostlib", [])
+    let host_only: Module = gt_depmod("cc_library", "onlyhost", [])
+    host_only = with_prop(host_only, "host", .Bool(true))
+    let no_device: Module = gt_depmod("cc_library", "nodev", [])
+    no_device = with_prop(no_device, "device_supported", .Bool(false))
+    let gen: Module = with_prop(mod1("genrule", "gen", "pkg"), "out", strs_value(["gen.out"]))
+    let jav: Module = gt_depmod("java_library", "javlib", [])
+    let rust: Module = gt_depmod("rust_library", "rlibx", [])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [bin, host_lib, host_only, no_device, gen, jav, rust], test_config(), [], true)? }
+    // tool: device only; hostlib/onlyhost/nodév: host only; gen/jav:
+    // common; rlibx: device + host.
+    assert g.instances.len() == 8u64
+    assert gt_find_variant(g.clone(), "tool", "android", "arm64") > 0u64
+    assert gt_find_variant(g.clone(), "tool", "linux", "x86_64") == 0u64
+    assert gt_find_variant(g.clone(), "hostlib", "linux", "x86_64") > 0u64
+    assert gt_find_variant(g.clone(), "onlyhost", "linux", "x86_64") > 0u64
+    assert gt_find_variant(g.clone(), "nodev", "linux", "x86_64") > 0u64
+    assert gt_find_variant(g.clone(), "gen", "", "") > 0u64
+    assert gt_find_variant(g.clone(), "javlib", "", "") > 0u64
+    assert gt_find_variant(g.clone(), "rlibx", "android", "arm64") > 0u64
+    assert gt_find_variant(g.clone(), "rlibx", "linux", "x86_64") > 0u64
+}
+
+test "arch common and per-arch conditionals merge per variant" {
+    let text: str = "cc_library {\n    name: \"libx\",\n    srcs: [\"base.c\"],\n    arch: {\n        common: { cflags: [\"-DCOMMON\"] },\n        arm64: { srcs: [\"arm.c\"], cflags: [\"-DARM\"] },\n        x86_64: { cflags: [\"-DX86\"] },\n    },\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let dev: u64 = gt_find_variant(g.clone(), "libx", "android", "arm64")
+    let host: u64 = gt_find_variant(g.clone(), "libx", "linux", "x86_64")
+    assert dev > 0u64 && host > 0u64
+    let dev_flags: Vec<str> = g.instances[dev - 1u64].module.list_prop("cflags")
+    assert gt_same_strs(dev_flags, ["-DCOMMON", "-DARM"])
+    assert g.instances[dev - 1u64].module.list_prop("srcs").contains("arm.c")
+    let host_flags: Vec<str> = g.instances[host - 1u64].module.list_prop("cflags")
+    assert gt_same_strs(host_flags, ["-DCOMMON", "-DX86"])
+    assert !g.instances[host - 1u64].module.list_prop("srcs").contains("arm.c")
+}
+
+test "os and target conditionals select host vs device branches" {
+    let text: str = "cc_library {\n    name: \"libx\",\n    srcs: [\"x.c\"],\n    os: {\n        android: { cflags: [\"-DANDROID\"] },\n        linux: { cflags: [\"-DLINUX\"] },\n    },\n    target: {\n        host: { cppflags: [\"-DHOST\"] },\n        android: { cppflags: [\"-DDEVICE\"] },\n        android64: { conlyflags: [\"-D64\"] },\n    },\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let dev: u64 = gt_find_variant(g.clone(), "libx", "android", "arm64")
+    let host: u64 = gt_find_variant(g.clone(), "libx", "linux", "x86_64")
+    assert dev > 0u64 && host > 0u64
+    let dev_inst: Instance = g.instances[dev - 1u64]
+    assert dev_inst.module.list_prop("cflags").contains("-DANDROID")
+    assert !dev_inst.module.list_prop("cflags").contains("-DLINUX")
+    assert dev_inst.module.list_prop("cppflags").contains("-DDEVICE")
+    assert dev_inst.module.list_prop("conlyflags").contains("-D64")
+    let host_inst: Instance = g.instances[host - 1u64]
+    assert host_inst.module.list_prop("cflags").contains("-DLINUX")
+    assert host_inst.module.list_prop("cppflags").contains("-DHOST")
+    assert !host_inst.module.list_prop("cppflags").contains("-DDEVICE")
+}
+
+test "product_variables gate on config truthiness" {
+    let text: str = "genrule {\n    name: \"g\",\n    out: [\"g.out\"],\n    tags: [\"base\"],\n    product_variables: {\n        debuggable: { tags: [\"dbg\"] },\n        eng: { tags: [\"eng\"] },\n        board: { tags: [\"board\"] },\n        empty: { tags: [\"empty\"] },\n        n: { tags: [\"n\"] },\n        z: { tags: [\"z\"] },\n    },\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let cfg: Config = test_config()
+    cfg.product_variables = [
+        Prop { name: "debuggable", value: .Bool(true) },
+        Prop { name: "eng", value: .Bool(false) },
+        Prop { name: "board", value: .Str("cheetah") },
+        Prop { name: "empty", value: .Str("") },
+        Prop { name: "n", value: .Int(1) },
+        Prop { name: "z", value: .Int(0) },
+    ]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, cfg, [], true)? }
+    let tags: Vec<str> = g.instances[0].module.list_prop("tags")
+    assert tags.contains("base")
+    assert tags.contains("dbg")
+    assert tags.contains("board")
+    assert tags.contains("n")
+    assert !tags.contains("eng")
+    assert !tags.contains("empty")
+    assert !tags.contains("z")
+}
+
+test "nested conditionals apply only when every level matches" {
+    let text: str = "cc_library {\n    name: \"libx\",\n    srcs: [\"x.c\"],\n    arch: {\n        arm64: { target: { android: { cflags: [\"-DNESTED\"] } } },\n        common: { target: { host: { cflags: [\"-DHCOMMON\"] } } },\n    },\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let dev: u64 = gt_find_variant(g.clone(), "libx", "android", "arm64")
+    let host: u64 = gt_find_variant(g.clone(), "libx", "linux", "x86_64")
+    assert dev > 0u64 && host > 0u64
+    assert g.instances[dev - 1u64].module.list_prop("cflags").contains("-DNESTED")
+    assert !g.instances[dev - 1u64].module.list_prop("cflags").contains("-DHCOMMON")
+    assert g.instances[host - 1u64].module.list_prop("cflags").contains("-DHCOMMON")
+    assert !g.instances[host - 1u64].module.list_prop("cflags").contains("-DNESTED")
+}
+
+test "conditional scalar properties override base scalars per variant" {
+    // Soong semantics: an arch-conditional scalar replaces the base
+    // value for matching variants only.
+    let text: str = "cc_library {\n    name: \"libx\",\n    srcs: [\"x.c\"],\n    host_supported: false,\n    arch: {\n        arm64: { host_supported: true },\n    },\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let dev: u64 = gt_find_variant(g.clone(), "libx", "android", "arm64")
+    let host: u64 = gt_find_variant(g.clone(), "libx", "linux", "x86_64")
+    assert dev > 0u64 && host > 0u64
+    assert g.instances[dev - 1u64].module.bool_prop("host_supported", false)
+    assert !g.instances[host - 1u64].module.bool_prop("host_supported", true)
+}
+
+test "select arch os and target pick per variant" {
+    let text: str = "cc_library {\n    name: \"libx\",\n    srcs: [\"x.c\"],\n    cflags: select(arch(), { arm64: [\"-DARM\"], default: [\"-DOTHER\"] }),\n    cppflags: select(os(), { android: [\"-DAND\"], linux: [\"-DLINUXOS\"], default: [\"-DDEFOS\"] }),\n    conlyflags: select(target(), { host: [\"-DHT\"], android: [\"-DAT\"], default: [\"-DDT\"] }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let dev: u64 = gt_find_variant(g.clone(), "libx", "android", "arm64")
+    let host: u64 = gt_find_variant(g.clone(), "libx", "linux", "x86_64")
+    assert dev > 0u64 && host > 0u64
+    let dev_inst: Instance = g.instances[dev - 1u64]
+    assert gt_same_strs(dev_inst.module.list_prop("cflags"), ["-DARM"])
+    assert gt_same_strs(dev_inst.module.list_prop("cppflags"), ["-DAND"])
+    assert gt_same_strs(dev_inst.module.list_prop("conlyflags"), ["-DAT"])
+    let host_inst: Instance = g.instances[host - 1u64]
+    assert gt_same_strs(host_inst.module.list_prop("cflags"), ["-DOTHER"])
+    assert gt_same_strs(host_inst.module.list_prop("cppflags"), ["-DLINUXOS"])
+    assert gt_same_strs(host_inst.module.list_prop("conlyflags"), ["-DHT"])
+}
+
+test "select exact case beats any and default regardless of order" {
+    let text: str = "genrule {\n    name: \"g1\",\n    out: [\"a\"],\n    cmd: select(soong_config_variable(\"sdk\", \"VER\"), {\n        any @v: \"any \" + v,\n        \"36\": \"exact\",\n        default: \"fallback\",\n    }),\n}\ngenrule {\n    name: \"g2\",\n    out: [\"b\"],\n    cmd: select(soong_config_variable(\"sdk\", \"VER\"), {\n        default: \"fallback\",\n        \"36\": \"exact2\",\n    }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let cfg: Config = test_config()
+    cfg.product_variables = [Prop { name: "soong_config.sdk.VER", value: .Str("36") }]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, cfg, [], true)? }
+    let i1: u64 = gt_find(g.clone(), "g1")
+    let i2: u64 = gt_find(g.clone(), "g2")
+    assert i1 > 0u64 && i2 > 0u64
+    assert g.instances[i1 - 1u64].module.str_prop("cmd", "") == "exact"
+    assert g.instances[i2 - 1u64].module.str_prop("cmd", "") == "exact2"
+}
+
+test "select any substitution replaces whole words only" {
+    let text: str = "genrule {\n    name: \"g\",\n    out: [\"a\"],\n    cmd: select(soong_config_variable(\"sdk\", \"VER\"), {\n        any @v: \"echo v v2 xv v.\",\n        default: \"fallback\",\n    }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let cfg: Config = test_config()
+    cfg.product_variables = [Prop { name: "soong_config.sdk.VER", value: .Str("36") }]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, cfg, [], true)? }
+    assert g.instances[0].module.str_prop("cmd", "") == "echo 36 v2 xv 36."
+}
+
+test "tuple select mixes default and any" {
+    let text: str = "genrule {\n    name: \"g1\",\n    out: [\"a\"],\n    cmd: select((soong_config_variable(\"sdk\", \"A\"), soong_config_variable(\"sdk\", \"B\")), {\n        (default, any @b): \"got \" + b,\n        (default, default): \"fallback\",\n    }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let cfg: Config = test_config()
+    cfg.product_variables = [Prop { name: "soong_config.sdk.B", value: .Str("bee") }]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, cfg, [], true)? }
+    let i1: u64 = gt_find(g.clone(), "g1")
+    assert i1 > 0u64
+    assert g.instances[i1 - 1u64].module.str_prop("cmd", "") == "got bee"
+}
+
+test "tuple select arity mismatch is a parse error" {
+    let text: str = "genrule {\n    name: \"g2\",\n    out: [\"b\"],\n    cmd: select((soong_config_variable(\"sdk\", \"A\"), soong_config_variable(\"sdk\", \"B\")), {\n        (\"x\"): \"one\",\n        default: \"fallback2\",\n    }),\n}\n"
+    let err: bool = try {
+        let _mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+        false
+    } catch {
+        Fault { .. } => true,
+    }
+    assert err
+}
+
+test "tuple select most specific case wins regardless of order" {
+    let text: str = "cc_library {\n    name: \"libx\",\n    srcs: [\"x.c\"],\n    cflags: select((arch(), os()), {\n        (default, \"linux\"): [\"-DPARTIAL\"],\n        (\"x86_64\", \"linux\"): [\"-DEXACT\"],\n        (default, default): [\"-DDEF\"],\n    }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let host: u64 = gt_find_variant(g.clone(), "libx", "linux", "x86_64")
+    assert host > 0u64
+    assert gt_same_strs(g.instances[host - 1u64].module.list_prop("cflags"), ["-DEXACT"])
+}
+
+test "select in lists drops unset elements; append select concatenates" {
+    let text: str = "cc_library {\n    name: \"libx\",\n    srcs: [\"base.c\", select(arch(), { arm64: \"arm.c\", default: unset })],\n    cflags: [\"-DBASE\"] + select(arch(), { arm64: [\"-DARM\"], default: [] }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let dev: u64 = gt_find_variant(g.clone(), "libx", "android", "arm64")
+    let host: u64 = gt_find_variant(g.clone(), "libx", "linux", "x86_64")
+    assert dev > 0u64 && host > 0u64
+    let dev_srcs: Vec<str> = g.instances[dev - 1u64].module.list_prop("srcs")
+    assert dev_srcs.contains("base.c") && dev_srcs.contains("arm.c")
+    assert gt_same_strs(g.instances[dev - 1u64].module.list_prop("cflags"), ["-DBASE", "-DARM"])
+    let host_srcs: Vec<str> = g.instances[host - 1u64].module.list_prop("srcs")
+    assert gt_same_strs(host_srcs, ["base.c"])
+    assert gt_same_strs(g.instances[host - 1u64].module.list_prop("cflags"), ["-DBASE"])
+}
+
+test "select product_variable and release_flag resolve from config" {
+    let text: str = "genrule {\n    name: \"g\",\n    out: [\"a\"],\n    a: select(product_variable(\"debuggable\"), { true: \"on\", default: \"off\" }),\n    b: select(product_variable(\"eng\"), { true: \"on\", default: \"off\" }),\n    c: select(release_flag(\"some_flag\"), { false: \"rel-off\", default: \"rel-def\" }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let cfg: Config = test_config()
+    cfg.product_variables = [Prop { name: "debuggable", value: .Bool(true) }]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, cfg, [], true)? }
+    assert g.instances[0].module.str_prop("a", "") == "on"
+    assert g.instances[0].module.str_prop("b", "") == "off"
+    assert g.instances[0].module.str_prop("c", "") == "rel-off"
+}
+
+test "soong_config conditions_default, value and list substitution" {
+    let ctype: Module = mod1("soong_config_module_type", "acme_cc", "pkg")
+    ctype = with_prop(ctype, "config_namespace", .Str("acme"))
+    ctype = with_prop(ctype, "variables", strs_value(["board"]))
+    ctype = with_prop(ctype, "bool_variables", strs_value(["feature"]))
+    ctype = with_prop(ctype, "value_variables", strs_value(["ver"]))
+    ctype = with_prop(ctype, "list_variables", strs_value(["tag"]))
+    let board_fields: Vec<Prop> = [
+        Prop { name: "soc_a", value: .Struct([Prop { name: "cflags", value: strs_value(["-DSOC"]) }]) },
+        Prop { name: "conditions_default", value: .Struct([Prop { name: "cflags", value: strs_value(["-DGEN"]) }]) },
+    ]
+    let feature_fields: Vec<Prop> = [
+        Prop { name: "cflags", value: strs_value(["-DFEAT"]) },
+        Prop { name: "conditions_default", value: .Struct([Prop { name: "cflags", value: strs_value(["-DNOFEAT"]) }]) },
+    ]
+    let ver_fields: Vec<Prop> = [
+        Prop { name: "cflags", value: strs_value(["-DVER=%s"]) },
+    ]
+    let tag_fields: Vec<Prop> = [
+        Prop { name: "cflags", value: strs_value(["-DTAG=%d"]) },
+    ]
+    let scv: Vec<Prop> = [
+        Prop { name: "board", value: .Struct(board_fields) },
+        Prop { name: "feature", value: .Struct(feature_fields) },
+        Prop { name: "ver", value: .Struct(ver_fields) },
+        Prop { name: "tag", value: .Struct(tag_fields) },
+    ]
+    let lib: Module = mod1("acme_cc", "libx", "pkg")
+    lib = with_prop(lib, "srcs", strs_value(["x.c"]))
+    lib = with_prop(lib, "soong_config_variables", .Struct(scv))
+    let cfg: Config = test_config()
+    cfg.product_variables = [
+        Prop { name: "soong_config.acme.board", value: .Str("other_soc") },
+        Prop { name: "soong_config.acme.feature", value: .Bool(false) },
+        Prop { name: "soong_config.acme.ver", value: .Str("36") },
+        Prop { name: "soong_config.acme.tag", value: .Str("listval") },
+    ]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [ctype, lib], cfg, [], true)? }
+    let flags: Vec<str> = g.instances[0].module.list_prop("cflags")
+    assert flags.contains("-DGEN")
+    assert !flags.contains("-DSOC")
+    assert flags.contains("-DNOFEAT")
+    assert !flags.contains("-DFEAT")
+    assert flags.contains("-DVER=36")
+    assert flags.contains("-DTAG=listval")
+}
+
+test "soong_config_variables on an unregistered kind are dropped" {
+    let lib: Module = mod1("cc_library", "libx", "pkg")
+    lib = with_prop(lib, "srcs", strs_value(["x.c"]))
+    let board_fields: Vec<Prop> = [
+        Prop { name: "cflags", value: strs_value(["-DSHOULD_NOT_APPLY"]) },
+    ]
+    let scv: Vec<Prop> = [Prop { name: "board", value: .Struct(board_fields) }]
+    lib = with_prop(lib, "soong_config_variables", .Struct(scv))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], test_config(), [], true)? }
+    assert !g.instances[0].module.has_prop("soong_config_variables")
+    assert !g.instances[0].module.list_prop("cflags").contains("-DSHOULD_NOT_APPLY")
+}
+
+test "topological order places dependencies first and rank matches order" {
+    let d: Module = with_prop(mod1("genrule", "d", "pkg"), "out", strs_value(["d.out"]))
+    let b: Module = with_prop(with_prop(mod1("genrule", "b", "pkg"), "out", strs_value(["b.out"])), "deps", strs_value(["d"]))
+    let c: Module = with_prop(with_prop(mod1("genrule", "c", "pkg"), "out", strs_value(["c.out"])), "deps", strs_value(["d"]))
+    let a: Module = with_prop(with_prop(mod1("genrule", "a", "pkg"), "out", strs_value(["a.out"])), "deps", strs_value(["b", "c"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [a, b, c, d], test_config(), [], true)? }
+    let ia: u64 = gt_find(g.clone(), "a") - 1u64
+    let ib: u64 = gt_find(g.clone(), "b") - 1u64
+    let ic: u64 = gt_find(g.clone(), "c") - 1u64
+    let idd: u64 = gt_find(g.clone(), "d") - 1u64
+    assert g.rank[idd] < g.rank[ib]
+    assert g.rank[idd] < g.rank[ic]
+    assert g.rank[ib] < g.rank[ia]
+    assert g.rank[ic] < g.rank[ia]
+    assert g.deps[ia].len() == 2u64
+    assert g.deps[ia].contains(ib) && g.deps[ia].contains(ic)
+    let pos: u64 = 0u64
+    while pos < g.order.len() {
+        assert g.rank[g.order[pos]] == pos
+        pos += 1u64
+    }
+}
+
+test "repeated and self dependencies collapse to one edge" {
+    let lib: Module = gt_depmod("cc_library", "libfoo", ["libfoo"])
+    let tool: Module = gt_depmod("cc_binary", "tool", ["libfoo", "libfoo"])
+    tool = with_prop(tool, "static_libs", strs_value(["libfoo"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib, tool], test_config(), [], true)? }
+    let itool: u64 = gt_find_variant(g.clone(), "tool", "android", "arm64") - 1u64
+    assert g.deps[itool].len() == 1u64
+    assert gt_edges_total(g.clone()) == 1u64
+}
+
+test "system libraries become externs, not edges or errors" {
+    let lib: Module = gt_depmod("cc_library", "libfoo", [])
+    let tool: Module = gt_depmod("cc_binary", "tool", ["libc", "libm", "liblog", "libfoo"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib, tool], test_config(), [], true)? }
+    assert g.extern_libs.contains("libc")
+    assert g.extern_libs.contains("libm")
+    assert g.extern_libs.contains("liblog")
+    assert gt_edges_total(g.clone()) == 1u64
+    assert is_system_lib("libc")
+    assert is_system_lib("libstdc++")
+    assert !is_system_lib("libfoo")
+}
+
+priv fn gt_unknown_mods() -> Vec<Module> {
+    [gt_depmod("cc_binary", "tool", ["ghost"])]
+}
+
+test "unknown deps fail when strict and warn when lenient" {
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(gt_unknown_mods(), test_config(), [], true) }
+    assert err
+    let cfg: Config = test_config()
+    cfg.lenient = true
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(gt_unknown_mods(), cfg, [], true)? }
+    assert gt_edges_total(g.clone()) == 0u64
+    assert gt_warn_has(g.clone(), "depends on unknown module `ghost`")
+}
+
+test "bare generated_headers and srcs file refs resolve as deps" {
+    let gen: Module = with_prop(mod1("genrule", "genhdr", "pkg"), "out", strs_value(["gen.h"]))
+    let lib: Module = gt_depmod("cc_library", "libfoo", [])
+    lib = with_prop(lib, "generated_headers", strs_value(["genhdr"]))
+    lib = with_prop(lib, "srcs", strs_value(["x.c", "genhdr:extra.h", "ghost:file.c"]))
+    // `ghost:file.c` names no known module, so it is not a dep and
+    // must not fail a strict build; the two genhdr refs dedupe.
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [gen, lib], test_config(), [], true)? }
+    assert gt_edges_total(g.clone()) == 2u64
+    let ilib: u64 = gt_find_variant(g.clone(), "libfoo", "android", "arm64") - 1u64
+    assert g.deps[ilib].len() == 1u64
+}
+
+test "host and device dependents resolve to matching lib variants" {
+    let lib: Module = gt_depmod("cc_library", "libfoo", [])
+    let dtool: Module = gt_depmod("cc_binary", "dtool", ["libfoo"])
+    let htool: Module = gt_depmod("cc_binary_host", "htool", ["libfoo"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib, dtool, htool], test_config(), [], true)? }
+    let dev_lib: u64 = gt_find_variant(g.clone(), "libfoo", "android", "arm64") - 1u64
+    let host_lib: u64 = gt_find_variant(g.clone(), "libfoo", "linux", "x86_64") - 1u64
+    let idtool: u64 = gt_find_variant(g.clone(), "dtool", "android", "arm64") - 1u64
+    let ihtool: u64 = gt_find_variant(g.clone(), "htool", "linux", "x86_64") - 1u64
+    assert g.deps[idtool].contains(dev_lib)
+    assert g.deps[ihtool].contains(host_lib)
+}
+
+test "common and host-only deps resolve from a device dependent" {
+    let gen: Module = with_prop(mod1("genrule", "gen", "pkg"), "out", strs_value(["gen.out"]))
+    let onlyhost: Module = gt_depmod("cc_library", "onlyhost", [])
+    onlyhost = with_prop(onlyhost, "host", .Bool(true))
+    let dtool: Module = gt_depmod("cc_binary", "dtool", ["gen", "onlyhost"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [gen, onlyhost, dtool], test_config(), [], true)? }
+    let igen: u64 = gt_find_variant(g.clone(), "gen", "", "") - 1u64
+    let ihost: u64 = gt_find_variant(g.clone(), "onlyhost", "linux", "x86_64") - 1u64
+    let idtool: u64 = gt_find_variant(g.clone(), "dtool", "android", "arm64") - 1u64
+    assert g.deps[idtool].contains(igen)
+    assert g.deps[idtool].contains(ihost)
+}
+
+test "target closure keeps transitive deps only; targets union" {
+    let g1: Graph = provide { std.tasks.PoolTasks } { graph_of(gt_chain(), test_config(), ["a"], false)? }
+    assert gt_keep_count(g1.clone()) == 3u64
+    assert g1.keep[gt_find(g1.clone(), "a") - 1u64]
+    assert g1.keep[gt_find(g1.clone(), "b") - 1u64]
+    assert g1.keep[gt_find(g1.clone(), "c") - 1u64]
+    assert !g1.keep[gt_find(g1.clone(), "d") - 1u64]
+    let g2: Graph = provide { std.tasks.PoolTasks } { graph_of(gt_chain(), test_config(), ["a", "d"], false)? }
+    assert gt_keep_count(g2.clone()) == 4u64
+}
+
+test "emit_all keeps every module even when targets are named" {
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(gt_chain(), test_config(), ["a"], true)? }
+    assert gt_keep_count(g.clone()) == 4u64
+}
+
+test "three-node cycles and unrelated cycles are reported" {
+    let a: Module = with_prop(with_prop(mod1("genrule", "a", "pkg"), "out", strs_value(["a.out"])), "deps", strs_value(["b"]))
+    let b: Module = with_prop(with_prop(mod1("genrule", "b", "pkg"), "out", strs_value(["b.out"])), "deps", strs_value(["c"]))
+    let c: Module = with_prop(with_prop(mod1("genrule", "c", "pkg"), "out", strs_value(["c.out"])), "deps", strs_value(["a"]))
+    let err1: bool = provide { std.tasks.PoolTasks } { gt_err(move [a, b, c], test_config(), [], true) }
+    assert err1
+    // A cycle nowhere near the requested target still fails the
+    // graph: topological order is computed over all instances.
+    let x: Module = with_prop(with_prop(mod1("genrule", "x", "pkg"), "out", strs_value(["x.out"])), "deps", strs_value(["y"]))
+    let y: Module = with_prop(with_prop(mod1("genrule", "y", "pkg"), "out", strs_value(["y.out"])), "deps", strs_value(["x"]))
+    let solo: Module = with_prop(mod1("genrule", "solo", "pkg"), "out", strs_value(["solo.out"]))
+    let err2: bool = provide { std.tasks.PoolTasks } { gt_err(move [x, y, solo], test_config(), ["solo"], false) }
+    assert err2
+}
+
+test "same-kind duplicates fail strict and warn lenient" {
+    let a1: Module = gt_depmod("cc_library", "libfoo", [])
+    let a2: Module = gt_depmod("cc_library", "libfoo", [])
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(move [a1, a2], test_config(), [], true) }
+    assert err
+    let b1: Module = gt_depmod("cc_library", "libfoo", [])
+    let b2: Module = gt_depmod("cc_library", "libfoo", [])
+    let cfg: Config = test_config()
+    cfg.lenient = true
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [b1, b2], cfg, [], true)? }
+    assert gt_warn_has(g.clone(), "duplicate module name `libfoo` of kind cc_library")
+}
+
+test "parallel dep resolution is deterministic across chunks and job counts" {
+    let c1: Config = test_config()
+    c1.jobs = 1u64
+    let g1: Graph = provide { std.tasks.PoolTasks } { graph_of(gt_chain_n(300u64), c1, [], true)? }
+    let c8: Config = test_config()
+    c8.jobs = 8u64
+    let g8: Graph = provide { std.tasks.PoolTasks } { graph_of(gt_chain_n(300u64), c8, [], true)? }
+    let c0: Config = test_config()
+    let g0: Graph = provide { std.tasks.PoolTasks } { graph_of(gt_chain_n(300u64), c0, [], true)? }
+    assert g1.instances.len() == 300u64
+    assert gt_same_strs(g1.extern_libs.clone(), ["libc"])
+    let i: u64 = 0u64
+    while i < 300u64 {
+        assert gt_same_u64s(g1.deps[i].clone(), g8.deps[i].clone())
+        assert gt_same_u64s(g1.deps[i].clone(), g0.deps[i].clone())
+        i += 1u64
+    }
+    assert gt_same_u64s(g1.order.clone(), g8.order.clone())
+    assert gt_same_u64s(g1.order.clone(), g0.order.clone())
+    assert gt_same_strs(g1.warnings.clone(), g8.warnings.clone())
+    // The chain's ranks strictly increase along the dependency chain.
+    let k: u64 = 1u64
+    while k < 300u64 {
+        let prev_idx: u64 = gt_find(g8.clone(), "g${gt_num(k - 1u64)}") - 1u64
+        let cur_idx: u64 = gt_find(g8.clone(), "g${gt_num(k)}") - 1u64
+        assert g8.rank[prev_idx] < g8.rank[cur_idx]
+        k += 1u64
+    }
+}
+
+test "par_map preserves order over many items" {
+    let items: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < 500u64 {
+        items.push(i)
+        i += 1u64
+    }
+    let out: Vec<u64> = provide { std.tasks.PoolTasks } {
+        std.tasks.par_map(items, { v => v * 3u64 + 7u64 })
+    }
+    assert out.len() == 500u64
+    let j: u64 = 0u64
+    while j < 500u64 {
+        assert out[j] == j * 3u64 + 7u64
+        j += 1u64
+    }
+}
+
+test "module outputs per family and variant" {
+    let gen: Module = with_prop(mod1("genrule", "genhdr", "pkg"), "out", strs_value(["a.h", "b.h"]))
+    let lib: Module = gt_depmod("cc_library", "libfoo", [])
+    let jav: Module = gt_depmod("java_library", "javlib", [])
+    let rust: Module = gt_depmod("rust_library", "rlibtool", [])
+    let py: Module = gt_depmod("python_library", "pylib", [])
+    let gs: Module = gt_depmod("gensrcs", "gs", [])
+    gs = with_prop(gs, "output_extension", .Str(".out"))
+    let fg: Module = gt_depmod("filegroup", "fg", [])
+    fg = with_prop(fg, "srcs", strs_value(["a.txt", "b.txt"]))
+    let mystery: Module = mod1("frobnicate", "mystery", "pkg")
+    let c: Config = test_config()
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [gen, lib, jav, rust, py, gs, fg, mystery], test_config(), [], true)? }
+    let igen: u64 = gt_find_variant(g.clone(), "genhdr", "", "") - 1u64
+    let gen_outs: Vec<str> = provide { std.sys.MemFs } { module_outputs(g.clone(), igen, c.clone())? }
+    assert gt_same_strs(gen_outs, ["out/slice/gen/common/genhdr/a.h", "out/slice/gen/common/genhdr/b.h"])
+    let ilib: u64 = gt_find_variant(g.clone(), "libfoo", "android", "arm64") - 1u64
+    let lib_outs: Vec<str> = provide { std.sys.MemFs } { module_outputs(g.clone(), ilib, c.clone())? }
+    assert gt_same_strs(lib_outs, ["out/slice/gen/android_arm64/libfoo/libfoo.so", "out/slice/gen/android_arm64/libfoo/libfoo.a"])
+    let ihlib: u64 = gt_find_variant(g.clone(), "libfoo", "linux", "x86_64") - 1u64
+    let hlib_outs: Vec<str> = provide { std.sys.MemFs } { module_outputs(g.clone(), ihlib, c.clone())? }
+    assert gt_same_strs(hlib_outs, ["out/slice/gen/linux_x86_64/libfoo/libfoo.so", "out/slice/gen/linux_x86_64/libfoo/libfoo.a"])
+    let ijav: u64 = gt_find_variant(g.clone(), "javlib", "", "") - 1u64
+    let jav_outs: Vec<str> = provide { std.sys.MemFs } { module_outputs(g.clone(), ijav, c.clone())? }
+    assert gt_same_strs(jav_outs, ["out/slice/gen/common/javlib/javlib.jar"])
+    let irust: u64 = gt_find_variant(g.clone(), "rlibtool", "android", "arm64") - 1u64
+    let rust_outs: Vec<str> = provide { std.sys.MemFs } { module_outputs(g.clone(), irust, c.clone())? }
+    assert gt_same_strs(rust_outs, ["out/slice/gen/android_arm64/rlibtool/librlibtool.rlib"])
+    let ipy: u64 = gt_find_variant(g.clone(), "pylib", "", "") - 1u64
+    let py_outs: Vec<str> = provide { std.sys.MemFs } { module_outputs(g.clone(), ipy, c.clone())? }
+    assert gt_same_strs(py_outs, ["pkg/x.c"])
+    let igs: u64 = gt_find_variant(g.clone(), "gs", "", "") - 1u64
+    let gs_outs: Vec<str> = provide { std.sys.MemFs } { module_outputs(g.clone(), igs, c.clone())? }
+    assert gt_same_strs(gs_outs, ["out/slice/gen/common/gs/x.out"])
+    let ifg: u64 = gt_find_variant(g.clone(), "fg", "", "") - 1u64
+    let fg_outs: Vec<str> = provide { std.sys.MemFs } { module_outputs(g.clone(), ifg, c.clone())? }
+    assert gt_same_strs(fg_outs, ["pkg/a.txt", "pkg/b.txt"])
+    let imys: u64 = gt_find_variant(g.clone(), "mystery", "", "") - 1u64
+    let mys_outs: Vec<str> = provide { std.sys.MemFs } { module_outputs(g.clone(), imys, c.clone())? }
+    assert mys_outs.len() == 0u64
+}
+
+priv fn gt_pick(g: Graph, from: Variant, name: str, c: Config) -> u64 {
+    match find_inst(g, from, name, c) {
+        .Some(v) => v,
+        .None => 999u64,
+    }
+}
+
+test "find_inst prefers exact variant, then common, then host, then any" {
+    let host_inst: Instance = Instance { module: mod1("cc_library", "x", "pkg"), variant: gt_variant("linux", "x86_64"), base: "x" }
+    let common_inst: Instance = Instance { module: mod1("java_library", "x", "pkg"), variant: gt_variant("", ""), base: "x" }
+    let dev_inst: Instance = Instance { module: mod1("cc_library", "x", "pkg"), variant: gt_variant("android", "arm64"), base: "x" }
+    let win_inst: Instance = Instance { module: mod1("cc_library", "y", "pkg"), variant: gt_variant("windows", "x86_64"), base: "y" }
+    let by_name: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    by_name.insert("x".clone(), [0u64, 1u64, 2u64])
+    by_name.insert("y".clone(), [3u64])
+    let g: Graph = Graph {
+        instances: [host_inst, common_inst, dev_inst, win_inst],
+        deps: [[], [], [], []],
+        order: [0u64, 1u64, 2u64, 3u64],
+        keep: [true, true, true, true],
+        extern_libs: [],
+        warnings: [],
+        rank: [0u64, 1u64, 2u64, 3u64],
+        by_name: move by_name,
+    }
+    let c: Config = test_config()
+    assert gt_pick(g.clone(), gt_variant("android", "arm64"), "x", c.clone()) == 2u64
+    assert gt_pick(g.clone(), gt_variant("linux", "x86_64"), "x", c.clone()) == 0u64
+    assert gt_pick(g.clone(), gt_variant("", ""), "x", c.clone()) == 1u64
+    // No exact and no common variant for a windows query except the
+    // common instance: common beats the host fallback.
+    assert gt_pick(g.clone(), gt_variant("windows", "x86_64"), "x", c.clone()) == 1u64
+    // Only one candidate exists for y: the any-variant fallback.
+    assert gt_pick(g.clone(), gt_variant("android", "arm64"), "y", c.clone()) == 3u64
+    assert gt_pick(g.clone(), gt_variant("android", "arm64"), "absent", c.clone()) == 999u64
+}
+
+test "ref_outputs resolves colon, file-qualified and unknown references" {
+    let gen: Module = with_prop(mod1("genrule", "genhdr", "pkg"), "out", strs_value(["gen.h"]))
+    let c: Config = test_config()
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [gen], test_config(), [], true)? }
+    let common: Variant = gt_variant("", "")
+    let plain: Vec<str> = provide { std.sys.MemFs } { ref_outputs(g.clone(), common.clone(), ":genhdr", c.clone())? }
+    assert gt_same_strs(plain, ["out/slice/gen/common/genhdr/gen.h"])
+    let qualified: Vec<str> = provide { std.sys.MemFs } { ref_outputs(g.clone(), common.clone(), "genhdr:sub/dir.h", c.clone())? }
+    assert gt_same_strs(qualified, ["out/slice/gen/common/genhdr/sub/dir.h"])
+    let missing: Vec<str> = provide { std.sys.MemFs } { ref_outputs(g.clone(), common.clone(), ":missing", c.clone())? }
+    assert missing.len() == 0u64
+}
+
+test "lib stems, crate types, partitions, make classes and prebuilt dests" {
+    let plain: Instance = Instance { module: mod1("cc_library", "foo", "pkg"), variant: gt_variant("android", "arm64"), base: "foo" }
+    assert lib_stem(plain.clone()) == "libfoo"
+    let already: Instance = Instance { module: mod1("cc_library", "libfoo", "pkg"), variant: gt_variant("android", "arm64"), base: "libfoo" }
+    assert lib_stem(already.clone()) == "libfoo"
+    let stemmed_mod: Module = with_prop(mod1("cc_library", "foo", "pkg"), "stem", .Str("custom"))
+    let stemmed: Instance = Instance { module: stemmed_mod, variant: gt_variant("android", "arm64"), base: "foo" }
+    assert lib_stem(stemmed.clone()) == "custom"
+    assert crate_type_of("rust_library") == "rlib"
+    assert crate_type_of("rust_library_static") == "staticlib"
+    assert crate_type_of("rust_library_shared") == "cdylib"
+    assert crate_type_of("rust_library_dylib") == "dylib"
+    assert crate_type_of("rust_binary") == "bin"
+    assert crate_type_of("rust_test") == "bin"
+    let crate_mod: Module = with_prop(mod1("rust_library", "whatever", "pkg"), "crate_name", .Str("my-crate"))
+    let crate_inst: Instance = Instance { module: crate_mod, variant: gt_variant("linux", "x86_64"), base: "whatever" }
+    assert crate_name_of(crate_inst.clone()) == "my_crate"
+    let vendor_mod: Module = with_prop(mod1("prebuilt_etc", "conf", "pkg"), "vendor", .Bool(true))
+    assert partition_of(vendor_mod.clone()) == "vendor"
+    let dlkm_mod: Module = with_prop(with_prop(mod1("prebuilt_etc", "conf", "pkg"), "vendor", .Bool(true)), "vendor_dlkm_specific", .Bool(true))
+    assert partition_of(dlkm_mod.clone()) == "vendor_dlkm"
+    assert partition_of(mod1("prebuilt_etc", "conf", "pkg")) == "system"
+    assert make_class("cc_library_shared") == "SHARED_LIBRARIES"
+    assert make_class("cc_library_static") == "STATIC_LIBRARIES"
+    assert make_class("cc_binary") == "EXECUTABLES"
+    assert make_class("java_library") == "JAVA_LIBRARIES"
+    assert make_class("android_app") == "APPS"
+    assert make_class("genrule") == "ETC"
+    let c: Config = test_config()
+    let conf_mod: Module = with_prop(with_prop(mod1("prebuilt_etc", "conf", "pkg"), "vendor", .Bool(true)), "src", .Str("conf.xml"))
+    let conf_inst: Instance = Instance { module: conf_mod, variant: gt_variant("", ""), base: "conf" }
+    assert prebuilt_dest(c.clone(), conf_inst.clone()) == "out/slice/install/vendor/etc/conf.xml"
+    let named_mod: Module = with_prop(with_prop(with_prop(mod1("prebuilt_etc", "conf", "pkg"), "vendor", .Bool(true)), "src", .Str("conf.xml")), "filename", .Str("renamed.xml"))
+    let named_inst: Instance = Instance { module: named_mod, variant: gt_variant("", ""), base: "conf" }
+    assert prebuilt_dest(c.clone(), named_inst.clone()) == "out/slice/install/vendor/etc/renamed.xml"
+    let sub_mod: Module = with_prop(with_prop(with_prop(mod1("prebuilt_etc", "conf", "pkg"), "vendor", .Bool(true)), "src", .Str("conf.xml")), "relative_install_path", .Str("sub/dir"))
+    let sub_inst: Instance = Instance { module: sub_mod, variant: gt_variant("", ""), base: "conf" }
+    assert prebuilt_dest(c.clone(), sub_inst.clone()) == "out/slice/install/vendor/sub/dir/conf.xml"
+}
+
+test "dep_outputs follows resolved dependency order" {
+    let b_out: Module = with_prop(mod1("genrule", "b", "pkg"), "out", strs_value(["b.out"]))
+    let a_mod: Module = with_prop(with_prop(mod1("genrule", "a", "pkg"), "out", strs_value(["a.out"])), "deps", strs_value(["b"]))
+    let c: Config = test_config()
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [a_mod, b_out], test_config(), [], true)? }
+    let ia: u64 = gt_find(g.clone(), "a") - 1u64
+    let outs: Vec<str> = provide { std.sys.MemFs } { dep_outputs(g.clone(), ia, c.clone())? }
+    assert gt_same_strs(outs, ["out/slice/gen/common/b/b.out"])
+}
+
+test "config variants dedupe and cc_target triples are stable" {
+    let cfg: Config = test_config()
+    cfg.device_arches = ["arm64", "arm"]
+    let vs: Vec<Variant> = cfg.variants()
+    assert vs.len() == 3u64
+    assert cfg.cc_target(gt_variant("android", "arm64")) == "aarch64-linux-android34"
+    assert cfg.cc_target(gt_variant("android", "arm")) == "arm-linux-androideabi34"
+    assert cfg.cc_target(gt_variant("android", "x86_64")) == "x86_64-linux-android34"
+    assert cfg.cc_target(gt_variant("android", "x86")) == "i686-linux-android34"
+    assert cfg.cc_target(gt_variant("android", "riscv64")) == "riscv64-linux-android35"
+    assert cfg.cc_target(gt_variant("linux", "x86_64")) == "x86_64-linux-gnu"
+    assert cfg.cc_target(gt_variant("linux", "arm64")) == "aarch64-linux-gnu"
+    assert cfg.cc_target(gt_variant("windows", "x86_64")) == "x86_64-pc-windows-msvc"
+    assert cfg.cc_target(gt_variant("darwin", "arm64")) == "arm64-apple-darwin"
+    assert cfg.cc_target(gt_variant("darwin", "x86")) == "x86_64-apple-darwin"
+    assert cfg.cc_target(gt_variant("plan9", "mips")) == "mips"
+    assert variant_key(gt_variant("", "")) == "common"
+    assert variant_key(gt_variant("android", "arm64")) == "android_arm64"
+    assert instance_key(gt_variant("android", "arm64"), "libx") == "android/arm64:libx"
+}
+
+// ---------------------------------------------------------------------
+// Regression: diamond defaults must not duplicate shared-ancestor
+// list values. apply_defaults_for merges each defaults module's
+// flattened template verbatim (graph.blood merge_under_value), so a
+// defaults module reachable by two paths contributed its flags once
+// per path: diamond len 5 with -DX twice (expected 4), and layered
+// diamonds doubled per level (len 24 with -DL0 x8; expected 9 unique).
+// ---------------------------------------------------------------------
+
+priv fn gt_def(name: str, defaults: Vec<str>, flag: str) -> Module {
+    let m: Module = with_prop(mod1("cc_defaults", name.clone(), "pkg"), "cflags", strs_value([flag.clone()]))
+    if defaults.len() > 0u64 {
+        with_prop(m, "defaults", strs_value(defaults))
+    } else {
+        m
+    }
+}
+
+priv fn gt_count_strs(items: Vec<str>, needle: str) -> u64 {
+    let n: u64 = 0u64
+    for s in items {
+        if s == needle {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "diamond defaults do not duplicate shared ancestor cflags" {
+    let d: Module = gt_def("d", [], "-DX")
+    let b: Module = gt_def("b", ["d"], "-DB")
+    let c: Module = gt_def("c", ["d"], "-DC")
+    let lib: Module = mod1("cc_library", "libx", "pkg")
+    lib = with_prop(lib, "srcs", strs_value(["x.c"]))
+    lib = with_prop(lib, "defaults", strs_value(["b", "c"]))
+    lib = with_prop(lib, "cflags", strs_value(["-DA"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [d, b, c, lib], test_config(), [], true)? }
+    let flags: Vec<str> = g.instances[0].module.list_prop("cflags")
+    // Each flag exactly once (order is implementation-defined).
+    assert flags.len() == 4u64
+    assert gt_count_strs(flags.clone(), "-DX") == 1u64
+    assert gt_count_strs(flags.clone(), "-DB") == 1u64
+    assert gt_count_strs(flags.clone(), "-DC") == 1u64
+    assert gt_count_strs(flags.clone(), "-DA") == 1u64
+}
+
+test "layered diamond defaults do not grow exponentially" {
+    let mods: Vec<Module> = [
+        gt_def("l0", [], "-DL0"),
+        gt_def("l1a", ["l0"], "-DL1a"),
+        gt_def("l1b", ["l0"], "-DL1b"),
+        gt_def("l2a", ["l1a", "l1b"], "-DL2a"),
+        gt_def("l2b", ["l1a", "l1b"], "-DL2b"),
+        gt_def("l3a", ["l2a", "l2b"], "-DL3a"),
+        gt_def("l3b", ["l2a", "l2b"], "-DL3b"),
+        gt_def("l4a", ["l3a", "l3b"], "-DL4a"),
+    ]
+    let lib: Module = mod1("cc_library", "libx", "pkg")
+    lib = with_prop(lib, "srcs", strs_value(["x.c"]))
+    lib = with_prop(lib, "defaults", strs_value(["l4a"]))
+    lib = with_prop(lib, "cflags", strs_value(["-DOWN"]))
+    mods.push(lib)
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let dev: u64 = gt_find_variant(g.clone(), "libx", "android", "arm64") - 1u64
+    let flags: Vec<str> = g.instances[dev].module.list_prop("cflags")
+    // 9 distinct flags, each once; buggy code gave len 24 with
+    // -DL0 x8, -DL1a x4, -DL2a x2 (doubling per diamond level).
+    assert flags.len() == 9u64
+    assert gt_count_strs(flags.clone(), "-DL0") == 1u64
+    assert gt_count_strs(flags.clone(), "-DL1a") == 1u64
+    assert gt_count_strs(flags.clone(), "-DL1b") == 1u64
+    assert gt_count_strs(flags.clone(), "-DL2a") == 1u64
+    assert gt_count_strs(flags.clone(), "-DL2b") == 1u64
+    assert gt_count_strs(flags.clone(), "-DL3a") == 1u64
+    assert gt_count_strs(flags.clone(), "-DL3b") == 1u64
+    assert gt_count_strs(flags.clone(), "-DL4a") == 1u64
+    assert gt_count_strs(flags.clone(), "-DOWN") == 1u64
+}
+
+test "exported_cflags cache is not aliased to caller" {
+    let lib: Module = mod1("cc_library", "libfoo", "pkg")
+    lib = with_prop(lib, "srcs", strs_value(["x.c"]))
+    lib = with_prop(lib, "export_cflags", strs_value(["-DEXP"]))
+    let tool: Module = mod1("cc_binary", "tool", "pkg")
+    tool = with_prop(tool, "srcs", strs_value(["main.c"]))
+    tool = with_prop(tool, "shared_libs", strs_value(["libfoo"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib, tool], test_config(), [], true)? }
+    let itool: u64 = gt_find_variant(g.clone(), "tool", "android", "arm64") - 1u64
+    let c: Config = test_config()
+    let cache: EmitCache = new_emit_cache()
+    let e1: Vec<str> = exported_cflags_c(g.clone(), itool, c.clone(), mut cache)
+    assert e1.len() == 1u64
+    e1.push("-DCORRUPT".clone())
+    let e2: Vec<str> = exported_cflags_c(g.clone(), itool, c.clone(), mut cache)
+    assert e2.len() == 1u64
+    assert e2[0] == "-DEXP"
+}
+
+// ---------------------------------------------------------------------
+// Regression coverage for in-flight graph fixes (structured select
+// conditions, flag dedup). These assert the INTENDED behaviour; see
+// the handoff report for which concurrent fix each blocks on.
+// ---------------------------------------------------------------------
+
+test "select os condition is not hijacked by arch() in a comment" {
+    let cfg: Config = test_config()
+    // Direct: the match value must come from os(), not the arch()
+    // mentioned only inside the trailing comment.
+    assert select_match_value("os() /* arch() */", gt_variant("linux", "x86_64"), cfg.clone()) == "linux_glibc"
+    assert select_match_value("os() /* arch() */", gt_variant("android", "arm64"), cfg.clone()) == "android"
+    // End to end via the `any @` binding, which reads the match value.
+    let text: str = "cc_library {\n    name: \"libx\",\n    srcs: [\"x.c\"],\n    flavor: select(os() /* arch() */, {\n        any @o: \"os-\" + o,\n        default: \"def\",\n    }),\n    cflags: select(os() /* arch() */, { linux: [\"-DOSLINUX\"], arm64: [\"-DHIJACK\"], default: [\"-DDEF\"] }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let dev: u64 = gt_find_variant(g.clone(), "libx", "android", "arm64")
+    let host: u64 = gt_find_variant(g.clone(), "libx", "linux", "x86_64")
+    assert dev > 0u64 && host > 0u64
+    assert g.instances[host - 1u64].module.str_prop("flavor", "") == "os-linux_glibc"
+    assert gt_same_strs(g.instances[host - 1u64].module.list_prop("cflags"), ["-DOSLINUX"])
+    assert g.instances[dev - 1u64].module.str_prop("flavor", "") == "os-android"
+    assert gt_same_strs(g.instances[dev - 1u64].module.list_prop("cflags"), ["-DDEF"])
+}
+
+test "select arch condition is not hijacked by os() in a comment" {
+    let text: str = "cc_library {\n    name: \"libx\",\n    srcs: [\"x.c\"],\n    cflags: select(arch() /* os() */, { x86_64: [\"-DX86\"], linux: [\"-DOSHIJACK\"], default: [\"-DDEF\"] }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let host: u64 = gt_find_variant(g.clone(), "libx", "linux", "x86_64")
+    let dev: u64 = gt_find_variant(g.clone(), "libx", "android", "arm64")
+    assert host > 0u64 && dev > 0u64
+    assert gt_same_strs(g.instances[host - 1u64].module.list_prop("cflags"), ["-DX86"])
+    assert gt_same_strs(g.instances[dev - 1u64].module.list_prop("cflags"), ["-DDEF"])
+}
+
+test "quoted_args decodes escaped quotes and backslashes" {
+    let args: Vec<str> = quoted_args("soong_config_variable(\"a\\\"b\", \"c\\\\d\")")
+    assert args.len() == 2u64
+    assert args[0] == "a\"b"
+    assert args[1] == "c\\d"
+}
+
+test "soong_config_variable with escaped-quote argument resolves" {
+    let text: str = "genrule {\n    name: \"g\",\n    out: [\"a\"],\n    cmd: select(soong_config_variable(\"sdk\", \"A\\\"B\"), {\n        \"yes\": \"hit\",\n        default: \"miss\",\n    }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let cfg: Config = test_config()
+    cfg.product_variables = [Prop { name: "soong_config.sdk.A\"B", value: .Str("yes") }]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, cfg, [], true)? }
+    assert g.instances.len() == 1u64
+    assert g.instances[0].module.str_prop("cmd", "") == "hit"
+}
+
+test "soong_config_variable with raw-string arguments resolves" {
+    let text: str = "genrule {\n    name: \"g\",\n    out: [\"a\"],\n    cmd: select(soong_config_variable(`sdk`, `VER`), {\n        \"36\": \"hit\",\n        default: \"miss\",\n    }),\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let cfg: Config = test_config()
+    cfg.product_variables = [Prop { name: "soong_config.sdk.VER", value: .Str("36") }]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, cfg, [], true)? }
+    assert g.instances.len() == 1u64
+    assert g.instances[0].module.str_prop("cmd", "") == "hit"
+}
+
+test "exported_cflags dedupes repeated deps and repeated flags" {
+    let lib: Module = mod1("cc_library", "libfoo", "pkg")
+    lib = with_prop(lib, "srcs", strs_value(["x.c"]))
+    lib = with_prop(lib, "export_cflags", strs_value(["-DEXP", "-DEXP2", "-DEXP"]))
+    let bar: Module = mod1("cc_library", "libbar", "pkg")
+    bar = with_prop(bar, "srcs", strs_value(["y.c"]))
+    bar = with_prop(bar, "export_cflags", strs_value(["-DEXP2", "-DEXP3"]))
+    let tool: Module = mod1("cc_binary", "tool", "pkg")
+    tool = with_prop(tool, "srcs", strs_value(["main.c"]))
+    tool = with_prop(tool, "shared_libs", strs_value(["libfoo", "libbar", "libfoo"]))
+    tool = with_prop(tool, "static_libs", strs_value(["libfoo", "libbar"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib, bar, tool], test_config(), [], true)? }
+    let itool: u64 = gt_find_variant(g.clone(), "tool", "android", "arm64") - 1u64
+    let c: Config = test_config()
+    let cache: EmitCache = new_emit_cache()
+    let flags: Vec<str> = exported_cflags_c(g.clone(), itool, c.clone(), mut cache)
+    assert gt_same_strs(flags, ["-DEXP", "-DEXP2", "-DEXP3"])
+}
+
