@@ -729,6 +729,163 @@ test "origin distinguishes environment file and undefined" {
     }
 }
 
+test "shell find type and maxdepth variants resolve against the tree" {
+    provide { std.sys.MemFs } {
+    let setup: bool = try {
+        std.sys.Fs.make_dir_all("/pkgfind/sub/deep")?
+        std.sys.write_text("/pkgfind/a.c", "")?
+        std.sys.write_text("/pkgfind/sub/b.c", "")?
+        std.sys.write_text("/pkgfind/sub/c.h", "")?
+        std.sys.write_text("/pkgfind/sub/deep/d.c", "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    assert setup
+    let text: str = "LOCAL_PATH := $(call my-dir)\nF1 := $(shell find . -type f)\nF2 := $(shell find . -type f -name '*.c')\nF3 := $(shell find sub -name '*.c' -type f)\nF4 := $(shell find . -maxdepth 1 -type f -name '*.c')\nF5 := $(shell find . -name '*.c' -maxdepth 2)\nF6 := $(shell find sub -type d)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(F1)\ninclude $(BUILD_EXECUTABLE)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m2\nLOCAL_SRC_FILES := [$(F4)] [$(F5)] [$(F3)] [$(F6)]\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval_fs(text, "/pkgfind/Android.mk", "/pkgfind")?
+    assert mods.len() == 2u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 4u64
+    assert srcs[0] == "a.c"
+    assert srcs[1] == "sub/b.c"
+    assert srcs[2] == "sub/c.h"
+    assert srcs[3] == "sub/deep/d.c"
+    let srcs2: Vec<str> = mods[1].list_prop("srcs")
+    assert srcs2.len() == 7u64
+    assert srcs2[0] == "[a.c]"
+    assert srcs2[1] == "[a.c"
+    assert srcs2[2] == "sub/b.c]"
+    assert srcs2[3] == "[sub/b.c"
+    assert srcs2[4] == "sub/deep/d.c]"
+    assert srcs2[5] == "[sub"
+    assert srcs2[6] == "sub/deep]"
+    assert unsupported.len() == 0u64
+    }
+}
+
+test "shell find variants feed srcs directly" {
+    provide { std.sys.MemFs } {
+    let setup: bool = try {
+        std.sys.Fs.make_dir_all("/pkgfind2/sub/deep")?
+        std.sys.write_text("/pkgfind2/a.c", "")?
+        std.sys.write_text("/pkgfind2/sub/b.c", "")?
+        std.sys.write_text("/pkgfind2/sub/c.h", "")?
+        std.sys.write_text("/pkgfind2/sub/deep/d.c", "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    assert setup
+    let text: str = "LOCAL_PATH := $(call my-dir)\nHIT := yes\nFOUND2 := $(shell find . -type f -name '*.c')\nFOUND4 := $(shell find . -maxdepth 1 -type f -name '*.c')\nFOUND5 := $(shell find . -name '*.c' -maxdepth 2)\nifeq ($(FOUND4),a.c)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := right\nLOCAL_SRC_FILES := $(FOUND2)\ninclude $(BUILD_EXECUTABLE)\nelse\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := wrong\nLOCAL_SRC_FILES := wrong.c\ninclude $(BUILD_EXECUTABLE)\nendif\n"
+    let (mods, unsupported) = eval_fs(text, "/pkgfind2/Android.mk", "/pkgfind2")?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    assert mods[0].name == "right"
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 3u64
+    assert srcs[0] == "a.c"
+    assert srcs[1] == "sub/b.c"
+    assert srcs[2] == "sub/deep/d.c"
+    }
+}
+
+test "shell ls cat head tail grep read deterministic files" {
+    provide { std.sys.MemFs } {
+    let setup: bool = try {
+        std.sys.Fs.make_dir_all("/pkgshell/sub")?
+        std.sys.write_text("/pkgshell/one.txt", "alpha\nbeta\ngamma\n")?
+        std.sys.write_text("/pkgshell/two.txt", "beta\nonly\n")?
+        std.sys.write_text("/pkgshell/x.c", "")?
+        std.sys.write_text("/pkgshell/y.c", "")?
+        std.sys.write_text("/pkgshell/z.h", "")?
+        std.sys.write_text("/pkgshell/sub/s.c", "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    assert setup
+    let text: str = "LOCAL_PATH := $(call my-dir)\nL1 := $(shell ls)\nL2 := $(shell ls *.c)\nC1 := $(shell cat one.txt)\nH1 := $(shell head -n 2 one.txt)\nT1 := $(shell tail -1 one.txt)\nG1 := $(shell grep beta one.txt)\nGL := $(shell grep -l beta one.txt two.txt)\nGC := $(shell grep -c beta one.txt two.txt)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(L2) $(H1) $(GL)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval_fs(text, "/pkgshell/Android.mk", "/pkgshell")?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 6u64
+    assert srcs[0] == "x.c"
+    assert srcs[1] == "y.c"
+    assert srcs[2] == "alpha"
+    assert srcs[3] == "beta"
+    assert srcs[4] == "one.txt"
+    assert srcs[5] == "two.txt"
+    let _tail_and_cat: bool = true
+    assert mods[0].list_prop("srcs").len() == 6u64
+    }
+}
+
+test "shell ls cat head tail grep exact values via srcs" {
+    provide { std.sys.MemFs } {
+    let setup: bool = try {
+        std.sys.Fs.make_dir_all("/pkgshell2/sub")?
+        std.sys.write_text("/pkgshell2/one.txt", "alpha\nbeta\ngamma\n")?
+        std.sys.write_text("/pkgshell2/two.txt", "beta\nonly\n")?
+        std.sys.write_text("/pkgshell2/x.c", "")?
+        std.sys.write_text("/pkgshell2/y.c", "")?
+        std.sys.write_text("/pkgshell2/sub/s.c", "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    assert setup
+    let text: str = "LOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := [$(shell ls)] [$(shell cat one.txt)] [$(shell tail -1 one.txt)] [$(shell grep beta one.txt)] [$(shell grep -c beta one.txt two.txt)]\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval_fs(text, "/pkgshell2/Android.mk", "/pkgshell2")?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 12u64
+    assert srcs[0] == "[one.txt"
+    assert srcs[1] == "sub"
+    assert srcs[2] == "two.txt"
+    assert srcs[3] == "x.c"
+    assert srcs[4] == "y.c]"
+    assert srcs[5] == "[alpha"
+    assert srcs[7] == "gamma]"
+    assert srcs[8] == "[gamma]"
+    assert srcs[9] == "[beta]"
+    assert srcs[10] == "[one.txt:1"
+    assert srcs[11] == "two.txt:1]"
+    }
+}
+
+test "shell pipelines pwd dollar basename-a and dirname multi" {
+    provide { std.sys.MemFs } {
+    let setup: bool = try {
+        std.sys.Fs.make_dir_all("/pkgpipe/sub")?
+        std.sys.write_text("/pkgpipe/a.c", "")?
+        std.sys.write_text("/pkgpipe/b.c", "")?
+        std.sys.write_text("/pkgpipe/sub/c.c", "")?
+        std.sys.write_text("/pkgpipe/data.txt", "first line\nsecond\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    assert setup
+    let text: str = "LOCAL_PATH := $(call my-dir)\nW := $(shell find . -type f -name '*.c' | wc -l)\nH := $(shell cat data.txt | head -n 1)\nS := $(shell find . -type f -name '*.c' | sort -u)\nP := $(shell echo $$$$PWD)\nB := $(shell basename -a x/y.c a/b.h)\nD := $(shell dirname a/b/ c/d/e)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := n$(W) $(H) $(B) $(D) tail$(P)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval_fs(text, "/pkgpipe/Android.mk", "/pkgpipe")?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 8u64
+    assert srcs[0] == "n3"
+    assert srcs[1] == "first"
+    assert srcs[2] == "line"
+    assert srcs[3] == "y.c"
+    assert srcs[4] == "b.h"
+    assert srcs[5] == "a"
+    assert srcs[6] == "c/d"
+    assert srcs[7] == "tail/pkgpipe"
+    }
+}
+
 test "file read form returns content and missing or write forms degrade" {
     provide { std.sys.MemFs } {
     let setup: bool = try {

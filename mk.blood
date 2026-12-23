@@ -1928,7 +1928,7 @@ priv fn mk_shell_tokens(s: str) -> Option<Vec<str>> {
     let i: u64 = 0
     while i < s.len() {
         let c: u8 = s.byte(i)
-        if c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || c == '`' || c == '\\' || c == '\n' || c == '\r' || c == '\u{24}' {
+        if c == ';' || c == '&' || c == '<' || c == '>' || c == '`' || c == '\\' || c == '\n' || c == '\r' {
             return .None
         }
         if quote != 0u8 {
@@ -1969,127 +1969,61 @@ priv fn mk_shell_tokens(s: str) -> Option<Vec<str>> {
     .Some(out)
 }
 
-/// Restricted `$(shell ...)` emulator for common safe patterns
-/// only: `echo` (after variable expansion), `pwd` (module dir),
-/// `basename`/`dirname` (existing path helpers), and
-/// `find <dir> -name <pat>` (via `expand_pattern`). Everything
-/// else returns `.None` (unsupported). Never executes a shell.
-priv fn mk_shell(mut mk: MkState, rest: str) -> Option<str> needs { std.sys.Fs } {
-    let expanded: str = match expand_mk_quiet(mut mk, rest.clone()) {
-        .Some(s) => s,
-        .None => return .None,
-    }
-    let tokens: Vec<str> = match mk_shell_tokens(expanded.clone()) {
-        .Some(t) => t,
-        .None => return .None,
-    }
-    if tokens.len() == 0u64 {
-        return .Some("")
-    }
-    let cmd: str = tokens[0].clone()
-    if cmd == "echo" {
-        let args: Vec<str> = []
-        let ai: u64 = 1
-        while ai < tokens.len() {
-            args.push(tokens[ai].clone())
-            ai += 1
-        }
-        if args.len() > 0u64 && args[0] == "-n" {
-            let trimmed_args: Vec<str> = []
-            let ti: u64 = 1
-            while ti < args.len() {
-                trimmed_args.push(args[ti].clone())
-                ti += 1
+/// Splits an expanded `$(shell ...)` text into pipeline stages on
+/// unquoted `|` characters (quotes honoured). Each stage is then
+/// tokenised by `mk_shell_tokens`.
+priv fn mk_shell_stage_texts(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seg_start: u64 = 0
+    let quote: u8 = 0u8
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if quote != 0u8 {
+            if c == quote {
+                quote = 0u8
             }
-            return .Some(words_join(trimmed_args))
+        } else if c == '\'' || c == '"' {
+            quote = c
+        } else if c == '|' {
+            out.push(s[seg_start..i].clone())
+            seg_start = i + 1u64
         }
-        return .Some(words_join(args))
+        i += 1
     }
-    if cmd == "pwd" {
-        if tokens.len() != 1u64 {
-            return .None
-        }
-        return .Some(if mk.dir.len() == 0u64 { "." } else { mk.dir.clone() })
-    }
-    if cmd == "basename" {
-        if tokens.len() < 2u64 || tokens.len() > 3u64 {
-            return .None
-        }
-        let base: str = base_part(tokens[1].clone())
-        if tokens.len() == 3u64 {
-            let suffix: str = tokens[2].clone()
-            if suffix.len() > 0u64 && base.ends_with(suffix.clone()) {
-                base = base[0..(base.len() - suffix.len())].clone()
-            }
-        }
-        return .Some(base)
-    }
-    if cmd == "dirname" {
-        if tokens.len() != 2u64 {
-            return .None
-        }
-        let d: str = dir_part(tokens[1].clone())
-        return .Some(if d.len() == 0u64 { "." } else { d })
-    }
-    if cmd == "find" {
-        if tokens.len() != 4u64 || tokens[2] != "-name" || !mk.fs_enabled {
-            return .None
-        }
-        let fdir: str = tokens[1].clone()
-        let pat: str = tokens[3].clone()
-        if pat.contains("/") {
-            return .None
-        }
-        let globs: Vec<str> = if fdir == "." {
-            ["**/$pat", pat.clone()]
-        } else {
-            [join_fs(fdir.clone(), "**/$pat"), join_fs(fdir.clone(), pat.clone())]
-        }
-        let results: Vec<str> = []
-        for g in globs {
-            let files: Vec<str> = try {
-                expand_pattern(mk.dir.clone(), g.clone())?
-            } catch {
-                Fault { .. } => [],
-            }
-            for f in files {
-                let r: str = if fdir.starts_with("/") {
-                    f.clone()
-                } else if mk.dir == "/" && f.starts_with("/") {
-                    f[1..f.len()].clone()
-                } else if mk.dir.len() > 0u64 && f.starts_with("${mk.dir}/") {
-                    f[(mk.dir.len() + 1u64)..f.len()].clone()
-                } else {
-                    f.clone()
-                }
-                if !results.contains(r.clone()) {
-                    results.push(r)
-                }
-            }
-        }
-        results.sort()
-        return .Some(words_join(results))
-    }
-    .None
+    out.push(s[seg_start..s.len()].clone())
+    out
 }
 
-/// `$(file <path)` read form: content of an existing file under
-/// the same candidate dirs as nested includes (path as given,
-/// module dir, top), bounded at 1 MiB. Write forms and missing
-/// files return `.None`.
-priv fn mk_file_read(mut mk: MkState, rest: str) -> Option<str> needs { std.sys.Fs } {
-    let expanded: str = match expand_mk_quiet(mut mk, rest.clone()) {
-        .Some(s) => s,
-        .None => return .None,
+/// Substitutes the only supported shell variable forms, `$PWD` and
+/// `${PWD}` (optionally followed by `/...`), with the module dir —
+/// the `$$PWD` idiom reaches the shell emulator as a literal `$PWD`
+/// (make `$$` collapses to `$` during expansion). Any other `$` in a
+/// token rejects the command (`.None`).
+priv fn mk_shell_pwd(mut mk: MkState, tokens: Vec<str>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let here: str = if mk.dir.len() == 0u64 { "." } else { mk.dir.clone() }
+    let out: Vec<str> = []
+    for tok in tokens {
+        if tok == "\u{24}PWD" || tok == "\u{24}{PWD}" {
+            out.push(here.clone())
+        } else if tok.starts_with("\u{24}PWD/") {
+            out.push(join_fs(here.clone(), tok[5..tok.len()].clone()))
+        } else if tok.starts_with("\u{24}{PWD}/") {
+            out.push(join_fs(here.clone(), tok[7..tok.len()].clone()))
+        } else if tok.contains("\u{24}") {
+            return .None
+        } else {
+            out.push(tok.clone())
+        }
     }
-    let t: str = trim(expanded)
-    if !t.starts_with("<") {
-        return .None
-    }
-    let path: str = trim(t[1..t.len()].clone())
-    if path.len() == 0u64 || path.contains(" ") || path.contains("\t") || path.contains(",") || path.contains("\n") || path.contains("<") || path.contains(">") {
-        return .None
-    }
+    .Some(out)
+}
+
+/// Reads one shell-command file argument via the same candidate
+/// resolution as `$(file <path)` (as given, module dir, tree top),
+/// bounded at 1 MiB. `.None` when the filesystem is disabled, the
+/// file is missing, or it is oversized.
+priv fn mk_shell_read(mut mk: MkState, path: str) -> Option<str> needs { std.sys.Fs } {
     if !mk.fs_enabled {
         return .None
     }
@@ -2124,6 +2058,727 @@ priv fn mk_file_read(mut mk: MkState, rest: str) -> Option<str> needs { std.sys.
         },
         .None => .None,
     }
+}
+
+/// Splits file content into lines for the shell text commands
+/// (`cat`/`head`/`tail`/`grep`): a trailing newline does not
+/// produce a phantom empty last line.
+priv fn mk_shell_lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.len() == 0u64 {
+        return out
+    }
+    let parts: Vec<str> = split_on(text, "\n")
+    let drop_last: bool = text.ends_with("\n")
+    let limit: u64 = if drop_last && parts.len() > 0u64 {
+        parts.len() - 1u64
+    } else {
+        parts.len()
+    }
+    let i: u64 = 0
+    while i < limit {
+        out.push(parts[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn mk_all_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Parses `head`/`tail` count options starting at token 1: `-n N`,
+/// `-nN`, or `-N` (default 10). Returns (count, next token index).
+priv fn mk_head_count(tokens: Vec<str>) -> Option<(u64, u64)> {
+    let n: u64 = 10u64
+    let i: u64 = 1u64
+    if i < tokens.len() {
+        let t: str = tokens[i].clone()
+        if t == "-n" {
+            if i + 1u64 >= tokens.len() || !mk_all_digits(tokens[i + 1u64].clone()) {
+                return .None
+            }
+            n = parse_u64_or(tokens[i + 1u64].clone(), 10u64)
+            i += 2u64
+        } else if t.starts_with("-n") && mk_all_digits(t[2..t.len()].clone()) {
+            n = parse_u64_or(t[2..t.len()].clone(), 10u64)
+            i += 1u64
+        } else if t.starts_with("-") && t.len() > 1u64 && mk_all_digits(t[1..t.len()].clone()) {
+            n = parse_u64_or(t[1..t.len()].clone(), 10u64)
+            i += 1u64
+        }
+    }
+    .Some((n, i))
+}
+
+priv fn mk_head_lines(lines: Vec<str>, n: u64, tail: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if tail {
+        let start: u64 = if lines.len() > n { lines.len() - n } else { 0u64 }
+        let i: u64 = start
+        while i < lines.len() {
+            out.push(lines[i].clone())
+            i += 1
+        }
+    } else {
+        let end: u64 = if n < lines.len() { n } else { lines.len() }
+        let i: u64 = 0
+        while i < end {
+            out.push(lines[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+/// Relativises one `find`/`ls` glob result the way the existing
+/// `find -name` emulator does: absolute start dirs keep absolute
+/// results, everything else is made relative to the module dir.
+priv fn mk_shell_rel(mut mk: MkState, f: str, fdir: str) -> str {
+    if fdir.starts_with("/") {
+        return f.clone()
+    }
+    if mk.dir == "/" && f.starts_with("/") {
+        return f[1..f.len()].clone()
+    }
+    if mk.dir.len() > 0u64 && f.starts_with("${mk.dir}/") {
+        return f[(mk.dir.len() + 1u64)..f.len()].clone()
+    }
+    f.clone()
+}
+
+/// The part of a relativised result below its `find` start dir
+/// (drives `-maxdepth` accounting).
+priv fn mk_start_rel(r: str, fdir: str) -> str {
+    if fdir == "." {
+        return r.clone()
+    }
+    if r == fdir {
+        return ""
+    }
+    if r.starts_with("$fdir/") {
+        return r[(fdir.len() + 1u64)..r.len()].clone()
+    }
+    r.clone()
+}
+
+priv fn mk_rel_depth(start_rel: str) -> u64 {
+    if start_rel.len() == 0u64 {
+        return 0u64
+    }
+    let slashes: u64 = 0
+    let i: u64 = 0
+    while i < start_rel.len() {
+        if start_rel.byte(i) == '/' {
+            slashes += 1
+        }
+        i += 1
+    }
+    slashes + 1u64
+}
+
+/// Collects every directory below `dir` (excluding `.git`/`out`,
+/// like `expand_pattern`'s walk), for `find -type d`.
+priv fn mk_collect_dirs(dir: str, mut acc: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth == 0u64 {
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        list_f(dir)?
+    } catch {
+        Fault { .. } => return,
+    }
+    for e in entries {
+        if e.name == ".git" || e.name == "out" {
+            continue
+        }
+        let p: str = join_fs(dir, e.name)
+        match e.kind {
+            .Dir => {
+                acc.push(p.clone())
+                mk_collect_dirs(p, mut acc, depth - 1u64)
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Literal-substring `grep` support only: a pattern containing any
+/// basic-regex metacharacter is unsupported (returns true here).
+priv fn mk_grep_pat_bad(pat: str) -> bool {
+    let i: u64 = 0
+    while i < pat.len() {
+        let c: u8 = pat.byte(i)
+        if c == '.' || c == '^' || c == '[' || c == ']' || c == '*' || c == '+' || c == '?' || c == '(' || c == ')' || c == '{' || c == '}' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// First-stage `$(shell ...)` commands, executed as pure line
+/// transformations over the tree (see `mk_shell` for the subset).
+/// Returns the output lines, or `.None` (unsupported).
+priv fn mk_shell_lines(mut mk: MkState, tokens: Vec<str>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if tokens.len() == 0u64 {
+        return .None
+    }
+    let cmd: str = tokens[0].clone()
+    if cmd == "echo" {
+        let args: Vec<str> = []
+        let ai: u64 = 1
+        while ai < tokens.len() {
+            args.push(tokens[ai].clone())
+            ai += 1
+        }
+        if args.len() > 0u64 && args[0] == "-e" {
+            // `echo -e` escape interpretation is not emulated (the
+            // tokeniser already rejects the backslashes it needs).
+            return .None
+        }
+        if args.len() > 0u64 && args[0] == "-n" {
+            let trimmed_args: Vec<str> = []
+            let ti: u64 = 1
+            while ti < args.len() {
+                trimmed_args.push(args[ti].clone())
+                ti += 1
+            }
+            return .Some([words_join(trimmed_args)])
+        }
+        return .Some([words_join(args)])
+    }
+    if cmd == "pwd" {
+        if tokens.len() != 1u64 {
+            return .None
+        }
+        let here: str = if mk.dir.len() == 0u64 { "." } else { mk.dir.clone() }
+        return .Some([here])
+    }
+    if cmd == "basename" {
+        if tokens.len() >= 2u64 && tokens[1] == "-a" {
+            if tokens.len() < 3u64 {
+                return .None
+            }
+            let out_b: Vec<str> = []
+            let bi: u64 = 2
+            while bi < tokens.len() {
+                out_b.push(base_part(tokens[bi].clone()))
+                bi += 1
+            }
+            return .Some(out_b)
+        }
+        if tokens.len() < 2u64 || tokens.len() > 3u64 {
+            return .None
+        }
+        let base: str = base_part(tokens[1].clone())
+        if tokens.len() == 3u64 {
+            let suffix: str = tokens[2].clone()
+            if suffix.len() > 0u64 && base.ends_with(suffix.clone()) {
+                base = base[0..(base.len() - suffix.len())].clone()
+            }
+        }
+        return .Some([base])
+    }
+    if cmd == "dirname" {
+        if tokens.len() < 2u64 {
+            return .None
+        }
+        let out_d: Vec<str> = []
+        let di: u64 = 1
+        while di < tokens.len() {
+            let raw: str = tokens[di].clone()
+            let end: u64 = raw.len()
+            while end > 1u64 && raw.byte(end - 1u64) == '/' {
+                end -= 1u64
+            }
+            let d: str = dir_part(raw[0..end].clone())
+            out_d.push(if d.len() == 0u64 { ".".clone() } else { d })
+            di += 1
+        }
+        return .Some(out_d)
+    }
+    if cmd == "find" {
+        if !mk.fs_enabled {
+            return .None
+        }
+        let starts: Vec<str> = []
+        let idx0: u64 = 1
+        while idx0 < tokens.len() && !tokens[idx0].starts_with("-") {
+            starts.push(tokens[idx0].clone())
+            idx0 += 1
+        }
+        if starts.len() == 0u64 {
+            return .None
+        }
+        let have_name: bool = false
+        let pat: str = ""
+        let have_type: bool = false
+        let is_dir: bool = false
+        let have_md: bool = false
+        let md: u64 = 0u64
+        let idx: u64 = idx0
+        while idx < tokens.len() {
+            let t: str = tokens[idx].clone()
+            if t == "-name" && !have_name {
+                if idx + 1u64 >= tokens.len() {
+                    return .None
+                }
+                pat = tokens[idx + 1u64].clone()
+                if pat.contains("/") {
+                    return .None
+                }
+                have_name = true
+                idx += 2u64
+            } else if t == "-type" && !have_type {
+                if idx + 1u64 >= tokens.len() {
+                    return .None
+                }
+                let ty: str = tokens[idx + 1u64].clone()
+                if ty == "d" {
+                    is_dir = true
+                } else if ty != "f" {
+                    return .None
+                }
+                have_type = true
+                idx += 2u64
+            } else if t == "-maxdepth" && !have_md {
+                if idx + 1u64 >= tokens.len() || !mk_all_digits(tokens[idx + 1u64].clone()) {
+                    return .None
+                }
+                md = parse_u64_or(tokens[idx + 1u64].clone(), 0u64)
+                have_md = true
+                idx += 2u64
+            } else {
+                return .None
+            }
+        }
+        let results: Vec<str> = []
+        for fdir_raw in starts {
+            let fdir: str = if fdir_raw.len() > 1u64 && fdir_raw.ends_with("/") {
+                fdir_raw[0..(fdir_raw.len() - 1u64)].clone()
+            } else {
+                fdir_raw.clone()
+            }
+            if is_dir {
+                let root: str = if fdir.starts_with("/") {
+                    normalize_path(fdir.clone())
+                } else {
+                    join_fs(mk.dir.clone(), fdir.clone())
+                }
+                let abs_dirs: Vec<str> = [root.clone()]
+                mk_collect_dirs(root.clone(), mut abs_dirs, 64u64)
+                for d in abs_dirs {
+                    let r0: str = mk_shell_rel(mut mk, d.clone(), fdir.clone())
+                    let r: str = if r0.len() == 0u64 { ".".clone() } else { r0 }
+                    if have_name && !glob_match(pat.clone(), base_part(r.clone())) {
+                        continue
+                    }
+                    if have_md {
+                        let sr: str = if d == root {
+                            ""
+                        } else if d.starts_with("$root/") {
+                            d[(root.len() + 1u64)..d.len()].clone()
+                        } else {
+                            r.clone()
+                        }
+                        if mk_rel_depth(sr) > md {
+                            continue
+                        }
+                    }
+                    if !results.contains(r.clone()) {
+                        results.push(r)
+                    }
+                }
+            } else {
+                let globs: Vec<str> = if have_name {
+                    if fdir == "." {
+                        ["**/$pat", pat.clone()]
+                    } else {
+                        [join_fs(fdir.clone(), "**/$pat"), join_fs(fdir.clone(), pat.clone())]
+                    }
+                } else if fdir == "." {
+                    ["**"]
+                } else {
+                    [join_fs(fdir.clone(), "**")]
+                }
+                for g in globs {
+                    let files: Vec<str> = try {
+                        expand_pattern(mk.dir.clone(), g.clone())?
+                    } catch {
+                        Fault { .. } => [],
+                    }
+                    for f in files {
+                        let r: str = mk_shell_rel(mut mk, f.clone(), fdir.clone())
+                        if have_md && mk_rel_depth(mk_start_rel(r.clone(), fdir.clone())) > md {
+                            continue
+                        }
+                        if !results.contains(r.clone()) {
+                            results.push(r)
+                        }
+                    }
+                }
+            }
+        }
+        results.sort()
+        return .Some(results)
+    }
+    if cmd == "ls" {
+        if !mk.fs_enabled {
+            return .None
+        }
+        let show_all: bool = false
+        let seen_dd: bool = false
+        let args: Vec<str> = []
+        let idx: u64 = 1
+        while idx < tokens.len() {
+            let t: str = tokens[idx].clone()
+            if !seen_dd && args.len() == 0u64 && t.starts_with("-") && t.len() > 1u64 {
+                if t == "--" {
+                    seen_dd = true
+                    idx += 1
+                    continue
+                }
+                let bad: bool = false
+                let ci: u64 = 1
+                while ci < t.len() {
+                    let c: u8 = t.byte(ci)
+                    if c == 'a' {
+                        show_all = true
+                    } else if c != '1' {
+                        bad = true
+                    }
+                    ci += 1
+                }
+                if bad {
+                    return .None
+                }
+                idx += 1
+            } else {
+                args.push(t.clone())
+                idx += 1
+            }
+        }
+        if args.len() > 1u64 {
+            return .None
+        }
+        if args.len() == 1u64 && (args[0].contains("*") || args[0].contains("?") || args[0].contains("[")) {
+            let files: Vec<str> = try {
+                expand_pattern(mk.dir.clone(), args[0].clone())?
+            } catch {
+                Fault { .. } => [],
+            }
+            let out: Vec<str> = []
+            for f in files {
+                out.push(mk_shell_rel(mut mk, f.clone(), args[0].clone()))
+            }
+            out.sort()
+            return .Some(out)
+        }
+        let target: str = if args.len() == 1u64 { args[0].clone() } else { ".".clone() }
+        let candidates: Vec<str> = [
+            join_fs(mk.dir.clone(), target.clone()),
+            normalize_path(target.clone()),
+            join_fs(mk.top.clone(), target.clone()),
+        ]
+        let names: Vec<str> = []
+        let listed: bool = false
+        let ci2: u64 = 0
+        while ci2 < candidates.len() {
+            if !listed {
+                let ents: Option<Vec<std.sys.DirEntry>> = try {
+                    .Some(list_f(candidates[ci2].clone())?)
+                } catch {
+                    Fault { .. } => .None,
+                }
+                match ents {
+                    .Some(es) => {
+                        listed = true
+                        for e in es {
+                            if e.name == "." || e.name == ".." {
+                                continue
+                            }
+                            if !show_all && e.name.starts_with(".") {
+                                continue
+                            }
+                            names.push(e.name.clone())
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            ci2 += 1
+        }
+        if listed {
+            names.sort()
+            return .Some(names)
+        }
+        // Not a directory: a single existing file prints as given.
+        let ei: u64 = 0
+        while ei < candidates.len() {
+            if exists_f(candidates[ei].clone()) {
+                return .Some([target.clone()])
+            }
+            ei += 1
+        }
+        return .None
+    }
+    if cmd == "cat" {
+        if tokens.len() < 2u64 {
+            return .None
+        }
+        let out: Vec<str> = []
+        let fi: u64 = 1
+        while fi < tokens.len() {
+            let text: str = match mk_shell_read(mut mk, tokens[fi].clone()) {
+                .Some(s) => s,
+                .None => return .None,
+            }
+            for ln in mk_shell_lines_of(text) {
+                out.push(ln.clone())
+            }
+            fi += 1
+        }
+        return .Some(out)
+    }
+    if cmd == "head" || cmd == "tail" {
+        let (cnt, next): (u64, u64) = match mk_head_count(tokens.clone()) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        if next + 1u64 != tokens.len() {
+            return .None
+        }
+        let text: str = match mk_shell_read(mut mk, tokens[next].clone()) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        return .Some(mk_head_lines(mk_shell_lines_of(text), cnt, cmd == "tail"))
+    }
+    if cmd == "grep" {
+        let list_only: bool = false
+        let count_only: bool = false
+        let no_fname: bool = false
+        let idx: u64 = 1
+        let stop_flags: bool = false
+        while !stop_flags && idx < tokens.len() && tokens[idx].starts_with("-") && tokens[idx].len() > 1u64 {
+            let t: str = tokens[idx].clone()
+            if t == "--" {
+                idx += 1
+                stop_flags = true
+                continue
+            }
+            let bad: bool = false
+            let ci: u64 = 1
+            while ci < t.len() {
+                let c: u8 = t.byte(ci)
+                if c == 'l' {
+                    list_only = true
+                } else if c == 'c' {
+                    count_only = true
+                } else if c == 'h' {
+                    no_fname = true
+                } else {
+                    bad = true
+                }
+                ci += 1
+            }
+            if bad {
+                return .None
+            }
+            idx += 1
+        }
+        if idx + 1u64 >= tokens.len() {
+            return .None
+        }
+        let gpat: str = tokens[idx].clone()
+        idx += 1
+        if gpat.starts_with("-") || mk_grep_pat_bad(gpat.clone()) {
+            return .None
+        }
+        let out: Vec<str> = []
+        let multi: bool = tokens.len() - idx > 1u64
+        while idx < tokens.len() {
+            let fname: str = tokens[idx].clone()
+            let text: str = match mk_shell_read(mut mk, fname.clone()) {
+                .Some(s) => s,
+                .None => return .None,
+            }
+            let hits: Vec<str> = []
+            for ln in mk_shell_lines_of(text) {
+                if ln.contains(gpat.clone()) {
+                    hits.push(ln.clone())
+                }
+            }
+            if list_only {
+                if hits.len() > 0u64 {
+                    out.push(fname.clone())
+                }
+            } else if count_only {
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                b.push_u64(hits.len())
+                let num: str = bytes_to_str(b)
+                if multi && !no_fname {
+                    out.push("$fname:$num")
+                } else {
+                    out.push(num)
+                }
+            } else {
+                for h in hits {
+                    if multi && !no_fname {
+                        out.push("$fname:$h")
+                    } else {
+                        out.push(h.clone())
+                    }
+                }
+            }
+            idx += 1
+        }
+        return .Some(out)
+    }
+    if cmd == "wc" {
+        if tokens.len() == 3u64 && tokens[1] == "-l" {
+            let text: str = match mk_shell_read(mut mk, tokens[2].clone()) {
+                .Some(s) => s,
+                .None => return .None,
+            }
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_u64(mk_shell_lines_of(text).len())
+            let wc_line: str = "${bytes_to_str(b)} ${tokens[2]}"
+            return .Some([wc_line])
+        }
+        return .None
+    }
+    .None
+}
+
+/// Pipeline-stage filters for `$(shell ...)`: `head`/`tail` (no
+/// file argument), `wc -l`, `sort`/`sort -u`, and `uniq` applied to
+/// the previous stage's lines. Anything else is unsupported.
+priv fn mk_shell_filter(tokens: Vec<str>, lines: Vec<str>) -> Option<Vec<str>> {
+    if tokens.len() == 0u64 {
+        return .None
+    }
+    let cmd: str = tokens[0].clone()
+    if cmd == "head" || cmd == "tail" {
+        let (cnt, next): (u64, u64) = match mk_head_count(tokens.clone()) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        if next != tokens.len() {
+            return .None
+        }
+        return .Some(mk_head_lines(lines, cnt, cmd == "tail"))
+    }
+    if cmd == "wc" {
+        if tokens.len() == 2u64 && tokens[1] == "-l" {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_u64(lines.len())
+            return .Some([bytes_to_str(b)])
+        }
+        return .None
+    }
+    if cmd == "sort" {
+        let dedupe: bool = false
+        if tokens.len() == 2u64 && tokens[1] == "-u" {
+            dedupe = true
+        } else if tokens.len() != 1u64 {
+            return .None
+        }
+        let sorted: Vec<str> = lines.clone()
+        sorted.sort()
+        if dedupe {
+            return .Some(dedupe_words(sorted))
+        }
+        return .Some(sorted)
+    }
+    if cmd == "uniq" {
+        if tokens.len() != 1u64 {
+            return .None
+        }
+        let out: Vec<str> = []
+        for ln in lines {
+            if out.len() == 0u64 || out[out.len() - 1u64] != ln {
+                out.push(ln.clone())
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Restricted `$(shell ...)` emulator over the closed safe subset:
+/// `echo`, `pwd`, `basename`, `dirname`, `find` (`-name`/`-type
+/// f|d`/`-maxdepth`), `ls`, `cat`, `head`/`tail`, literal-substring
+/// `grep` (`-l`/`-c`/`-h`), `wc -l`, and pipelines of those line
+/// sources through `head`/`tail`/`wc -l`/`sort`/`uniq`. Lines are
+/// joined with single spaces (make's `$(shell)` newline rule), and
+/// `$PWD` forms substitute the module dir. Everything else returns
+/// `.None` (unsupported). Nothing is ever executed.
+priv fn mk_shell(mut mk: MkState, rest: str) -> Option<str> needs { std.sys.Fs } {
+    let expanded: str = match expand_mk_quiet(mut mk, rest.clone()) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let stages: Vec<Vec<str>> = []
+    for st in mk_shell_stage_texts(expanded.clone()) {
+        let toks: Vec<str> = match mk_shell_tokens(st.clone()) {
+            .Some(t) => t,
+            .None => return .None,
+        }
+        let toks2: Vec<str> = match mk_shell_pwd(mut mk, toks) {
+            .Some(t) => t,
+            .None => return .None,
+        }
+        stages.push(toks2)
+    }
+    if stages.len() == 1u64 && stages[0].len() == 0u64 {
+        return .Some("")
+    }
+    let lines: Vec<str> = match mk_shell_lines(mut mk, stages[0].clone()) {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let si: u64 = 1
+    while si < stages.len() {
+        lines = match mk_shell_filter(stages[si].clone(), lines.clone()) {
+            .Some(l) => l,
+            .None => return .None,
+        }
+        si += 1
+    }
+    .Some(join_strs(lines, " "))
+}
+
+/// `$(file <path)` read form: content of an existing file under
+/// the same candidate dirs as nested includes (path as given,
+/// module dir, top), bounded at 1 MiB. Write forms and missing
+/// files return `.None`.
+priv fn mk_file_read(mut mk: MkState, rest: str) -> Option<str> needs { std.sys.Fs } {
+    let expanded: str = match expand_mk_quiet(mut mk, rest.clone()) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let t: str = trim(expanded)
+    if !t.starts_with("<") {
+        return .None
+    }
+    let path: str = trim(t[1..t.len()].clone())
+    if path.len() == 0u64 || path.contains(" ") || path.contains("\t") || path.contains(",") || path.contains("\n") || path.contains("<") || path.contains(">") {
+        return .None
+    }
+    mk_shell_read(mut mk, path)
 }
 
 priv fn mk_call_function(mut mk: MkState, fname: str, rest: str) -> Option<str> needs { std.sys.Fs } {

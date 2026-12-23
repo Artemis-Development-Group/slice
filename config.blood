@@ -83,6 +83,10 @@ pub struct Config {
     pub extract_apks: str,
     pub apex_compression_tool: str,
     pub check_elf_files: str,
+    /// Soong's `licenseMetadataCmd` host tool (`build_license_metadata`,
+    /// android/license_metadata.go). Families' license_metadata edges
+    /// reach it via the `license_metadata` top-level Ninja variable.
+    pub license_metadata: str,
     pub default_dev_certificate_dir: str,
     pub apex_key_dir: str,
     /// SDK version levels as decimal text ("" when unset). Real
@@ -175,6 +179,7 @@ pub fn Config.defaults(top: str, host_os: str, host_arch: str) -> Config {
         extract_apks: "extract_apks",
         apex_compression_tool: "apex_compression_tool",
         check_elf_files: "check_elf_files",
+        license_metadata: "build_license_metadata",
         default_dev_certificate_dir: "",
         apex_key_dir: "",
         platform_sdk_version: "",
@@ -876,6 +881,8 @@ priv fn apply_pascal(mut c: Config, f: Prop) {
         c.apex_compression_tool = f.value.str_or(c.apex_compression_tool)
     } else if key == "CheckElfFiles" || key == "CheckELFFiles" || key == "CheckElfFile" {
         c.check_elf_files = f.value.str_or(c.check_elf_files)
+    } else if key == "LicenseMetadata" || key == "LicenseMetadataCmd" {
+        c.license_metadata = f.value.str_or(c.license_metadata)
     } else if key == "DefaultDevCertificateDir" {
         let t: str = text_or(f.value.clone(), c.default_dev_certificate_dir)
         c.default_dev_certificate_dir = t.clone()
@@ -1007,6 +1014,8 @@ priv fn apply_one(mut c: Config, f: Prop) {
         c.apex_compression_tool = f.value.str_or(c.apex_compression_tool)
     } else if key == "check_elf_files" {
         c.check_elf_files = f.value.str_or(c.check_elf_files)
+    } else if key == "license_metadata" || key == "license_metadata_cmd" {
+        c.license_metadata = f.value.str_or(c.license_metadata)
     } else if key == "default_dev_certificate_dir" {
         let t: str = text_or(f.value.clone(), c.default_dev_certificate_dir)
         c.default_dev_certificate_dir = t.clone()
@@ -1252,6 +1261,7 @@ pub fn Config.canonical(c: Config) -> str {
     canon_field(mut b, c.extract_apks)
     canon_field(mut b, c.apex_compression_tool)
     canon_field(mut b, c.check_elf_files)
+    canon_field(mut b, c.license_metadata)
     canon_field(mut b, c.default_dev_certificate_dir)
     canon_field(mut b, c.apex_key_dir)
     canon_field(mut b, c.platform_sdk_version)

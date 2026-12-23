@@ -17,6 +17,22 @@ aidl_library {
     deps: [":bar"],
 }
 
+// Versioned aidl_interface: graph synthesizes bare -V1/-V2 and
+// -V<n>-<backend> companions; javaconsumer compiles against the
+// V1 java companion only.
+aidl_interface {
+    name: "versionedfoo",
+    srcs: ["com/example/IFoo.aidl"],
+    versions: ["1", "2"],
+    enabled_backends: ["java", "cpp"],
+}
+
+java_library {
+    name: "javaconsumer",
+    srcs: ["src/com/example/Main.java"],
+    libs: [":versionedfoo-V1-java"],
+}
+
 java_library {
     name: "javlib",
     srcs: [

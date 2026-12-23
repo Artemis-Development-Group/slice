@@ -3293,8 +3293,9 @@ priv fn aidl_backend_enabled(v: Value) -> bool {
 /// synthesis: an explicit `enabled_backends`/`backends` list when
 /// present, else enabled entries of a `backend: {}` struct or flat
 /// `cpp:`/`java:`/`ndk:`/`rust:` props (same shapes families'
-/// `aidl_backends` recognises). When nothing is specified, the
-/// families default (java) applies.
+/// `aidl_backends` recognises). When nothing is specified, Soong's
+/// stable-AIDL defaults apply — java, cpp and ndk enabled, rust
+/// disabled — mirroring families' bare-instance fallback.
 priv fn aidl_enabled_backends(m: Module) -> Vec<str> {
     let known: Vec<str> = ["java".clone(), "cpp".clone(), "ndk".clone(), "rust".clone()]
     let listed: Vec<str> = m.list_prop("enabled_backends")
@@ -3335,26 +3336,105 @@ priv fn aidl_enabled_backends(m: Module) -> Vec<str> {
         }
     }
     if !specified {
-        return ["java".clone()]
+        return ["java".clone(), "cpp".clone(), "ndk".clone()]
     }
     out
 }
 
-/// Synthesizes `<name>-<backend>` companion instances for every
-/// `aidl_interface` instance in `instances` (snapshot: companions
-/// are appended after the originals, in parent order, and are not
+/// Declared AIDL versions of `m`: the plain `versions` list plus
+/// the `version` fields of `versions_with_info` entries
+/// (`[{version: "1", imports: [...]}, ...]`, the form real HAL
+/// trees use), trimmed and de-duplicated in declaration order.
+priv fn aidl_versions_of(m: Module) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in m.list_prop("versions") {
+        let t: str = v.trim()
+        if t.len() > 0u64 && !out.contains(t.clone()) {
+            out.push(t.clone())
+        }
+    }
+    match prop_value(m, "versions_with_info") {
+        .List(items) => {
+            for it in items {
+                if it is .Struct(fields) {
+                    for f in fields {
+                        if f.name == "version" {
+                            let t2: str = match f.value {
+                                .Str(s) => s.clone(),
+                                .Var(s) => s.clone(),
+                                .Int(n) => {
+                                    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                                    b.push_i64(n)
+                                    bytes_to_str(b)
+                                },
+                                _ => "",
+                            }
+                            let t2t: str = t2.trim()
+                            if t2t.len() > 0u64 && !out.contains(t2t.clone()) {
+                                out.push(t2t.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Clones `parent_module` renamed to `comp_base` for a synthesized
+/// companion: `_companion_backend` (when `backend` is non-empty)
+/// plus a single-entry `enabled_backends` (when `set_enabled`),
+/// and, for a versioned AIDL companion (`version` non-empty),
+/// `_companion_version` with `versions` narrowed to that single
+/// version (`versions_with_info` dropped so families sees one
+/// source of truth).
+priv fn companion_module(parent_module: Module, comp_base: str, backend: str, version: str, set_enabled: bool) -> Module {
+    let comp_module: Module = parent_module.clone()
+    comp_module.name = comp_base.clone()
+    comp_module.set_prop("name".clone(), .Str(comp_base.clone()))
+    if backend.len() > 0u64 {
+        comp_module.set_prop("_companion_backend".clone(), .Str(backend.clone()))
+        if set_enabled {
+            comp_module.set_prop("enabled_backends".clone(), .List([.Str(backend.clone())]))
+        }
+    }
+    if version.len() > 0u64 {
+        comp_module.set_prop("_companion_version".clone(), .Str(version.clone()))
+        comp_module.set_prop("versions".clone(), .List([.Str(version.clone())]))
+        let _gone: Value = comp_module.take_prop("versions_with_info")
+    }
+    comp_module
+}
+
+/// Synthesizes Soong companion instances (snapshot: companions are
+/// appended after the originals, in parent order, and are not
 /// themselves re-scanned). Each companion clones the parent module
-/// (renamed `name` prop/field and `base`), keeps kind
-/// `aidl_interface` and the parent's variant/namespace, and carries
-/// `_companion_backend` (plus a single-entry `enabled_backends`)
-/// so families can emit only that backend. Names already taken by
-/// a real module are skipped. Companion names are registered in
-/// `known`; the caller's by_key/by_name construction registers
-/// them normally. The bare interface instance remains for deps on
-/// the exact name. Note: versioned upstream names (`<name>-V1-java`
-/// for `versions: ["1"]`) are NOT synthesized — companions always
-/// use the unversioned `<name>-<backend>` form.
-priv fn synthesize_aidl_companions(instances: Vec<Instance>, mut known: Map<str, bool>) -> Vec<Instance> {
+/// (renamed `name` prop/field and `base`), keeps the parent kind
+/// and variant/namespace. Names already taken by a real module are
+/// skipped. Companion names are registered in `known`; the caller's
+/// by_key/by_name construction registers them normally. The bare
+/// parent instance remains for deps on the exact name.
+///
+/// Kinds synthesized:
+/// - `aidl_interface`: unversioned `<name>-<backend>` per enabled
+///   backend (pre-existing), plus, per declared version (`versions`
+///   / `versions_with_info`), the bare `<name>-V<n>` instance the
+///   versioned snapshots/`imports` refer to and
+///   `<name>-V<n>-<backend>` per enabled backend. Versioned clones
+///   carry `_companion_version="<n>"` (bare carries no
+///   `_companion_backend`); backend clones also carry
+///   `_companion_backend` + single-entry `enabled_backends`.
+/// - `aconfig_declarations`: `<name>-aconfig-java`,
+///   `<name>-aconfig-cc` and `<name>-aconfig-rust`, kind kept as
+///   `aconfig_declarations` with `_companion_backend` =
+///   java|cc|rust (families emits just that backend's files; the
+///   cache edge still comes from the bare declarations instance).
+/// - `hidl_interface`: `<name>-java` always, and `<name>-cpp` when
+///   `gen_cpp` is not explicitly false, with `_companion_backend` =
+///   java|cpp.
+priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool>) -> Vec<Instance> {
     let out: Vec<Instance> = []
     let taken: Map<str, bool> = Map.new<str, bool>()
     let ti: u64 = 0u64
@@ -3367,24 +3447,96 @@ priv fn synthesize_aidl_companions(instances: Vec<Instance>, mut known: Map<str,
     while idx < n {
         let parent_base: str = instances[idx].base.clone()
         let parent_kind: str = instances[idx].module.kind.clone()
-        let already_companion: bool = instances[idx].module.has_prop("_companion_backend")
-        if parent_kind == "aidl_interface" && !already_companion {
-            for backend in aidl_enabled_backends(instances[idx].module) {
+        let already_companion: bool = instances[idx].module.has_prop("_companion_backend") || instances[idx].module.has_prop("_companion_version")
+        if !already_companion && parent_kind == "aidl_interface" {
+            let backends: Vec<str> = aidl_enabled_backends(instances[idx].module)
+            for backend in backends.clone() {
                 let comp_base: str = "$parent_base-$backend"
                 if taken.contains(comp_base.clone()) {
                     continue
                 }
                 taken.insert(comp_base.clone(), true)
                 known.insert(comp_base.clone(), true)
-                let comp_module: Module = instances[idx].module.clone()
-                comp_module.name = comp_base.clone()
-                comp_module.set_prop("name".clone(), .Str(comp_base.clone()))
-                comp_module.set_prop("_companion_backend".clone(), .Str(backend.clone()))
-                comp_module.set_prop("enabled_backends".clone(), .List([.Str(backend.clone())]))
+                let comp_module: Module = companion_module(instances[idx].module, comp_base.clone(), backend.clone(), "", true)
                 out.push(Instance {
                     module: comp_module,
                     variant: instances[idx].variant.clone(),
                     base: comp_base,
+                    ns: instances[idx].ns.clone(),
+                })
+            }
+            for ver in aidl_versions_of(instances[idx].module) {
+                let bare_base: str = "$parent_base-V$ver"
+                if !taken.contains(bare_base.clone()) {
+                    taken.insert(bare_base.clone(), true)
+                    known.insert(bare_base.clone(), true)
+                    let bare_module: Module = companion_module(instances[idx].module, bare_base.clone(), "", ver.clone(), false)
+                    out.push(Instance {
+                        module: bare_module,
+                        variant: instances[idx].variant.clone(),
+                        base: bare_base,
+                        ns: instances[idx].ns.clone(),
+                    })
+                }
+                for backend in backends.clone() {
+                    let comp_base2: str = "$parent_base-V$ver-$backend"
+                    if taken.contains(comp_base2.clone()) {
+                        continue
+                    }
+                    taken.insert(comp_base2.clone(), true)
+                    known.insert(comp_base2.clone(), true)
+                    let comp_module2: Module = companion_module(instances[idx].module, comp_base2.clone(), backend.clone(), ver.clone(), true)
+                    out.push(Instance {
+                        module: comp_module2,
+                        variant: instances[idx].variant.clone(),
+                        base: comp_base2,
+                        ns: instances[idx].ns.clone(),
+                    })
+                }
+            }
+        } else if !already_companion && parent_kind == "aconfig_declarations" {
+            let suffix_backends: Vec<(str, str)> = [
+                ("java".clone(), "java".clone()),
+                ("cc".clone(), "cc".clone()),
+                ("rust".clone(), "rust".clone()),
+            ]
+            for sb in suffix_backends {
+                let comp_base3: str = "$parent_base-aconfig-${sb.0}"
+                if taken.contains(comp_base3.clone()) {
+                    continue
+                }
+                taken.insert(comp_base3.clone(), true)
+                known.insert(comp_base3.clone(), true)
+                let comp_module3: Module = companion_module(instances[idx].module, comp_base3.clone(), sb.1.clone(), "", false)
+                out.push(Instance {
+                    module: comp_module3,
+                    variant: instances[idx].variant.clone(),
+                    base: comp_base3,
+                    ns: instances[idx].ns.clone(),
+                })
+            }
+        } else if !already_companion && parent_kind == "hidl_interface" {
+            let gen_cpp: bool = match explicit_bool_prop(instances[idx].module, "gen_cpp") {
+                .Some(b) => b,
+                .None => true,
+            }
+            let hidl_backends: Vec<str> = if gen_cpp {
+                ["java".clone(), "cpp".clone()]
+            } else {
+                ["java".clone()]
+            }
+            for backend in hidl_backends {
+                let comp_base4: str = "$parent_base-$backend"
+                if taken.contains(comp_base4.clone()) {
+                    continue
+                }
+                taken.insert(comp_base4.clone(), true)
+                known.insert(comp_base4.clone(), true)
+                let comp_module4: Module = companion_module(instances[idx].module, comp_base4.clone(), backend.clone(), "", false)
+                out.push(Instance {
+                    module: comp_module4,
+                    variant: instances[idx].variant.clone(),
+                    base: comp_base4,
                     ns: instances[idx].ns.clone(),
                 })
             }
@@ -3602,11 +3754,12 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     defaults_cache = Map.new<u64, DefaultTemplate>()
     dup_seen.clear()
 
-    // AIDL companion synthesis: `<name>-<backend>` instances for each
-    // aidl_interface (appended before the by_key/by_name registration
-    // below, so they register through the normal path exactly like
-    // real modules). Bare interface instances remain.
-    let companions: Vec<Instance> = synthesize_aidl_companions(instances, mut known)
+    // Companion synthesis: versioned/unversioned AIDL companions,
+    // aconfig backend companions and HIDL companions (appended
+    // before the by_key/by_name registration below, so they register
+    // through the normal path exactly like real modules). Bare
+    // parent instances remain.
+    let companions: Vec<Instance> = synthesize_companions(instances, mut known)
     for comp in move companions {
         instances.push(comp)
     }
@@ -3873,6 +4026,9 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
     let out_unknowns: Vec<(u64, str)> = []
     let extern_seen: Map<str, bool> = Map.new<str, bool>()
     let warning_seen: Map<str, bool> = Map.new<str, bool>()
+    // Primary device variant: last-resort target for arch-less
+    // (common) referrers such as android_app (see lookup_priority).
+    let devv: Variant = primary_device_variant(c)
     let k: u64 = start
     while k < end {
         let edges: Vec<u64> = []
@@ -3882,7 +4038,7 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
                 continue
             }
             let search_ns: Vec<str> = ns_search_order(instances[k].ns.clone(), ns_defs)
-            let hit: Option<u64> = resolve_dep(by_key, by_key_ns, by_fullname, instances[k].variant, search_ns, dname, hostv)
+            let hit: Option<u64> = resolve_dep(by_key, by_key_ns, by_fullname, instances[k].variant, search_ns, dname, hostv, devv)
             match hit {
                 .Some(t) => {
                     if !edges.contains(t) {
@@ -3916,21 +4072,33 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
     DepChunk { deps: move out_deps, externs: move out_externs, warnings: move out_warnings, err: move out_err, unknowns: move out_unknowns }
 }
 
-priv fn resolve_dep(by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_fullname: Map<str, u64>, from: Variant, search_ns: Vec<str>, name: str, hostv: Variant) -> Option<u64> {
+/// The primary device variant: the first target-OS variant in
+/// `c.variants()` order (device_arches[0] when configured, else
+/// target_arch), falling back to a synthesized target variant.
+priv fn primary_device_variant(c: Config) -> Variant {
+    for v in c.variants() {
+        if v.os == c.target_os {
+            return v.clone()
+        }
+    }
+    Variant { os: c.target_os.clone(), arch: c.target_arch.clone(), image: "", sdk: false }
+}
+
+priv fn resolve_dep(by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_fullname: Map<str, u64>, from: Variant, search_ns: Vec<str>, name: str, hostv: Variant, devv: Variant) -> Option<u64> {
     if name.starts_with("//") {
-        return lookup_priority(by_fullname, "", from, name, hostv)
+        return lookup_priority(by_fullname, "", from, name, hostv, devv)
     }
     // Namespace search order first (own -> imports -> root), then the
     // legacy bare-name map, which keeps resolution identical on trees
     // without namespaces and for modules outside every namespace.
     for ns in search_ns {
         let prefix: str = "$ns\u{1}"
-        match lookup_priority(by_key_ns, prefix, from, name, hostv) {
+        match lookup_priority(by_key_ns, prefix, from, name, hostv, devv) {
             .Some(hit) => return .Some(hit),
             .None => (),
         }
     }
-    lookup_priority(by_key, "", from, name, hostv)
+    lookup_priority(by_key, "", from, name, hostv, devv)
 }
 
 /// Strict variant priority within one key space (`prefix` is "" for
@@ -3947,13 +4115,17 @@ priv fn resolve_dep(by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_fullname
 /// a `cc_binary` whose plain variant was replaced). There is no
 /// any-arch fallback: a dep that exists only for another device
 /// arch is unresolved here (strict mode errors / lenient mode
-/// warns via the caller's deferred-unknowns path).
+/// warns via the caller's deferred-unknowns path). One exception:
+/// an arch-less common referrer (`os`/`arch` both "", e.g.
+/// android_app) finally tries the primary device variant `devv`
+/// (same-sdk first), modelling Soong's arch transition for
+/// `jni_libs`-style deps on device-only cc libraries.
 /// CONTRACT for families' `find_inst` (another agent): Variant
 /// equality now includes `image`, `sdk`, `sanitize` and `lto`;
 /// mirror this priority (exact > same-sdk core image > same-image
 /// platform > core > common > host, preferring same
 /// sanitize/lto) instead of os/arch-only matching.
-priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name: str, hostv: Variant) -> Option<u64> {
+priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name: str, hostv: Variant, devv: Variant) -> Option<u64> {
     // Base (os/arch/image/sdk) tries in priority order, built once
     // per sanitize/lto axis combination below.
     let bases: Vec<Variant> = [
@@ -3966,6 +4138,10 @@ priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name:
         Variant { os: hostv.os.clone(), arch: hostv.arch.clone(), image: "", sdk: from.sdk },
         Variant { os: hostv.os.clone(), arch: hostv.arch.clone(), image: "", sdk: false },
     ]
+    if from.os.len() == 0u64 && from.arch.len() == 0u64 {
+        bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: "", sdk: from.sdk })
+        bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: "", sdk: false })
+    }
     // Sanitize/lto axis pairs in fallback order: same/same first,
     // then single-axis mismatches, then plain/plain, then canonical
     // singleton sanitizers (sanitized-only deps).

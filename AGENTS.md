@@ -9,7 +9,7 @@ Ninja manifest. Goals: 100% Soong parity, faster than Soong,
 
 ## Status (2026-12-23, round 7 landed, `c111d98`)
 
-- `blood check` passes; **235/235 tests pass** (native).
+- `blood check` passes; **254/254 tests pass** (native).
 - Full-tree generation over artemisOS (15,643 `Android.bp`, 64
   `Android.mk`, ~66,837 modules): 70,212 instances, 499,835 edges,
   **7.7 GiB peak RSS** (lenient). An earlier uncontended run took
@@ -82,7 +82,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 | `mk.blood` | `Android.mk` evaluator (`define`/`eval`/`foreach`, restricted `$(shell)` emulator, `inherit-product`, `$(origin)`, `$(file)`) |
 | `emit.blood` | streaming Ninja writer, rules (incl. `slice_hidl`/`slice_cc_as`/`slice_strip`), DP glob matcher, escaping |
 | `families.blood` | per-family emitters (cc incl. stanzas/STL, java/android aapt2→javac→d8→signapk, apex, aidl/hidl, aconfig, rust, python, sh, prebuilt, genrule) + bridge outputs (`EmitCache` threaded through) |
-| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 16), parse cache |
+| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 17), parse cache |
 | `fsx.blood` | fault-converting fs wrappers |
 | `main.blood` logging | `-v` stage banners, `--log FILE` (buffered `Logger`; live tail is stderr/time.log) |
 | `docs/ARCHITECTURE.md` | design + incremental guarantees |

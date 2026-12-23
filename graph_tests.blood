@@ -1900,6 +1900,98 @@ test "visibility public and package-listed deps resolve across packages only whe
     assert err
 }
 
+// ---------------------------------------------------------------------
+// Companion synthesis round (helpers prefixed gt_): versioned AIDL
+// companions, aconfig companions, HIDL -java companion. Asserting
+// INTENDED Soong behaviour for concurrent graph agent A; final forms
+// per graph.blood synthesize_companions: versioned backend clones
+// carry `_companion_backend` + `_companion_version` with `versions`
+// narrowed to the single version, bare `<name>-V<n>` clones carry
+// only `_companion_version`. Failures here are blocked-by-A. Do not
+// weaken.
+// ---------------------------------------------------------------------
+
+priv fn gt_aidl_companion_backend(inst: Instance) -> str {
+    let b: str = inst.module.str_prop("_companion_backend", "")
+    if b.len() > 0u64 {
+        return b
+    }
+    let backends: Vec<str> = inst.module.list_prop("enabled_backends")
+    if backends.len() > 0u64 {
+        return backends[0].clone()
+    }
+    ""
+}
+
+test "aidl_interface versions synthesize versioned backend companions" {
+    let text: str = "aidl_interface {\n    name: \"foo\",\n    srcs: [\"com/example/IFoo.aidl\"],\n    versions: [\"1\", \"2\"],\n    enabled_backends: [\"java\", \"cpp\"],\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    // Bare interface remains for deps on the exact name.
+    assert gt_find(g.clone(), "foo") > 0u64
+    // <name>-V<version>-<backend> for every version x backend.
+    let v1java: u64 = gt_find(g.clone(), "foo-V1-java")
+    let v2java: u64 = gt_find(g.clone(), "foo-V2-java")
+    let v1cpp: u64 = gt_find(g.clone(), "foo-V1-cpp")
+    let v2cpp: u64 = gt_find(g.clone(), "foo-V2-cpp")
+    assert v1java > 0u64 && v2java > 0u64 && v1cpp > 0u64 && v2cpp > 0u64
+    assert gt_aidl_companion_backend(g.instances[v1java - 1u64]) == "java"
+    assert gt_aidl_companion_backend(g.instances[v2java - 1u64]) == "java"
+    assert gt_aidl_companion_backend(g.instances[v1cpp - 1u64]) == "cpp"
+    assert gt_aidl_companion_backend(g.instances[v2cpp - 1u64]) == "cpp"
+    // Versioned clones pin `_companion_version` and narrow `versions`.
+    assert g.instances[v1java - 1u64].module.str_prop("_companion_version", "") == "1"
+    assert g.instances[v2cpp - 1u64].module.str_prop("_companion_version", "") == "2"
+    assert gt_same_strs(g.instances[v1java - 1u64].module.list_prop("versions"), ["1"])
+    // Bare <name>-V<n> companions exist with a version but no backend.
+    let bare1: u64 = gt_find(g.clone(), "foo-V1")
+    let bare2: u64 = gt_find(g.clone(), "foo-V2")
+    assert bare1 > 0u64 && bare2 > 0u64
+    assert g.instances[bare1 - 1u64].module.str_prop("_companion_version", "") == "1"
+    assert g.instances[bare1 - 1u64].module.str_prop("_companion_backend", "") == ""
+}
+
+test "deps on versioned aidl companion names resolve" {
+    let text: str = "aidl_interface {\n    name: \"foo\",\n    srcs: [\"com/example/IFoo.aidl\"],\n    versions: [\"1\", \"2\"],\n    enabled_backends: [\"java\", \"cpp\"],\n}\njava_library {\n    name: \"javaconsumer\",\n    srcs: [\"Main.java\"],\n    libs: [\":foo-V1-java\"],\n}\ncc_library {\n    name: \"libcppconsumer\",\n    srcs: [\"foo.cpp\"],\n    host_supported: false,\n    shared_libs: [\":foo-V2-cpp\"],\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let iv1java: u64 = gt_find(g.clone(), "foo-V1-java")
+    let iv2cpp: u64 = gt_find(g.clone(), "foo-V2-cpp")
+    let ijav: u64 = gt_find(g.clone(), "javaconsumer") - 1u64
+    let icpp: u64 = gt_find(g.clone(), "libcppconsumer") - 1u64
+    assert iv1java > 0u64 && iv2cpp > 0u64
+    assert g.deps[ijav].contains(iv1java - 1u64)
+    assert g.deps[icpp].contains(iv2cpp - 1u64)
+}
+
+test "aconfig_declarations synthesizes -aconfig-java -aconfig-cc and -aconfig-rust companions" {
+    let text: str = "aconfig_declarations {\n    name: \"myflags\",\n    package: \"com.example.flags\",\n    container: \"com.android.foo\",\n    srcs: [\"foo.aconfig\"],\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    assert gt_find(g.clone(), "myflags") > 0u64
+    assert gt_find(g.clone(), "myflags-aconfig-java") > 0u64
+    assert gt_find(g.clone(), "myflags-aconfig-cc") > 0u64
+    assert gt_find(g.clone(), "myflags-aconfig-rust") > 0u64
+}
+
+test "hidl_interface synthesizes -java companion" {
+    let text: str = "hidl_interface {\n    name: \"android.hardware.foo@1.0\",\n    srcs: [\"IFoo.hal\"],\n    languages: [\"cpp\"],\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    assert gt_find(g.clone(), "android.hardware.foo@1.0") > 0u64
+    assert gt_find(g.clone(), "android.hardware.foo@1.0-java") > 0u64
+}
+
+test "dep on hidl -java companion resolves" {
+    let text: str = "hidl_interface {\n    name: \"android.hardware.foo@1.0\",\n    srcs: [\"IFoo.hal\"],\n    languages: [\"cpp\"],\n}\njava_library {\n    name: \"hidljavaconsumer\",\n    srcs: [\"Foo.java\"],\n    libs: [\":android.hardware.foo@1.0-java\"],\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let icomp: u64 = gt_find(g.clone(), "android.hardware.foo@1.0-java")
+    let icons: u64 = gt_find(g.clone(), "hidljavaconsumer") - 1u64
+    assert icomp > 0u64
+    assert g.deps[icons].contains(icomp - 1u64)
+}
+
 test "package default_visibility private blocks cross-package deps" {
     let pkg: Module = with_prop(mod1("package", "default_pkgA", "pkgA"), "default_visibility", strs_value(["//visibility:private"]))
     let target: Module = gt_ns_module("pkgA", "deftarget", [])

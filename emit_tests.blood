@@ -636,7 +636,7 @@ test "rules text defines extra tool rules using tool vars" {
     assert text.contains("rule slice_d8\n")
     assert text.contains("${d}d8 --output ${d}out ${d}in ${d}d8flags\n")
     assert text.contains("rule slice_r8\n")
-    assert text.contains("${d}r8 --output ${d}out ${d}in ${d}r8flags\n")
+    assert text.contains("${d}r8 ${d}r8flags ${d}in -o ${d}out\n")
     assert text.contains("rule slice_apksigner\n")
     assert text.contains("${d}apksigner sign --key ${d}key --cert ${d}cert -o ${d}out ${d}in ${d}apksignerflags\n")
     assert text.contains("rule slice_signapk\n")
@@ -1332,5 +1332,168 @@ test "stl none adds -nostdlib++ to the cc link" {
         let text_bp: str = "cc_library {\n    name: \"libnostd\",\n    srcs: [\"foo.cpp\"],\n    host_supported: false,\n    stl: \"none\",\n}\n"
         let text: str = et_emit_graph_text(text_bp, "/build-stl-none.ninja")?
         assert text.contains("-nostdlib++")
+    }
+}
+
+test "rules text defines dexopt and license_metadata rules" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let text: str = ninja_rules_text(c)
+    let d: str = "\u{24}"
+    assert text.contains("rule slice_dexopt\n")
+    assert text.contains("${d}dexopt ${d}dexoptflags ${d}in -o ${d}out && touch ${d}out\n")
+    assert text.contains("rule slice_license_metadata\n")
+    assert text.contains("${d}license_metadata ${d}licensemetadataflags -o ${d}out @${d}out.rsp\n")
+    assert text.contains("    rspfile = ${d}out.rsp\n")
+    assert text.contains("    rspfile_content = ${d}licensemetadataargs\n")
+    assert text.contains("license_metadata = build_license_metadata\n")
+    assert text.contains("dexopt = dex2oat\n")
+    assert text.contains("r8 = r8\n")
+}
+
+test "license_metadata config overrides snake and pascal flow to rules" {
+    let c1: Config = Config.defaults(".", "linux", "x86_64")
+    let before: str = c1.canonical()
+    c1.apply_json(.Struct([
+        Prop { name: "license_metadata", value: .Str("/lower/build_license_metadata") },
+    ]))
+    assert c1.license_metadata == "/lower/build_license_metadata"
+    assert before != c1.canonical()
+    assert ninja_rules_text(c1).contains("license_metadata = /lower/build_license_metadata\n")
+    let c2: Config = Config.defaults(".", "linux", "x86_64")
+    c2.apply_json(.Struct([
+        Prop { name: "LicenseMetadataCmd", value: .Str("/pascal/build_license_metadata") },
+    ]))
+    assert c2.license_metadata == "/pascal/build_license_metadata"
+    assert c2.canonical().contains("/pascal/build_license_metadata")
+    assert ninja_rules_text(c2).contains("license_metadata = /pascal/build_license_metadata\n")
+}
+
+test "rules text defines slice_copy_prebuilt as slice_copy alias" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let text: str = ninja_rules_text(c)
+    let d: str = "\u{24}"
+    assert text.contains("rule slice_copy_prebuilt\n")
+    assert text.contains("${d}copy_prebuilt") == false
+    assert text.contains("    command = mkdir -p ${d}${d}(dirname ${d}out) && cp -p ${d}in ${d}out\n    restat = 1\nrule slice_copy_prebuilt\n")
+    assert text.contains("rule slice_copy_prebuilt\n    command = mkdir -p ${d}${d}(dirname ${d}out) && cp -p ${d}in ${d}out\n    restat = 1\n")
+}
+
+// ---------------------------------------------------------------------
+// Companion/prebuilt/license/dexpreopt round (helpers prefixed et_):
+// _companion_backend consumption by families (agent B), per-src
+// copy_prebuilt + license_metadata edges (agent C), and minimal
+// dexpreopt (agent B). Asserting INTENDED emitted text; at edit time
+// graph still synthesizes only unversioned aidl companions, so
+// versioned-companion tests stay blocked-by-A until that lands, and
+// any other failure names its agent in the handoff report. Do not
+// weaken.
+// ---------------------------------------------------------------------
+
+priv fn et_any_line_with_any(text: str, needle: str, alt1: str, alt2: str) -> bool {
+    for line in split_on(text, "\n") {
+        if line.contains(needle.clone()) && (line.contains(alt1.clone()) || line.contains(alt2.clone())) {
+            return true
+        }
+    }
+    false
+}
+
+test "aidl cpp companion instance emits only the cpp backend, no java srcjar" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg/com/example")?
+        std.sys.write_text("/pkg/com/example/IFoo.aidl", "")?
+        let text_bp: str = "aidl_interface {\n    name: \"foo\",\n    srcs: [\"com/example/IFoo.aidl\"],\n    enabled_backends: [\"java\", \"cpp\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-aidl-companion.ninja")?
+        // The -cpp companion generates C++ for the interface...
+        assert text.contains("foo-cpp")
+        assert et_any_line_with_any(text.clone(), "foo-cpp", "/cpp/", "cpp/IFoo")
+        // ...and never the java backend: no java srcjar / java-gen
+        // output or edge input under the -cpp companion's gen dir.
+        assert !text.contains("foo-cpp/foo-cpp.srcjar")
+        assert !text.contains("foo-cpp/java-gen")
+        // Positive control: the -java companion does emit its srcjar.
+        assert text.contains("foo-java/foo-java.srcjar") || text.contains("foo-java.srcjar")
+    }
+}
+
+test "versioned aidl companions emit only their backend and version" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg/com/example")?
+        std.sys.write_text("/pkg/com/example/IFoo.aidl", "")?
+        let text_bp: str = "aidl_interface {\n    name: \"foo\",\n    srcs: [\"com/example/IFoo.aidl\"],\n    versions: [\"1\", \"2\"],\n    enabled_backends: [\"java\", \"cpp\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-aidl-versioned-companion.ninja")?
+        // Versioned companions exist as emitted instances.
+        assert text.contains("foo-V1-java")
+        assert text.contains("foo-V2-cpp")
+        // V1-java carries java output for v1; V1-cpp carries cpp and
+        // no java srcjar / java-gen under its gen dir.
+        assert text.contains("foo-V1-java.srcjar") || text.contains("/v1/foo-V1-java.srcjar")
+        assert et_any_line_with_any(text.clone(), "foo-V1-cpp", "/cpp/", "cpp/IFoo")
+        assert !text.contains("foo-V1-cpp.srcjar")
+        assert !text.contains("foo-V1-cpp/java-gen")
+        assert !text.contains("foo-V2-cpp.srcjar")
+    }
+}
+
+test "prebuilt_etc multi-src emits a copy_prebuilt edge per src honoring filename_from_src" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/alpha.cfg", "")?
+        std.sys.write_text("/pkg/beta.cfg", "")?
+        let text_bp: str = "prebuilt_etc {\n    name: \"myetc\",\n    srcs: [\"alpha.cfg\", \"beta.cfg\"],\n    filename_from_src: true,\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-prebuilt-multisrc.ninja")?
+        // Per-src copy_prebuilt edges (agent C): one edge per src,
+        // each dest named from its own src basename.
+        assert text.contains("copy_prebuilt")
+        let alpha_line: str = et_line_with2(text.clone(), "alpha.cfg", "etc/alpha.cfg")
+        assert alpha_line.len() > 0u64
+        assert alpha_line.contains("copy_prebuilt")
+        let beta_line: str = et_line_with2(text.clone(), "beta.cfg", "etc/beta.cfg")
+        assert beta_line.len() > 0u64
+        assert beta_line.contains("copy_prebuilt")
+    }
+}
+
+test "module with license prop emits a license_metadata edge" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/X.java", "")?
+        std.sys.write_text("/pkg/NOTICE", "")?
+        let text_bp: str = "license_kind {\n    name: \"SPDX-license-identifier-Apache-2.0\",\n}\nlicense {\n    name: \"mylicense\",\n    license_kinds: [\"SPDX-license-identifier-Apache-2.0\"],\n    license_texts: [\"NOTICE\"],\n}\njava_library {\n    name: \"libx\",\n    srcs: [\"X.java\"],\n    licenses: [\":mylicense\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-license-metadata.ninja")?
+        // A license_metadata edge names the licensed module/license.
+        assert text.contains("license_metadata")
+        assert et_any_line_with_any(text.clone(), "license_metadata", "libx", "mylicense") || et_any_line_with_any(text.clone(), "license_metadata", "NOTICE", "zzz_no_such_token")
+    }
+}
+
+test "dex_preopt enabled android_app has a dexopt edge" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg/src/com/example")?
+        std.sys.write_text("/pkg/src/com/example/MainActivity.java", "")?
+        std.sys.write_text("/pkg/AndroidManifest.xml", "")?
+        let text_bp: str = "android_app_certificate {\n    name: \"minicert\",\n    certificate: \"platform\",\n}\nandroid_app {\n    name: \"miniapp\",\n    srcs: [\"src/com/example/MainActivity.java\"],\n    manifest: \"AndroidManifest.xml\",\n    certificate: \":minicert\",\n    dex_preopt: { enabled: true },\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-dexpreopt.ninja")?
+        // A dexopt/dex_preopt edge (agent B) for the app, producing
+        // optimized dex outputs (.odex/.vdex/.art or a dexopt stamp).
+        assert et_any_line_with_any(text.clone(), "miniapp", "dex_preopt", "dexopt")
+        assert et_any_line_with_any(text.clone(), "miniapp", ".odex", ".vdex")
+    }
+}
+
+test "versioned aidl dep consumer compiles against the V1-java companion" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg/com/example")?
+        std.sys.write_text("/pkg/com/example/IFoo.aidl", "")?
+        std.sys.Fs.make_dir_all("/pkg/src/com/example")?
+        std.sys.write_text("/pkg/src/com/example/Main.java", "")?
+        let text_bp: str = "aidl_interface {\n    name: \"foo\",\n    srcs: [\"com/example/IFoo.aidl\"],\n    versions: [\"1\", \"2\"],\n    enabled_backends: [\"java\", \"cpp\"],\n}\njava_library {\n    name: \"javaconsumer\",\n    srcs: [\"src/com/example/Main.java\"],\n    libs: [\":foo-V1-java\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-aidl-versioned-consumer.ninja")?
+        // The consumer's javac edge compiles with the V1-java
+        // companion's generated srcjar among its inputs.
+        let ctx: str = et_edge_context(text.clone(), "javaconsumer.classes.stamp:")
+        assert ctx.len() > 0u64
+        assert ctx.contains("foo-V1-java")
+        assert ctx.contains("srcjar")
     }
 }

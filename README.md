@@ -12,7 +12,7 @@ The goal is feature parity with Soong while being faster and fitting in
 ## Status
 
 Slice is at **v0.1** and is developed against Blood **0.0.21**
-(`blood check` clean, **235/235 `blood test` passing**). It generates
+(`blood check` clean, **254/254 `blood test` passing**). It generates
 a complete build graph for a full Android tree (15,643 `Android.bp`
 files, ~67k modules → ~70k instances, ~500k Ninja edges) in lenient
 mode at ~7.7 GiB peak RSS — well inside the 16 GiB goal — and the
