@@ -11,24 +11,44 @@ The goal is feature parity with Soong while being faster and fitting in
 
 ## Status
 
-Slice is at **v0.1**, verified building and testing with Blood 0.0.19
-(in WSL2 Ubuntu: `blood check`, 29/29 `blood test`, and end-to-end
-`slice --run` builds of `examples/mini`, `mkbootfs`, `fastboot`,
-`zlib_bench`, `mkbootimg`, and an Android arm64 `libz.so` against the
-NDK sysroot — all from a real AOSP tree subset). Implemented: the Blueprint
-parser, module/defaults/conditional resolution, variant-aware
-dependency graph, the main module families (`cc_*`, `java_*`,
-`genrule`, `filegroup`, `prebuilt_*`), a native `Android.mk` subset
-evaluator with Kati delegation, streaming Ninja emission, and the
-incremental-generation fingerprint. Remaining parity work is tracked
-in [`docs/ROADMAP.md`](docs/ROADMAP.md); the design is in
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Slice is at **v0.1** and is developed against Blood **0.0.21**
+(`blood check` clean, **235/235 `blood test` passing**). It generates
+a complete build graph for a full Android tree (15,643 `Android.bp`
+files, ~67k modules → ~70k instances, ~500k Ninja edges) in lenient
+mode at ~7.7 GiB peak RSS — well inside the 16 GiB goal — and the
+Soong-compat outputs (`build-<product>.ninja`, `soong/build.ninja`,
+`combined<suffix>.ninja`, `Android-<product>.mk`, `make_vars`,
+`module-info.json`) that `m`, Kati, and atest expect.
+
+Implemented: the Blueprint parser (vars, `select()`, additive
+expressions), defaults/conditionals/`soong_config` resolution,
+variant axes (host/device, multilib, image, SDK, sanitize, LTO),
+namespaces and visibility, parallel discovery/instance-building/
+emission, the module families (`cc_*` incl. `static:`/`shared:`
+stanzas and STL/version-script/system-lib handling, `java_*`/
+`android_app` with the aapt2/javac/d8/signapk pipeline, `apex` +
+`prebuilt_apex` packaging, `aidl_interface` + companions, `aconfig_*`,
+`hidl_interface`, `rust_*`, `python_*`, `sh_binary`, `genrule`,
+`filegroup`, `prebuilt_*`), a native `Android.mk` evaluator (incl. a
+restricted `$(shell)` emulator and `inherit-product`) with Kati
+delegation, and the content-hash incremental fingerprint (an
+unchanged second run does no generation work). End-to-end compiled
+so far: the `examples/mini*` fixtures plus real-tree leaf targets
+such as `mkbootfs`, `fastboot`, `zlib_bench`, `mkbootimg`, and an
+Android arm64 `libz.so` against the NDK sysroot.
+
+Not yet complete — tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md):
+strict-mode (non-lenient) generation over a full tree, dexpreopt,
+R8 shrinking, aapt2 splits/overlays/RRO variants, full compilation
+of a complete Android image, and assorted long-tail family details.
+The design is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 AI agents: start with [`AGENTS.md`](AGENTS.md) (build/test commands,
 Blood gotchas, full-tree test procedure).
 
 ## Building Slice
 
-Slice needs the Blood compiler (v0.0.19 or later) plus Clang 16+:
+Slice needs the Blood compiler (developed and verified against
+v0.0.21) plus Clang 16+:
 
 ```sh
 blood test          # run the test suite
@@ -36,7 +56,8 @@ blood build slice.main -o slice
 ./slice --help
 ```
 
-> Blood is pre-alpha and changes quickly. Slice pins the v0.0.19 API.
+> Blood is pre-alpha and changes quickly. Slice is verified against
+> the Blood 0.0.21 API (it also builds with 0.0.19).
 
 ## Using Slice
 
@@ -89,7 +110,9 @@ to it instead, the same way Soong does. See `docs/ARCHITECTURE.md`.
 | `config.blood` | build configuration |
 | `graph.blood` | defaults, conditionals, variants, deps |
 | `mk.blood` | `Android.mk` subset evaluator |
-| `emit.blood` | Ninja writer + module emitters |
+| `emit.blood` | streaming Ninja writer, rules, glob expansion |
+| `families.blood` | per-family emitters (cc/java/android/apex/aidl/rust/python/sh/prebuilt/genrule) + bridge outputs |
+| `fsx.blood` | fault-converting filesystem wrappers |
 | `fingerprint.blood` | hashing, parse cache, no-op detection |
 | `docs/` | design and parity roadmap |
 
