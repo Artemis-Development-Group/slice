@@ -139,6 +139,14 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
     let emitted: Map<str, bool> = Map.new<str, bool>()
     status(mut lg, "slice: emitting 0/${kept.len()} instances")
     log_flush(mut lg)
+    // Decision pass (sequential, cheap cache hits): duplicate-output
+    // guard plus phony-alias bases. Marker-only aliases
+    // (ndk_library, whose outputs are its companion cc_* module's
+    // outputs) must not consume the producer's outputs: neither skip
+    // on their account nor mark them emitted, or the real companion
+    // rule would be suppressed.
+    let render_idxs: Vec<u64> = []
+    let bases: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
     let emit_done: u64 = 0
     for idx in kept.view_of() {
         emit_done += 1
@@ -146,14 +154,23 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
             status(mut lg, "slice: emitting $emit_done/${kept.len()} instances")
             log_flush(mut lg)
         }
-        // Safety net: never emit two rules for the same output
-        // (Ninja rejects duplicate outputs outright). Marker-only
-        // aliases (ndk_library, whose outputs are its companion
-        // cc_* module's outputs) must not consume the producer's
-        // outputs: neither skip on their account nor mark them
-        // emitted, or the real companion rule would be suppressed.
         let is_ndk: bool = g.instances[idx].module.kind == "ndk_library"
         let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
+        let base: str = g.instances[idx].base.clone()
+        match bases.get_cloned(base.clone()) {
+            .Some(existing) => {
+                let all: Vec<str> = existing
+                for o in outs.view_of() {
+                    if !all.contains(o) {
+                        all.push(o.clone())
+                    }
+                }
+                bases.insert(move base, move all)
+            },
+            .None => {
+                bases.insert(move base, outs.clone())
+            },
+        }
         let dup: bool = false
         for o in outs.view_of() {
             if emitted.contains(o) {
@@ -165,39 +182,95 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
             stat.dup_skipped += 1u64
             continue
         }
-        let one: EmitStat = emit_instance_c(mut w, g, idx, c, mut cache)?
-        stat.edges += one.edges
-        stat.unknown += one.unknown
-        stat.partial += one.partial
         if !is_ndk {
             for o in outs.view_of() {
                 emitted.insert(o.clone(), true)
             }
         }
+        render_idxs.push(idx)
     }
-    // Phony aliases: module name -> its outputs (all variants).
-    let bases: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
-    for idx in 0..g.instances.len() {
-        if !g.keep[idx] {
-            continue
-        }
-        let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
-        let base: str = g.instances[idx].base.clone()
-        match bases.get_cloned(base.clone()) {
-            .Some(existing) => {
-                let all: Vec<str> = existing
-                for o in outs {
-                    if !all.contains(o) {
-                        all.push(o.clone())
-                    }
+    // Parallel render: each chunk renders its instances (in topo
+    // order) into its own temp file with a private cache seeded by
+    // that chunk's prefilled outputs; the main thread concatenates
+    // chunk files in order, preserving byte-identical output.
+    let render_chunks: u64 = if render_idxs.len() == 0u64 {
+        0u64
+    } else {
+        (render_idxs.len() + chunk_size - 1u64) / chunk_size
+    }
+    if render_chunks > 0u64 {
+        let chunk_outs: Vec<Map<u64, Vec<str>>> = []
+        let cpos: u64 = 0u64
+        while cpos < render_chunks {
+            let cmap: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
+            let xs: u64 = cpos * chunk_size
+            let xe: u64 = if xs + chunk_size < render_idxs.len() { xs + chunk_size } else { render_idxs.len() }
+            let xp: u64 = xs
+            while xp < xe {
+                let ridx: u64 = render_idxs[xp]
+                match cache.outs.remove(ridx) {
+                    .Some(v) => {
+                        cmap.insert(ridx, v)
+                    },
+                    .None => (),
                 }
-                bases.insert(move base, move all)
-            },
-            .None => {
-                bases.insert(move base, outs)
-            },
+                xp += 1
+            }
+            chunk_outs.push(cmap)
+            cpos += 1
+        }
+        let rtw: u64 = std.tasks.Tasks.width()
+        let rdesired: u64 = if c.jobs > 0u64 {
+            c.jobs
+        } else if rtw > 0u64 {
+            rtw
+        } else {
+            8u64
+        }
+        let rcapped: u64 = if rtw > 0u64 && rdesired > rtw { rtw } else { rdesired }
+        let rmax_conc: u64 = if rcapped > 16u64 {
+            16u64
+        } else if rcapped == 0u64 {
+            1u64
+        } else {
+            rcapped
+        }
+        let base_path: str = w.path.clone()
+        let render_stats: Vec<RenderChunk> = std.tasks.for_n_bounded(render_chunks, rmax_conc, { ci => emit_render_chunk(g, c, "${base_path}.chunk$ci", render_idxs, ci * chunk_size, if (ci + 1u64) * chunk_size < render_idxs.len() { (ci + 1u64) * chunk_size } else { render_idxs.len() }, move chunk_outs[ci].clone()) })
+        let rendered_done: u64 = 0u64
+        let last_bucket: u64 = 0u64
+        let rci: u64 = 0u64
+        for rch in move render_stats {
+            let RenderChunk { edges: redges, unknown: runknown, partial: rpartial, err: rerr } = move rch
+            if rerr.len() > 0u64 {
+                fail Fault { msg: rerr }
+            }
+            stat.edges += redges
+            stat.unknown += runknown
+            stat.partial += rpartial
+            let cpath: str = "${base_path}.chunk$rci"
+            let cbytes: Vec<u8> = read_bytes_f(cpath.clone())?
+            w.buf.push_bytes(cbytes.view_of())
+            if w.buf.len() >= FLUSH_AT {
+                w.flush()?
+            }
+            let _rm: bool = try {
+                std.sys.Fs.remove(cpath)?
+                true
+            } catch {
+                _ => false,
+            }
+            let take_n: u64 = if rendered_done + chunk_size < render_idxs.len() { chunk_size } else { render_idxs.len() - rendered_done }
+            rendered_done += take_n
+            if rendered_done / 5000u64 > last_bucket {
+                last_bucket = rendered_done / 5000u64
+                status(mut lg, "slice: emitting $rendered_done/${kept.len()} instances")
+                log_flush(mut lg)
+            }
+            rci += 1
         }
     }
+    // Phony aliases were built during the decision pass above.
     let base_names: Vec<str> = []
     for name in bases.keys_view() {
         base_names.push(name.clone())
@@ -244,6 +317,58 @@ priv fn emit_outs_chunk(g: Graph, kept: Vec<u64>, c: Config, start: u64, end: u6
         pos += 1
     }
     OutChunk { idxs: move idxs, outs: move outs, err: move err }
+}
+
+pub struct RenderChunk {
+    pub edges: u64,
+    pub unknown: u64,
+    pub partial: u64,
+    pub err: str,
+}
+
+/// Renders instances `render_idxs[start..end]` into a chunk temp
+/// file with a private cache seeded by that chunk's prefilled
+/// outputs. Faults are smuggled back in `err` (first in range).
+priv fn emit_render_chunk(g: Graph, c: Config, chunk_path: str, render_idxs: Vec<u64>, start: u64, end: u64, move outs_map: Map<u64, Vec<str>>) -> RenderChunk needs { std.sys.Fs } {
+    let w: NinjaWriter = try {
+        NinjaWriter.open(chunk_path.clone())?
+    } catch {
+        Fault { msg } => return RenderChunk { edges: 0u64, unknown: 0u64, partial: 0u64, err: msg.clone() },
+    }
+    let cache: EmitCache = new_emit_cache()
+    cache.outs = move outs_map
+    let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    let res: Result<EmitStat, Fault> = try {
+        let pos: u64 = start
+        while pos < end {
+            let one: EmitStat = emit_instance_c(mut w, g, render_idxs[pos], c, mut cache)?
+            stat.edges += one.edges
+            stat.unknown += one.unknown
+            stat.partial += one.partial
+            pos += 1
+        }
+        .Ok(stat)
+    } catch {
+        Fault { msg } => .Err(Fault { msg: msg.clone() }),
+    }
+    match res {
+        .Ok(st) => {
+            let fin: Result<(), Fault> = try {
+                NinjaWriter.finish(move w)?
+                .Ok(())
+            } catch {
+                Fault { msg } => .Err(Fault { msg: msg.clone() }),
+            }
+            match fin {
+                .Ok(_) => RenderChunk { edges: st.edges, unknown: st.unknown, partial: st.partial, err: "" },
+                .Err(ferr) => RenderChunk { edges: 0u64, unknown: 0u64, partial: 0u64, err: ferr.msg.clone() },
+            }
+        },
+        .Err(ferr) => {
+            NinjaWriter.abort(move w)
+            RenderChunk { edges: 0u64, unknown: 0u64, partial: 0u64, err: ferr.msg.clone() }
+        },
+    }
 }
 
 pub fn variant_key(v: Variant) -> str from {} {

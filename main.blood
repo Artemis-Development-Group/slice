@@ -135,7 +135,7 @@ priv fn host_os_name() -> str {
     }
 }
 
-priv fn run_cli(args: Vec<str>) -> Result<u8, Fault> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+priv fn run_cli(args: Vec<str>) -> Result<u8, Fault> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     try {
         .Ok(run_cli_inner(args)?)
     } catch {
@@ -143,7 +143,7 @@ priv fn run_cli(args: Vec<str>) -> Result<u8, Fault> needs { std.sys.Fs, std.sys
     }
 }
 
-priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
     let opts: Options = parse_args(args)?
     let mut_host_os: str = if opts.host_os.len() > 0 {
         opts.host_os.clone()
@@ -280,7 +280,8 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std
     }
 }
 
-priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+    let t0: std.time.Timer = std.time.Timer.start()
     // A missing/unreadable top is an error, not an empty tree:
     // check listability before make_dir_all would create the top
     // (and an empty out/) as a side effect. discover() re-checks at
@@ -299,7 +300,7 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
 
     status(mut lg, "slice: discovering Android.bp and Android.mk files")
     let (bp_files, mk_files, glob_hash) = discover(c)?
-    status(mut lg, "slice: discovered ${bp_files.len()} Android.bp, ${mk_files.len()} Android.mk (glob hash ${hex_u64(glob_hash)})")
+    status(mut lg, "slice: discovered ${bp_files.len()} Android.bp, ${mk_files.len()} Android.mk (glob hash ${hex_u64(glob_hash)}, +${std.time.Timer.elapsed_ms(t0)}ms)")
     let fp_extra: str = if opts.all || opts.targets.len() == 0 {
         "all"
     } else {
@@ -330,10 +331,10 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     status(mut lg, "slice: loading modules (parse cache: $cache_dir)")
     let emit_all: bool = opts.all || opts.targets.len() == 0
     let modules: Vec<Module> = load_modules(mut lg, c, bp_files, mk_files, cache_dir, emit_all)?
-    status(mut lg, "slice: loaded ${modules.len()} modules")
+    status(mut lg, "slice: loaded ${modules.len()} modules (+${std.time.Timer.elapsed_ms(t0)}ms)")
     status(mut lg, "slice: resolving module graph (lenient=${c.lenient})")
     let graph: Graph = build_graph(move modules, c, opts.targets, emit_all)?
-    status(mut lg, "slice: graph ready (${graph.instances.len()} instances, ${graph.warnings.len()} warnings)")
+    status(mut lg, "slice: graph ready (${graph.instances.len()} instances, ${graph.warnings.len()} warnings, +${std.time.Timer.elapsed_ms(t0)}ms)")
     let graph_warnings: Vec<str> = std.mem.take(mut graph.warnings)
     for wmsg in move graph_warnings {
         warn(mut lg, "slice: warning: $wmsg")
@@ -345,7 +346,7 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     let stat: EmitStat = emit_graph(graph, c, tmp_path, opts.targets, mut lg)?
     rename_f(tmp_path, ninja_path)?
     write_soong_wrappers(c)?
-    status(mut lg, "slice: emitted ${stat.edges} graph edges")
+    status(mut lg, "slice: emitted ${stat.edges} graph edges (+${std.time.Timer.elapsed_ms(t0)}ms)")
 
     let stubs: u64 = emit_mk_stubs(graph, c, stub_path)?
     emit_make_vars(c, makevars_path)?
@@ -760,7 +761,60 @@ priv fn write_soong_wrappers(c: Config) -> () needs { std.sys.Fs } fails { Fault
     write_text_atomic_f(join_fs(soong_dir, "build.ninja"), bytes_to_str(sb))?
 }
 
-priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.sys.Fs } fails { Fault } {
+pub struct DirChunk {
+    pub bp: Vec<FileHash>,
+    pub mk: Vec<FileHash>,
+    pub files: Vec<str>,
+    pub err: str,
+}
+
+priv fn walk_chunk(top: str, out_abs: str, root: str) -> DirChunk needs { std.sys.Fs } {
+    let bp: Vec<FileHash> = []
+    let mk: Vec<FileHash> = []
+    let files: Vec<str> = []
+    let visited: Map<str, bool> = Map.new<str, bool>()
+    visited.insert(dir_visited_key(top), true)
+    visited.insert(dir_visited_key(root.clone()), true)
+    let res: Result<(), Fault> = try {
+        walk_dir(root.clone(), out_abs, 1u64, mut visited, mut bp, mut mk, mut files)?
+        .Ok(())
+    } catch {
+        Fault { msg } => .Err(Fault { msg: msg.clone() }),
+    }
+    match res {
+        .Ok(_) => DirChunk { bp: move bp, mk: move mk, files: move files, err: "" },
+        .Err(ferr) => DirChunk { bp: [], mk: [], files: [], err: ferr.msg.clone() },
+    }
+}
+
+priv fn canonical_or_self(p: str) -> str needs { std.sys.Fs } {
+    let resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(p)?)
+    } catch {
+        _ => .None,
+    }
+    match resolved {
+        .Some(r) => r,
+        .None => p.clone(),
+    }
+}
+
+priv fn process_walk_file(move p: str, name: str, mut bp: Vec<FileHash>, mut mk: Vec<FileHash>, mut files: Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    files.push(p.clone())
+    if name == "Android.bp" {
+        let data: Vec<u8> = read_bytes_f(p)?
+        let h: u64 = hash_bytes(data.view_of())
+        let sz: u64 = data.len()
+        bp.push(FileHash { path: p, hash: h, size: sz })
+    } else if name == "Android.mk" {
+        let data2: Vec<u8> = read_bytes_f(p)?
+        let h2: u64 = hash_bytes(data2.view_of())
+        let sz2: u64 = data2.len()
+        mk.push(FileHash { path: p, hash: h2, size: sz2 })
+    }
+}
+
+priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     let bp: Vec<FileHash> = Vec.with_capacity(4096u64)
     let mk: Vec<FileHash> = []
     let files: Vec<str> = Vec.with_capacity(131072u64)
@@ -777,9 +831,86 @@ priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.s
     // each joined candidate path. Basename-only pruning at any depth
     // would silently skip real `out/` directories inside the tree.
     let out_abs: str = normalize_path(join_fs(top, c.out_dir))
-    let visited: Map<str, bool> = Map.new<str, bool>()
-    visited.insert(dir_visited_key(top), true)
-    walk_dir(top, out_abs, 0u64, mut visited, mut bp, mut mk, mut files)?
+    // Parallel discovery: top-level entries are partitioned into
+    // subtree roots walked concurrently (each with its own visited
+    // set); results merge in deterministic root order and are
+    // sorted below, so output does not depend on completion order.
+    // Top-level list failure is fatal (as the old depth-0 walk).
+    let top_entries: Vec<std.sys.DirEntry> = list_f(top.clone())?
+    let sorted_entries: Vec<std.sys.DirEntry> = top_entries
+    sorted_entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let roots: Vec<str> = []
+    for e in sorted_entries {
+        let name: str = e.name.clone()
+        if name == ".git" || name == ".repo" {
+            continue
+        }
+        let p: str = join_walk(top.clone(), name.clone())
+        let kind: std.sys.FileKind = if e.kind is .Symlink {
+            followed_kind(p.clone())
+        } else {
+            e.kind
+        }
+        match kind {
+            .Dir => {
+                if normalize_path(p.clone()) == out_abs {
+                    continue
+                }
+                if exists_f(join_walk(p.clone(), "slice/fingerprint.txt")) && exists_f(join_walk(p.clone(), "slice/build.ninja")) {
+                    continue
+                }
+                roots.push(p)
+            },
+            .File => {
+                process_walk_file(move p, name, mut bp, mut mk, mut files)?
+            },
+            _ => (),
+        }
+    }
+    let tw: u64 = std.tasks.Tasks.width()
+    let desired: u64 = if c.jobs > 0u64 {
+        c.jobs
+    } else if tw > 0u64 {
+        tw
+    } else {
+        8u64
+    }
+    let capped: u64 = if tw > 0u64 && desired > tw { tw } else { desired }
+    let max_conc: u64 = if capped > 16u64 {
+        16u64
+    } else if capped == 0u64 {
+        1u64
+    } else {
+        capped
+    }
+    let chunks: Vec<DirChunk> = std.tasks.for_n_bounded(roots.len(), max_conc, { ri => walk_chunk(top.clone(), out_abs.clone(), roots[ri].clone()) })
+    let seen_bp: Map<str, bool> = Map.new<str, bool>()
+    let seen_mk: Map<str, bool> = Map.new<str, bool>()
+    for ch in move chunks {
+        let DirChunk { bp: cbp, mk: cmk, files: cfiles, err: cerr } = move ch
+        if cerr.len() > 0u64 {
+            fail Fault { msg: cerr }
+        }
+        for fh in move cbp {
+            let key: str = canonical_or_self(fh.path.clone())
+            if seen_bp.contains(key) {
+                continue
+            }
+            seen_bp.insert(key, true)
+            bp.push(fh)
+        }
+        for fh in move cmk {
+            let key: str = canonical_or_self(fh.path.clone())
+            if seen_mk.contains(key) {
+                continue
+            }
+            seen_mk.insert(key, true)
+            mk.push(fh)
+        }
+        for f in move cfiles {
+            files.push(f)
+        }
+    }
     sort_file_hashes(mut bp)
     sort_file_hashes(mut mk)
     files.sort()
@@ -859,18 +990,7 @@ priv fn walk_dir(dir: str, out_abs: str, depth: u64, mut visited: Map<str, bool>
                 walk_dir(p, out_abs, depth + 1u64, mut visited, mut bp, mut mk, mut files)?
             },
             .File => {
-                files.push(p.clone())
-                if name == "Android.bp" {
-                    let data: Vec<u8> = read_bytes_f(p)?
-                    let h: u64 = hash_bytes(data.view_of())
-                    let sz: u64 = data.len()
-                    bp.push(FileHash { path: p, hash: h, size: sz })
-                } else if name == "Android.mk" {
-                    let data2: Vec<u8> = read_bytes_f(p)?
-                    let h2: u64 = hash_bytes(data2.view_of())
-                    let sz2: u64 = data2.len()
-                    mk.push(FileHash { path: p, hash: h2, size: sz2 })
-                }
+                process_walk_file(move p, name, mut bp, mut mk, mut files)?
             },
             _ => (),
         }
