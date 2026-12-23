@@ -1,0 +1,20 @@
+// A tiny tree exercising the Slice HIDL family: a hidl_interface
+// generating C++ types from its .hal sources, plus a cc_library
+// consumer of the generated interface.
+// Build it with: ../../slice --top . --lenient libfooconsumer
+// (from this dir: slice --lenient libfooconsumer)
+
+hidl_interface {
+    name: "android.hardware.foo@1.0",
+    srcs: ["IFoo.hal"],
+    interfaces: [
+        "android.hidl.base@1.0",
+    ],
+    languages: ["cpp"],
+}
+
+cc_library {
+    name: "libfooconsumer",
+    srcs: ["foo_consumer.cpp"],
+    shared_libs: [":android.hardware.foo@1.0"],
+}

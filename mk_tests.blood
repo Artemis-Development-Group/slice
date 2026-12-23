@@ -129,7 +129,7 @@ test "assignment flavors: += appends, ?= only when undefined" {
 
 test "shell and error expansions degrade instead of aborting the file" {
     provide { std.sys.SystemFs } {
-    let text: str = "LOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := one\nLOCAL_SRC_FILES := one.c\ninclude $(BUILD_EXECUTABLE)\nBROKEN := $(shell echo hi)\nBROKEN2 := $(error boom)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := two\nLOCAL_SRC_FILES := two.c $(BROKEN)\ninclude $(BUILD_EXECUTABLE)\n"
+    let text: str = "LOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := one\nLOCAL_SRC_FILES := one.c\ninclude $(BUILD_EXECUTABLE)\nBROKEN := $(shell slice-nonexistent-command-xyz hi)\nBROKEN2 := $(error boom)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := two\nLOCAL_SRC_FILES := two.c $(BROKEN)\ninclude $(BUILD_EXECUTABLE)\n"
     let (mods, unsupported) = eval(text)?
     assert mods.len() == 2u64
     assert mods[0].name == "one"
@@ -268,13 +268,13 @@ test "all-makefiles-under ignored, unknown include recorded, -include silent" {
     }
 }
 
-test "override export and rule lines recorded unsupported" {
+test "export assignment applies and rule lines recorded unsupported" {
     provide { std.sys.SystemFs } {
-    let text: str = "LOCAL_PATH := $(call my-dir)\nexport EXPORTED := x\noverride LOCAL_MODULE := m\nsome-target: some-dep\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := m.c\ninclude $(BUILD_EXECUTABLE)\n"
+    let text: str = "LOCAL_PATH := $(call my-dir)\nexport EXPORTED := x\nsome-target: some-dep\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := m.c\ninclude $(BUILD_EXECUTABLE)\n"
     let (mods, unsupported) = eval(text)?
     assert mods.len() == 1u64
     assert mods[0].name == "m"
-    assert unsupported.len() == 3u64
+    assert unsupported.len() == 1u64
     }
 }
 
@@ -555,5 +555,197 @@ test "ifdef expands its name argument and malformed conditions are recorded" {
     assert mods[0].name == "right"
     assert unsupported.len() == 1u64
     assert unsupported[0].contains("malformed ifdef/ifndef")
+    }
+}
+
+// ---------------------------------------------------------------------
+// Coverage for the in-flight mk round: $(shell echo ...) emulation,
+// inherit-product following, direct define-template calls, ifdef on
+// defined-but-empty variables, and override assignments. Asserting
+// INTENDED GNU-make behaviour; failures name the owning fix.
+// ---------------------------------------------------------------------
+
+test "shell echo emulator expands simple echo commands" {
+    provide { std.sys.SystemFs } {
+    let text: str = "LOCAL_PATH := $(call my-dir)\nECHOED := $(shell echo hello)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(ECHOED).c $(shell echo plain)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval(text)?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 2u64
+    assert srcs[0] == "hello.c"
+    assert srcs[1] == "plain"
+    }
+}
+
+test "inherit-product follows an existing product fragment" {
+    provide { std.sys.MemFs } {
+    let setup: bool = try {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/inherited.mk", "INHERITED_SRC := inherited.c\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    assert setup
+    let text: str = "LOCAL_PATH := $(call my-dir)\n$(call inherit-product, inherited.mk)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(INHERITED_SRC)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval_fs(text, "/pkg/Android.mk", "/pkg")?
+    assert mods.len() == 1u64
+    assert mods[0].list_prop("srcs")[0] == "inherited.c"
+    let followed: bool = false
+    for u in unsupported {
+        if u.contains("inherit-product") {
+            followed = true
+        }
+    }
+    assert !followed
+    }
+}
+
+test "define template can be called directly without call" {
+    provide { std.sys.SystemFs } {
+    let text: str = "define tmpl\n$(1).c\nendef\nLOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(tmpl foo) $(call tmpl,bar)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval(text)?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 2u64
+    assert srcs[0] == "foo.c"
+    assert srcs[1] == "bar.c"
+    }
+}
+
+test "ifdef is true for a defined-but-empty variable" {
+    provide { std.sys.SystemFs } {
+    // GNU make: ifdef tests definedness, not non-emptiness.
+    let text: str = "LOCAL_PATH := $(call my-dir)\nEMPTY_VAR :=\nifdef EMPTY_VAR\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := right\nLOCAL_SRC_FILES := right.c\ninclude $(BUILD_EXECUTABLE)\nendif\nifndef EMPTY_VAR\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := wrong\nLOCAL_SRC_FILES := wrong.c\ninclude $(BUILD_EXECUTABLE)\nendif\nifdef NEVER_DEFINED_VAR\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := also_wrong\nLOCAL_SRC_FILES := wrong2.c\ninclude $(BUILD_EXECUTABLE)\nendif\n"
+    let (mods, unsupported) = eval(text)?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    assert mods[0].name == "right"
+    }
+}
+
+test "override assignment applies the new value" {
+    provide { std.sys.SystemFs } {
+    let text: str = "LOCAL_PATH := $(call my-dir)\nOVR := orig\noverride OVR := overridden\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(OVR).c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval(text)?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    assert mods[0].list_prop("srcs")[0] == "overridden.c"
+    }
+}
+
+test "shell emulator pwd basename dirname find and rejects other commands" {
+    provide { std.sys.SystemFs } {
+    let text: str = "LOCAL_PATH := $(call my-dir)\nNAME := world\nE := $(shell echo hello $(NAME))\nP := $(shell pwd)\nB := $(shell basename a/b/c.tar.gz)\nBS := $(shell basename a/b/c.tar.gz .gz)\nD := $(shell dirname a/b/c.tar.gz)\nBAD := $(shell find . -type f)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(E) $(P) $(B) $(BS) $(D)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval(text)?
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 6u64
+    assert srcs[0] == "hello"
+    assert srcs[1] == "world"
+    assert srcs[2] == "pkg"
+    assert srcs[3] == "c.tar.gz"
+    assert srcs[4] == "c.tar"
+    assert srcs[5] == "a/b"
+    assert unsupported.len() == 1u64
+    }
+}
+
+test "shell find resolves name patterns against the tree" {
+    provide { std.sys.MemFs } {
+    let setup: bool = try {
+        std.sys.Fs.make_dir_all("/pkg/sub")?
+        std.sys.write_text("/pkg/a.c", "")?
+        std.sys.write_text("/pkg/sub/b.c", "")?
+        std.sys.write_text("/pkg/sub/c.h", "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    assert setup
+    let text: str = "LOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(shell find . -name '*.c')\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval_fs(text, "/pkg/Android.mk", "/pkg")?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 2u64
+    assert srcs[0] == "a.c"
+    assert srcs[1] == "sub/b.c"
+    }
+}
+
+test "inherit-product missing is unsupported and if-exists is silent" {
+    provide { std.sys.SystemFs } {
+    let text: str = "LOCAL_PATH := $(call my-dir)\n$(call inherit-product-if-exists,/nope/missing.mk)\n$(call inherit-product,/nope/missing.mk)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := m.c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval(text)?
+    assert mods.len() == 1u64
+    assert mods[0].list_prop("srcs")[0] == "m.c"
+    assert unsupported.len() == 1u64
+    }
+}
+
+test "export and unexport maintain the exported set" {
+    provide { std.sys.SystemFs } {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let state: MkState = MkState.new(c)
+    let text: str = "export EXP1 := one.c\nexport EXP2\nunexport EXP1\nexport EXP3 := three.c\nunexport EXP_NOT_THERE\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(EXP1) $(EXP3)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval_mk(mut state, text.clone(), "pkg/Android.mk", "pkg", false)?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 2u64
+    assert srcs[0] == "one.c"
+    assert state.exported.contains("EXP2")
+    assert state.exported.contains("EXP3")
+    assert !state.exported.contains("EXP1")
+    }
+}
+
+test "complex override form stays unsupported" {
+    provide { std.sys.SystemFs } {
+    let text: str = "LOCAL_PATH := $(call my-dir)\noverride define FOO\nAFTER := after.c\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(AFTER)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval(text)?
+    assert mods.len() == 1u64
+    assert mods[0].list_prop("srcs")[0] == "after.c"
+    assert unsupported.len() == 1u64
+    assert unsupported[0].contains("override")
+    }
+}
+
+test "origin distinguishes environment file and undefined" {
+    provide { std.sys.SystemFs } {
+    let text: str = "LOCAL_PATH := $(call my-dir)\nFOO := x.c\nO_ENV := $(origin TARGET_ARCH)\nO_FILE := $(origin FOO)\nO_LOCAL := $(origin LOCAL_PATH)\nO_UNDEF := $(origin NOPE_XYZ_123)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(O_ENV) $(O_FILE) $(O_LOCAL) $(O_UNDEF)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval(text)?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 4u64
+    assert srcs[0] == "environment"
+    assert srcs[1] == "file"
+    assert srcs[2] == "file"
+    assert srcs[3] == "undefined"
+    }
+}
+
+test "file read form returns content and missing or write forms degrade" {
+    provide { std.sys.MemFs } {
+    let setup: bool = try {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/data.txt", "version1")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    assert setup
+    let text: str = "LOCAL_PATH := $(call my-dir)\nDATA := $(file <data.txt)\nMISSING := $(file <nope.txt)\nWR := $(file >out.txt,hi)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(DATA) main.c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval_fs(text, "/pkg/Android.mk", "/pkg")?
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 2u64
+    assert srcs[0] == "version1"
+    assert srcs[1] == "main.c"
+    assert unsupported.len() == 2u64
     }
 }

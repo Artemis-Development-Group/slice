@@ -13,6 +13,17 @@ pub struct Variant {
     /// SDK axis: false = platform variant, true = the `sdk` split of a
     /// module that sets `sdk_version` (see graph.blood).
     pub sdk: bool = false,
+    /// Sanitize axis: "" = unsanitized, else the sanitizer name(s)
+    /// enabled by the module's `sanitize` struct, `+`-joined in
+    /// canonical key order (e.g. "address", "address+cfi"; see
+    /// graph.blood `sanitize_name_for`). Non-default only (graph
+    /// `variants_for` creates these; see instance_key there for the
+    /// suffix ordering families' `variant_key`/`gen_dir` must mirror:
+    /// image, sdk, sanitize=<name>, lto).
+    pub sanitize: str = "",
+    /// LTO axis: true = the thin-LTO duplicate of a device lib64 cc
+    /// variant whose module enables `lto` (see graph.blood).
+    pub lto: bool = false,
 }
 
 @derive(std.Show)
@@ -66,6 +77,12 @@ pub struct Config {
     pub jsonmodify: str,
     pub conv_apex_manifest: str,
     pub unpack_apex: str,
+    pub strip: str,
+    pub objcopy: str,
+    pub dexopt: str,
+    pub extract_apks: str,
+    pub apex_compression_tool: str,
+    pub check_elf_files: str,
     pub default_dev_certificate_dir: str,
     pub apex_key_dir: str,
     /// SDK version levels as decimal text ("" when unset). Real
@@ -152,6 +169,12 @@ pub fn Config.defaults(top: str, host_os: str, host_arch: str) -> Config {
         jsonmodify: "jsonmodify",
         conv_apex_manifest: "conv_apex_manifest",
         unpack_apex: "unpack-prebuilt-apex.sh",
+        strip: "llvm-strip",
+        objcopy: "llvm-objcopy",
+        dexopt: "dex2oat",
+        extract_apks: "extract_apks",
+        apex_compression_tool: "apex_compression_tool",
+        check_elf_files: "check_elf_files",
         default_dev_certificate_dir: "",
         apex_key_dir: "",
         platform_sdk_version: "",
@@ -841,6 +864,18 @@ priv fn apply_pascal(mut c: Config, f: Prop) {
         c.conv_apex_manifest = f.value.str_or(c.conv_apex_manifest)
     } else if key == "UnpackApex" {
         c.unpack_apex = f.value.str_or(c.unpack_apex)
+    } else if key == "Strip" || key == "LLVMStrip" {
+        c.strip = f.value.str_or(c.strip)
+    } else if key == "Objcopy" || key == "ObjCopy" || key == "LLVMObjcopy" || key == "LLVMObjCopy" {
+        c.objcopy = f.value.str_or(c.objcopy)
+    } else if key == "Dexopt" || key == "DexOpt" || key == "Dex2oat" || key == "Dex2Oat" {
+        c.dexopt = f.value.str_or(c.dexopt)
+    } else if key == "ExtractApks" || key == "ExtractAPKs" || key == "ExtractApk" {
+        c.extract_apks = f.value.str_or(c.extract_apks)
+    } else if key == "ApexCompressionTool" {
+        c.apex_compression_tool = f.value.str_or(c.apex_compression_tool)
+    } else if key == "CheckElfFiles" || key == "CheckELFFiles" || key == "CheckElfFile" {
+        c.check_elf_files = f.value.str_or(c.check_elf_files)
     } else if key == "DefaultDevCertificateDir" {
         let t: str = text_or(f.value.clone(), c.default_dev_certificate_dir)
         c.default_dev_certificate_dir = t.clone()
@@ -960,6 +995,18 @@ priv fn apply_one(mut c: Config, f: Prop) {
         c.conv_apex_manifest = f.value.str_or(c.conv_apex_manifest)
     } else if key == "unpack_apex" {
         c.unpack_apex = f.value.str_or(c.unpack_apex)
+    } else if key == "strip" {
+        c.strip = f.value.str_or(c.strip)
+    } else if key == "objcopy" {
+        c.objcopy = f.value.str_or(c.objcopy)
+    } else if key == "dexopt" {
+        c.dexopt = f.value.str_or(c.dexopt)
+    } else if key == "extract_apks" {
+        c.extract_apks = f.value.str_or(c.extract_apks)
+    } else if key == "apex_compression_tool" {
+        c.apex_compression_tool = f.value.str_or(c.apex_compression_tool)
+    } else if key == "check_elf_files" {
+        c.check_elf_files = f.value.str_or(c.check_elf_files)
     } else if key == "default_dev_certificate_dir" {
         let t: str = text_or(f.value.clone(), c.default_dev_certificate_dir)
         c.default_dev_certificate_dir = t.clone()
@@ -1199,6 +1246,12 @@ pub fn Config.canonical(c: Config) -> str {
     canon_field(mut b, c.jsonmodify)
     canon_field(mut b, c.conv_apex_manifest)
     canon_field(mut b, c.unpack_apex)
+    canon_field(mut b, c.strip)
+    canon_field(mut b, c.objcopy)
+    canon_field(mut b, c.dexopt)
+    canon_field(mut b, c.extract_apks)
+    canon_field(mut b, c.apex_compression_tool)
+    canon_field(mut b, c.check_elf_files)
     canon_field(mut b, c.default_dev_certificate_dir)
     canon_field(mut b, c.apex_key_dir)
     canon_field(mut b, c.platform_sdk_version)

@@ -1729,3 +1729,189 @@ test "visibility private dep from another package is an error, same package allo
     assert err
 }
 
+// ---------------------------------------------------------------------
+// Variant-axis round 2 (helpers prefixed gt_): soc_specific /
+// ramdisk-only images, sdk split scope, sanitize split, factory
+// cc_binary defaults, namespace search priority and visibility
+// entries. Asserting INTENDED Soong behaviour; failures name the
+// owning concurrent fix in the handoff report.
+// ---------------------------------------------------------------------
+
+test "soc_specific cc_library has only the vendor image instance" {
+    let lib: Module = gt_depmod("cc_library", "libsoc", [])
+    lib = with_prop(lib, "host_supported", .Bool(false))
+    lib = with_prop(lib, "soc_specific", .Bool(true))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], test_config(), [], true)? }
+    // Install-only: vendor image only, no core instance, no host.
+    assert gt_count_name(g.clone(), "libsoc") == 1u64
+    assert gt_find_full(g.clone(), "libsoc", "android", "arm64", "vendor", false) > 0u64
+    assert gt_count_image(g.clone(), "libsoc", "") == 0u64
+    assert gt_count_image(g.clone(), "libsoc", "product") == 0u64
+}
+
+test "ramdisk-only cc_library is restricted to the primary arch ramdisk image" {
+    let lib: Module = gt_depmod("cc_library", "libramonly", [])
+    lib = with_prop(lib, "host_supported", .Bool(false))
+    lib = with_prop(lib, "compile_multilib", .Str("both"))
+    lib = with_prop(lib, "ramdisk", .Bool(true))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], gt_two_arch_cfg(), [], true)? }
+    // `ramdisk: true` (not ramdisk_available): ramdisk image only,
+    // and the restricted image keeps the primary arch only.
+    assert gt_count_name(g.clone(), "libramonly") == 1u64
+    assert gt_find_full(g.clone(), "libramonly", "android", "arm64", "ramdisk", false) > 0u64
+    assert gt_find_full(g.clone(), "libramonly", "android", "arm", "ramdisk", false) == 0u64
+    assert gt_count_image(g.clone(), "libramonly", "") == 0u64
+}
+
+test "sdk_version split does not duplicate the host variant" {
+    let lib: Module = gt_depmod("cc_library", "libsdkhost", [])
+    lib = with_prop(lib, "sdk_version", .Str("current"))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib], test_config(), [], true)? }
+    // Device: platform + sdk copies. Host: exactly one, never sdk.
+    assert gt_count_name(g.clone(), "libsdkhost") == 3u64
+    assert gt_count_os(g.clone(), "libsdkhost", "android") == 2u64
+    assert gt_count_os(g.clone(), "libsdkhost", "linux") == 1u64
+    assert gt_count_sdk(g.clone(), "libsdkhost", true) == 1u64
+    assert gt_find_variant(g.clone(), "libsdkhost", "linux", "x86_64") > 0u64
+}
+
+test "sanitize address splits a static library into sanitized and plain variants" {
+    let lib: Module = gt_depmod("cc_library_static", "libsans", [])
+    lib = with_prop(lib, "host_supported", .Bool(false))
+    lib = with_prop(lib, "sanitize", .Struct([Prop { name: "address", value: .Bool(true) }]))
+    let plain: Module = gt_depmod("cc_library_static", "libsansplain", [])
+    plain = with_prop(plain, "host_supported", .Bool(false))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib, plain], test_config(), [], true)? }
+    // Static archives are linked into both sanitized and
+    // unsanitized consumers, so Soong keeps both variants: two
+    // device instances with distinct instance keys. The plain
+    // control stays single.
+    assert gt_count_name(g.clone(), "libsans") == 2u64
+    assert gt_count_os(g.clone(), "libsans", "android") == 2u64
+    assert gt_count_name(g.clone(), "libsansplain") == 1u64
+    let keys: Vec<str> = []
+    let i: u64 = 0u64
+    while i < g.instances.len() {
+        if g.instances[i].base == "libsans" {
+            keys.push(instance_key(g.instances[i].variant.clone(), "libsans"))
+        }
+        i += 1u64
+    }
+    assert keys.len() == 2u64
+    assert keys[0] != keys[1]
+}
+
+test "factory cc_binary default is host plus first device arch only" {
+    // No compile_multilib prop: the cc factory default for binaries
+    // is HostAndDeviceSupported with "first" multilib.
+    let bin: Module = gt_depmod("cc_binary", "binfactory", [])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [bin], gt_two_arch_cfg(), [], true)? }
+    assert gt_count_name(g.clone(), "binfactory") == 2u64
+    assert gt_count_os(g.clone(), "binfactory", "android") == 1u64
+    assert gt_find_variant(g.clone(), "binfactory", "android", "arm64") > 0u64
+    assert gt_find_variant(g.clone(), "binfactory", "android", "arm") == 0u64
+    assert gt_find_variant(g.clone(), "binfactory", "linux", "x86_64") > 0u64
+}
+
+/// Instance index of `name` in namespace `ns`, else 0. (gt_find is
+/// first-match, which is ambiguous for same-name ns copies.)
+priv fn gt_find_ns(g: Graph, name: str, ns: str) -> u64 {
+    let i: u64 = 0u64
+    while i < g.instances.len() {
+        if g.instances[i].base == name && g.instances[i].ns == ns {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+test "namespace bare deps prefer imported namespaces over global, then global" {
+    let nsa: Module = with_prop(mod1("soong_namespace", "pkgA", "pkgA"), "imports", strs_value([]))
+    let nsb: Module = with_prop(mod1("soong_namespace", "pkgB", "pkgB"), "imports", strs_value(["pkgA"]))
+    let shared_glob: Module = gt_ns_module("glob", "sharedmod", [])
+    let shared_a: Module = gt_ns_module("pkgA", "sharedmod", [])
+    let only_a: Module = gt_ns_module("pkgA", "only_a", [])
+    let glob_only: Module = gt_ns_module("glob", "globonly", [])
+    let cons_shared: Module = gt_ns_module("pkgB", "cons_shared", ["sharedmod"])
+    let cons_only_a: Module = gt_ns_module("pkgB", "cons_only_a", ["only_a"])
+    let cons_glob: Module = gt_ns_module("pkgB", "cons_glob", ["globonly"])
+    let mods: Vec<Module> = [nsa, nsb, shared_glob, shared_a, only_a, glob_only, cons_shared, cons_only_a, cons_glob]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let iglob: u64 = gt_find_ns(g.clone(), "sharedmod", "")
+    let ia: u64 = gt_find_ns(g.clone(), "sharedmod", "pkgA")
+    assert iglob > 0u64 && ia > 0u64 && iglob != ia
+    // pkgB imports pkgA: a bare dep with copies in pkgA and global
+    // resolves to the imported pkgA copy, not the global one.
+    let ics: u64 = gt_find(g.clone(), "cons_shared") - 1u64
+    assert g.deps[ics].contains(ia - 1u64)
+    assert !g.deps[ics].contains(iglob - 1u64)
+    // Imported-only name resolves into the imported namespace.
+    let ioa: u64 = gt_find_ns(g.clone(), "only_a", "pkgA")
+    let icoa: u64 = gt_find(g.clone(), "cons_only_a") - 1u64
+    assert ioa > 0u64
+    assert g.deps[icoa].contains(ioa - 1u64)
+    // Global-only name falls back to the global namespace.
+    let ig: u64 = gt_find_ns(g.clone(), "globonly", "")
+    let icg: u64 = gt_find(g.clone(), "cons_glob") - 1u64
+    assert ig > 0u64
+    assert g.deps[icg].contains(ig - 1u64)
+}
+
+test "nested soong_namespace overrides the outer namespace for its subtree" {
+    let outer: Module = with_prop(mod1("soong_namespace", "outer", "outer"), "imports", strs_value([]))
+    let inner: Module = with_prop(mod1("soong_namespace", "inner", "outer/inner"), "imports", strs_value([]))
+    let same_outer: Module = gt_ns_module("outer", "same2", [])
+    let same_inner: Module = gt_ns_module("outer/inner", "same2", [])
+    let cons_inner: Module = gt_ns_module("outer/inner", "cons_inner", ["same2"])
+    let cons_outer_sub: Module = gt_ns_module("outer/sub", "cons_outer_sub", ["same2"])
+    let mods: Vec<Module> = [outer, inner, same_outer, same_inner, cons_inner, cons_outer_sub]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    let io: u64 = gt_find_ns(g.clone(), "same2", "outer")
+    let ii: u64 = gt_find_ns(g.clone(), "same2", "outer/inner")
+    assert io > 0u64 && ii > 0u64 && io != ii
+    // Inside outer/inner the inner namespace wins; under outer/sub
+    // (no nested namespace) the outer copy still applies.
+    let ici: u64 = gt_find(g.clone(), "cons_inner") - 1u64
+    assert g.deps[ici].contains(ii - 1u64)
+    assert !g.deps[ici].contains(io - 1u64)
+    let icos: u64 = gt_find(g.clone(), "cons_outer_sub") - 1u64
+    assert g.deps[icos].contains(io - 1u64)
+    assert !g.deps[icos].contains(ii - 1u64)
+}
+
+test "visibility public and package-listed deps resolve across packages only where listed" {
+    // //visibility:public allows any package.
+    let pubmod: Module = with_prop(gt_ns_module("pkgA", "pubmod", []), "visibility", strs_value(["//visibility:public"]))
+    let remote_pub: Module = gt_ns_module("pkgB", "remote_pub", [":pubmod"])
+    let g1: Graph = provide { std.tasks.PoolTasks } { graph_of(move [pubmod.clone(), remote_pub], test_config(), [], true)? }
+    let irp: u64 = gt_find(g1.clone(), "remote_pub") - 1u64
+    let ipub: u64 = gt_find(g1.clone(), "pubmod") - 1u64
+    assert g1.deps[irp].contains(ipub)
+    // //pkgB allows pkgB and its subpackages, not pkgC.
+    let listed: Module = with_prop(gt_ns_module("pkgA", "listedmod", []), "visibility", strs_value(["//pkgB"]))
+    let sub_cons: Module = gt_ns_module("pkgB/sub", "sub_cons", [":listedmod"])
+    let g2: Graph = provide { std.tasks.PoolTasks } { graph_of(move [listed.clone(), sub_cons], test_config(), [], true)? }
+    let isc: u64 = gt_find(g2.clone(), "sub_cons") - 1u64
+    let ilisted: u64 = gt_find(g2.clone(), "listedmod") - 1u64
+    assert g2.deps[isc].contains(ilisted)
+    let bad_cons: Module = gt_ns_module("pkgC", "bad_cons", [":listedmod"])
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(move [listed, bad_cons], test_config(), [], true) }
+    assert err
+}
+
+test "package default_visibility private blocks cross-package deps" {
+    let pkg: Module = with_prop(mod1("package", "default_pkgA", "pkgA"), "default_visibility", strs_value(["//visibility:private"]))
+    let target: Module = gt_ns_module("pkgA", "deftarget", [])
+    // Same package: allowed under the package default.
+    let local: Module = gt_ns_module("pkgA", "local_deftarget_cons", [":deftarget"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [pkg.clone(), target.clone(), local], test_config(), [], true)? }
+    let iloc: u64 = gt_find(g.clone(), "local_deftarget_cons") - 1u64
+    let itgt: u64 = gt_find(g.clone(), "deftarget") - 1u64
+    assert g.deps[iloc].contains(itgt)
+    // Cross package: the package default visibility rejects it.
+    let remote: Module = gt_ns_module("pkgB", "remote_deftarget_cons", [":deftarget"])
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(move [pkg, target, remote], test_config(), [], true) }
+    assert err
+}
+

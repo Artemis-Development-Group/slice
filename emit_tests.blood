@@ -567,6 +567,12 @@ test "rules text exposes new tool top-level vars with defaults" {
     assert c.jsonmodify == "jsonmodify"
     assert c.conv_apex_manifest == "conv_apex_manifest"
     assert c.unpack_apex == "unpack-prebuilt-apex.sh"
+    assert c.strip == "llvm-strip"
+    assert c.objcopy == "llvm-objcopy"
+    assert c.dexopt == "dex2oat"
+    assert c.extract_apks == "extract_apks"
+    assert c.apex_compression_tool == "apex_compression_tool"
+    assert c.check_elf_files == "check_elf_files"
     assert c.default_dev_certificate_dir == ""
     assert c.apex_key_dir == ""
     assert c.platform_sdk_version == ""
@@ -599,6 +605,12 @@ test "rules text exposes new tool top-level vars with defaults" {
     assert text.contains("jsonmodify = jsonmodify\n")
     assert text.contains("conv_apex_manifest = conv_apex_manifest\n")
     assert text.contains("unpack_apex = unpack-prebuilt-apex.sh\n")
+    assert text.contains("strip = llvm-strip\n")
+    assert text.contains("objcopy = llvm-objcopy\n")
+    assert text.contains("dexopt = dex2oat\n")
+    assert text.contains("extract_apks = extract_apks\n")
+    assert text.contains("apex_compression_tool = apex_compression_tool\n")
+    assert text.contains("check_elf_files = check_elf_files\n")
     assert text.contains("default_dev_certificate_dir = \n")
     assert text.contains("apex_key_dir = \n")
     assert text.contains("platform_sdk_version = \n")
@@ -665,6 +677,77 @@ test "rules text defines manifest/kotlin/zipalign/apex rules" {
     assert text.contains("sh ${d}out.rsp && touch ${d}out\n")
     assert text.contains("    rspfile = ${d}out.rsp\n")
     assert text.contains("    rspfile_content = ${d}copycommands\n")
+}
+
+test "rules text defines hidl/cc_as/strip/objcopy/apex/extract/check_elf rules" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let text: str = ninja_rules_text(c)
+    let d: str = "\u{24}"
+    assert text.contains("rule slice_hidl\n")
+    assert text.contains("${d}hidlc -o ${d}outdir -t ${d}targetlang ${d}in\n")
+    assert text.contains("rule slice_cc_as\n")
+    assert text.contains("${d}cc --target=${d}cc_target ${d}sysroot_flag -c ${d}in -o ${d}out ${d}asflags ${d}global_cflags -MMD -MF ${d}out.d\n")
+    assert text.contains("    depfile = ${d}out.d\n")
+    assert text.contains("rule slice_strip\n")
+    assert text.contains("${d}strip ${d}stripflags ${d}in -o ${d}out\n")
+    assert text.contains("rule slice_objcopy\n")
+    assert text.contains("${d}objcopy ${d}objcopyflags ${d}in ${d}out\n")
+    assert text.contains("rule slice_apex_compress\n")
+    assert text.contains("${d}apex_compression_tool compress ${d}in ${d}out\n")
+    assert text.contains("rule slice_extract_apks\n")
+    assert text.contains("${d}extract_apks -o ${d}out ${d}extractflags ${d}in\n")
+    assert text.contains("rule slice_check_elf\n")
+    assert text.contains("${d}check_elf_files ${d}checkelfflags ${d}in && touch ${d}out\n")
+    // $out_apk form of aapt2_link must not regress.
+    assert text.contains("rule slice_aapt2_link\n")
+    assert text.contains("${d}aapt2 link --manifest ${d}manifest -o ${d}out_apk ${d}in ${d}linkflags\n")
+}
+
+test "strip/objcopy/dexopt/extract/apex_compression/check_elf config overrides" {
+    let c1: Config = Config.defaults(".", "linux", "x86_64")
+    let before: str = c1.canonical()
+    c1.apply_json(.Struct([
+        Prop { name: "strip", value: .Str("/lower/llvm-strip") },
+        Prop { name: "objcopy", value: .Str("/lower/llvm-objcopy") },
+        Prop { name: "dexopt", value: .Str("/lower/dex2oat") },
+        Prop { name: "extract_apks", value: .Str("/lower/extract_apks") },
+        Prop { name: "apex_compression_tool", value: .Str("/lower/apex_compression_tool") },
+        Prop { name: "check_elf_files", value: .Str("/lower/check_elf_files") },
+    ]))
+    assert c1.strip == "/lower/llvm-strip"
+    assert c1.objcopy == "/lower/llvm-objcopy"
+    assert c1.dexopt == "/lower/dex2oat"
+    assert c1.extract_apks == "/lower/extract_apks"
+    assert c1.apex_compression_tool == "/lower/apex_compression_tool"
+    assert c1.check_elf_files == "/lower/check_elf_files"
+    assert before != c1.canonical()
+    assert c1.canonical().contains("/lower/llvm-strip")
+    assert c1.canonical().contains("/lower/check_elf_files")
+    let t1: str = ninja_rules_text(c1)
+    assert t1.contains("strip = /lower/llvm-strip\n")
+    assert t1.contains("objcopy = /lower/llvm-objcopy\n")
+    assert t1.contains("dexopt = /lower/dex2oat\n")
+    assert t1.contains("extract_apks = /lower/extract_apks\n")
+    assert t1.contains("apex_compression_tool = /lower/apex_compression_tool\n")
+    assert t1.contains("check_elf_files = /lower/check_elf_files\n")
+    let c2: Config = Config.defaults(".", "linux", "x86_64")
+    c2.apply_json(.Struct([
+        Prop { name: "Strip", value: .Str("/pascal/llvm-strip") },
+        Prop { name: "Objcopy", value: .Str("/pascal/llvm-objcopy") },
+        Prop { name: "Dexopt", value: .Str("/pascal/dex2oat") },
+        Prop { name: "ExtractApks", value: .Str("/pascal/extract_apks") },
+        Prop { name: "ApexCompressionTool", value: .Str("/pascal/apex_compression_tool") },
+        Prop { name: "CheckElfFiles", value: .Str("/pascal/check_elf_files") },
+    ]))
+    assert c2.strip == "/pascal/llvm-strip"
+    assert c2.objcopy == "/pascal/llvm-objcopy"
+    assert c2.dexopt == "/pascal/dex2oat"
+    assert c2.extract_apks == "/pascal/extract_apks"
+    assert c2.apex_compression_tool == "/pascal/apex_compression_tool"
+    assert c2.check_elf_files == "/pascal/check_elf_files"
+    assert c2.canonical().contains("/pascal/dex2oat")
+    assert ninja_rules_text(c2).contains("strip = /pascal/llvm-strip\n")
+    assert ninja_rules_text(c2).contains("check_elf_files = /pascal/check_elf_files\n")
 }
 
 test "cert/sdk/tool config overrides flow to rules text and canonical" {
@@ -1124,5 +1207,130 @@ test "genrule bare location resolves to the first tool" {
         // first src input and not left unsubstituted.
         assert cmd_line.contains("toolone/one.bin")
         assert !cmd_line.contains("(location)")
+    }
+}
+
+// ---------------------------------------------------------------------
+// Generation coverage for the in-flight apex/cc/hidl round (helpers
+// prefixed et_): apex payload staging placements + apexer argv vars,
+// hidl_interface generation edge, cc version_script flag, default
+// system_shared_libs and stl:none. Asserting INTENDED emitted text;
+// failures name the owning concurrent fix in the handoff report.
+// ---------------------------------------------------------------------
+
+test "apex stages native lib64 binary bin java javalib and app app payloads" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/foo.c", "")?
+        std.sys.write_text("/pkg/tool.c", "")?
+        std.sys.write_text("/pkg/Mini.java", "")?
+        std.sys.write_text("/pkg/AndroidManifest.xml", "")?
+        std.sys.write_text("/pkg/apex_manifest.json", "")?
+        std.sys.write_text("/pkg/file_contexts", "")?
+        std.sys.write_text("/pkg/testkey.pem", "")?
+        std.sys.write_text("/pkg/testkey.avbpubkey", "")?
+        let text_bp: str = "apex_key {\n    name: \"myapex.key\",\n    public_key: \"testkey.avbpubkey\",\n    private_key: \"testkey.pem\",\n}\nandroid_app_certificate {\n    name: \"minicert\",\n    certificate: \"platform\",\n}\ncc_library {\n    name: \"libfoo\",\n    srcs: [\"foo.c\"],\n    host_supported: false,\n}\ncc_binary {\n    name: \"toolbin\",\n    srcs: [\"tool.c\"],\n    host_supported: false,\n    shared_libs: [\"libfoo\"],\n}\njava_library {\n    name: \"javlib1\",\n    srcs: [\"Mini.java\"],\n}\nandroid_app {\n    name: \"myapp\",\n    manifest: \"AndroidManifest.xml\",\n    srcs: [\"Mini.java\"],\n    certificate: \":minicert\",\n}\napex {\n    name: \"myapex\",\n    key: \":myapex.key\",\n    manifest: \"apex_manifest.json\",\n    file_contexts: \"file_contexts\",\n    native_shared_libs: [\"libfoo\"],\n    binaries: [\"toolbin\"],\n    java_libs: [\"javlib1\"],\n    apps: [\"myapp\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-apex-staging.ninja")?
+        // Payload staging placements inside the apex image tree.
+        assert text.contains("image/lib64/libfoo.so")
+        assert text.contains("image/bin/toolbin")
+        assert text.contains("image/javalib/javlib1.jar")
+        assert text.contains("image/app/myapp@0/myapp.apk")
+        // The apexer edge carries every argv var its rule consumes.
+        let ctx: str = et_edge_context(text.clone(), ": slice_apexer")
+        assert ctx.len() > 0u64
+        assert ctx.contains("manifest =")
+        assert ctx.contains("file_contexts =")
+        assert ctx.contains("canned_fs_config =")
+        assert ctx.contains("key =")
+        assert ctx.contains("pubkey =")
+        assert ctx.contains("image_dir =")
+    }
+}
+
+test "hidl_interface emits a slice_hidl edge consumed by a cc dependent" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/IFoo.hal", "")?
+        std.sys.write_text("/pkg/foo.cpp", "")?
+        let text_bp: str = "hidl_interface {\n    name: \"android.hardware.foo@1.0\",\n    srcs: [\"IFoo.hal\"],\n    languages: [\"cpp\"],\n}\ncc_library {\n    name: \"libfooconsumer\",\n    srcs: [\"foo.cpp\"],\n    host_supported: false,\n    shared_libs: [\":android.hardware.foo@1.0\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-hidl.ninja")?
+        // The hidl generation edge runs hidlc over the .hal source.
+        let ctx: str = et_edge_context(text.clone(), ": slice_hidl")
+        assert ctx.len() > 0u64
+        assert ctx.contains("IFoo.hal")
+        // The cc consumer still compiles its own source.
+        assert text.contains("foo.cpp")
+    }
+}
+
+test "cc version_script reaches the shared link edge" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/foo.c", "")?
+        std.sys.write_text("/pkg/libvs.map", "")?
+        let text_bp: str = "cc_library {\n    name: \"libvs\",\n    srcs: [\"foo.c\"],\n    host_supported: false,\n    version_script: \"libvs.map\",\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-version-script.ninja")?
+        let ctx: str = et_edge_context(text.clone(), "libvs/libvs.so:")
+        assert ctx.len() > 0u64
+        assert ctx.contains("version-script")
+        assert ctx.contains("libvs.map")
+    }
+}
+
+test "default system_shared_libs adds -lc -lm -ldl only when the prop is absent" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/main.c", "")?
+        let text_bp: str = "cc_binary {\n    name: \"systool\",\n    srcs: [\"main.c\"],\n    host_supported: false,\n}\ncc_binary {\n    name: \"systool2\",\n    srcs: [\"main.c\"],\n    host_supported: false,\n    system_shared_libs: [\"liblog\"],\n}\ncc_binary {\n    name: \"systool3\",\n    srcs: [\"main.c\"],\n    host_supported: false,\n    system_shared_libs: [],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-system-libs.ninja")?
+        // No system_shared_libs prop: Soong's defaults apply.
+        let ctx: str = et_edge_context(text.clone(), "systool/systool:")
+        assert ctx.len() > 0u64
+        assert ctx.contains("-lc")
+        assert ctx.contains("-lm")
+        assert ctx.contains("-ldl")
+        // An explicit list replaces the defaults.
+        let ctx2: str = et_edge_context(text.clone(), "systool2/systool2:")
+        assert ctx2.len() > 0u64
+        assert ctx2.contains("-llog")
+        assert !ctx2.contains("-ldl")
+        // An explicit empty list suppresses the defaults entirely.
+        let ctx3: str = et_edge_context(text.clone(), "systool3/systool3:")
+        assert ctx3.len() > 0u64
+        assert !ctx3.contains("-lc")
+        assert !ctx3.contains("-lm")
+        assert !ctx3.contains("-ldl")
+    }
+}
+
+test "sanitized binary links the sanitized static lib variant" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/main.c", "")?
+        std.sys.write_text("/pkg/san.c", "")?
+        let text_bp: str = "cc_library_static {\n    name: \"libsan\",\n    srcs: [\"san.c\"],\n    host_supported: false,\n    sanitize: { address: true },\n}\ncc_binary {\n    name: \"sanbin\",\n    srcs: [\"main.c\"],\n    host_supported: false,\n    sanitize: { address: true },\n    static_libs: [\"libsan\"],\n}\ncc_binary {\n    name: \"plainbin\",\n    srcs: [\"main.c\"],\n    host_supported: false,\n    static_libs: [\"libsan\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-sanitize-link.ninja")?
+        // The sanitized binary links the sanitized archive variant.
+        let ctx: str = et_edge_context(text.clone(), "sanbin/sanbin:")
+        assert ctx.len() > 0u64
+        assert ctx.contains("#sanitize=address/libsan")
+        assert ctx.contains("-fsanitize=address")
+        // The plain binary links the plain archive variant.
+        let plain_line: str = et_line_with2(text.clone(), "plainbin/plainbin:".clone(), "/libsan/libsan.a".clone())
+        assert plain_line.len() > 0u64
+        assert plain_line.contains("android_arm64/libsan/libsan.a")
+        let wrong_line: str = et_line_with2(text.clone(), "plainbin/plainbin:".clone(), "#sanitize=address".clone())
+        assert wrong_line.len() == 0u64
+    }
+}
+
+test "stl none adds -nostdlib++ to the cc link" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/foo.cpp", "")?
+        let text_bp: str = "cc_library {\n    name: \"libnostd\",\n    srcs: [\"foo.cpp\"],\n    host_supported: false,\n    stl: \"none\",\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-stl-none.ninja")?
+        assert text.contains("-nostdlib++")
     }
 }

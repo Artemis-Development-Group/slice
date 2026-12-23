@@ -1,0 +1,8 @@
+package android.hardware.foo@1.0;
+
+interface IFoo {
+    /**
+     * Prints the given string to logcat and returns it.
+     */
+    echo(string s) generates (string result);
+};

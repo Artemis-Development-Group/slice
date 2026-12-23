@@ -357,13 +357,15 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
 
     let tmp_path: str = std.path.join(slice_dir, "build.ninja.tmp")
     status(mut lg, "slice: emitting Ninja manifest")
-    let stat: EmitStat = emit_graph(graph, c, tmp_path, opts.targets, mut lg)?
+    let (stat, emit_cache): (EmitStat, EmitCache) = emit_graph_cached(graph, c, tmp_path, opts.targets, mut lg)?
     rename_f(tmp_path, ninja_path)?
     status(mut lg, "slice: emitted ${stat.edges} graph edges (+${std.time.Timer.elapsed_ms(t0)}ms)")
 
-    let stubs: u64 = emit_mk_stubs(graph, c, stub_path)?
+    // Bridge outputs reuse the prefilled emit cache (module
+    // outputs + glob pattern hits) instead of recomputing them.
+    let stubs: u64 = emit_mk_stubs_cached(graph, c, stub_path, mut emit_cache)?
     emit_make_vars(c, makevars_path)?
-    let minfo: u64 = emit_module_info(graph, c, minfo_path)?
+    let minfo: u64 = emit_module_info_cached(graph, c, minfo_path, mut emit_cache)?
     // Bridge files are on disk now: delegate to Kati if needed,
     // else fail strict emit-all on the first unsupported construct
     // (before the fingerprint, so a failed run never looks fresh).

@@ -13,6 +13,7 @@ namespace slice
 pub struct MkVar {
     pub value: str,
     pub simple: bool,
+    pub origin: str,
 }
 
 @derive(std.Show)
@@ -29,18 +30,19 @@ pub struct MkState {
     pub fs_enabled: bool,
     pub glob_cache: Map<str, str>,
     pub top: str,
+    pub exported: Vec<str>,
 }
 
 pub fn MkState.new(c: Config) -> MkState {
     let vars: Map<str, MkVar> = Map.new<str, MkVar>()
     // Prelude environment (a slice of `build/make/core/config.mk`).
-    mk_set_simple(mut vars, "TARGET_PRODUCT", c.product.clone())
-    mk_set_simple(mut vars, "TARGET_ARCH", c.target_arch.clone())
-    mk_set_simple(mut vars, "TARGET_OS", c.target_os.clone())
-    mk_set_simple(mut vars, "HOST_OS", c.host_os.clone())
-    mk_set_simple(mut vars, "HOST_ARCH", c.host_arch.clone())
+    mk_set_simple_env(mut vars, "TARGET_PRODUCT", c.product.clone())
+    mk_set_simple_env(mut vars, "TARGET_ARCH", c.target_arch.clone())
+    mk_set_simple_env(mut vars, "TARGET_OS", c.target_os.clone())
+    mk_set_simple_env(mut vars, "HOST_OS", c.host_os.clone())
+    mk_set_simple_env(mut vars, "HOST_ARCH", c.host_arch.clone())
     mk_set_simple(mut vars, "TOP", "")
-    mk_set_simple(mut vars, "OUT_DIR", c.out_dir.clone())
+    mk_set_simple_env(mut vars, "OUT_DIR", c.out_dir.clone())
     mk_set_simple(mut vars, "BUILD_SYSTEM", "build/make/core")
     mk_set_simple(mut vars, "KATI", "1")
     mk_set_simple(mut vars, "TARGET_BUILD_VARIANT", "userdebug")
@@ -153,15 +155,20 @@ pub fn MkState.new(c: Config) -> MkState {
         fs_enabled: false,
         glob_cache: Map.new<str, str>(),
         top: c.top.clone(),
+        exported: [],
     }
 }
 
 priv fn mk_set_simple(mut vars: Map<str, MkVar>, name: str, value: str) {
-    vars.insert(name.clone(), MkVar { value: value.clone(), simple: true })
+    vars.insert(name.clone(), MkVar { value: value.clone(), simple: true, origin: "file" })
+}
+
+priv fn mk_set_simple_env(mut vars: Map<str, MkVar>, name: str, value: str) {
+    vars.insert(name.clone(), MkVar { value: value.clone(), simple: true, origin: "environment" })
 }
 
 priv fn mk_set_define(mut vars: Map<str, MkVar>, name: str, value: str) {
-    vars.insert(name.clone(), MkVar { value: value.clone(), simple: false })
+    vars.insert(name.clone(), MkVar { value: value.clone(), simple: false, origin: "file" })
 }
 
 pub fn MkState.fault(mk: MkState, what: str) -> Fault {
@@ -340,7 +347,7 @@ pub fn eval_mk(mut mk: MkState, text: str, path: str, dir: str, needs_fs: bool) 
             if !closed {
                 mk.unsupported.push("${mk.file}:${mk.line}: unterminated define `$def_name`")
             } else if active && def_name.len() > 0 {
-                mk.vars.insert(def_name.clone(), MkVar { value: bytes_to_str(body_b), simple: false })
+                mk.vars.insert(def_name.clone(), MkVar { value: bytes_to_str(body_b), simple: false, origin: "define" })
             }
             continue
         }
@@ -590,21 +597,130 @@ priv fn target_specific_var(line: str) -> Option<str> {
     }
 }
 
+priv fn mk_export_add(mut mk: MkState, name: str) {
+    if !mk.exported.contains(name.clone()) {
+        mk.exported.push(name.clone())
+    }
+}
+
+priv fn mk_export_remove(mut mk: MkState, name: str) {
+    let kept: Vec<str> = []
+    for e in mk.exported.clone() {
+        if e != name {
+            kept.push(e.clone())
+        }
+    }
+    mk.exported = kept
+}
+
+/// Variable name of a simple assignment text, for `export` handling.
+priv fn assignment_var_name(mut mk: MkState, text: str) -> Option<str> needs { std.sys.Fs } {
+    match find_unquoted(text.clone(), '=') {
+        .Some(pos) => {
+            let name_end: u64 = pos
+            if pos > 0u64 {
+                let before: u8 = text.byte(pos - 1)
+                if before == ':' || before == '+' || before == '?' {
+                    name_end = pos - 1
+                }
+            }
+            let raw: str = trim(text[0..name_end].clone())
+            if raw.contains("\u{24}") {
+                match expand_mk_quiet(mut mk, raw.clone()) {
+                    .Some(expanded) => .Some(trim(expanded)),
+                    .None => .None,
+                }
+            } else {
+                .Some(raw)
+            }
+        },
+        .None => .None,
+    }
+}
+
 /// One assignment line, or a bare `$(...)` expansion statement.
 priv fn eval_mk_statement(mut mk: MkState, line: str) needs { std.sys.Fs } fails { Fault } {
-    // `override`/`export`/`unexport` prefixes change assignment
-    // semantics we do not model; record them rather than misparse.
-    if starts_with_word(line, "override") || starts_with_word(line, "unexport") {
-        note_unsupported(mut mk, "override/unexport directive is not evaluated natively")
+    let effective: str = line.clone()
+    // Simple `override VAR :=/=/+=/?=` applies the assignment (no
+    // command-line-variable protection is modelled); `export VAR`
+    // / `export VAR := ...` records the name in `mk.exported`
+    // (currently unused downstream) and applies any assignment;
+    // `unexport VAR...` drops names from that set. Complex forms
+    // (`override define`, bare `export`, computed names that fail
+    // to expand) stay unsupported-recorded.
+    if starts_with_word(line, "unexport") {
+        let rest: str = trim(line[8..line.len()].clone())
+        let words: Vec<str> = split_words(rest)
+        let ok: bool = words.len() > 0u64
+        for w in words.clone() {
+            if !is_mk_name(w.clone()) {
+                ok = false
+            }
+        }
+        if !ok {
+            note_unsupported(mut mk, "complex unexport directive is not evaluated natively")
+            return
+        }
+        for w in words {
+            mk_export_remove(mut mk, w)
+        }
         return
+    }
+    if starts_with_word(line, "override") {
+        let rest: str = trim(line[8..line.len()].clone())
+        if find_unquoted(rest.clone(), '=') is .None || starts_with_word(rest.clone(), "define") {
+            note_unsupported(mut mk, "complex override directive is not evaluated natively")
+            return
+        }
+        effective = rest
     }
     if starts_with_word(line, "export") {
         let rest: str = trim(line[6..line.len()].clone())
-        if rest.len() > 0u64 && rest.byte(0) != ':' && rest.byte(0) != '=' {
-            note_unsupported(mut mk, "export directive is not evaluated natively")
+        if rest.len() == 0u64 {
+            note_unsupported(mut mk, "bare export directive is not evaluated natively")
             return
         }
+        match find_unquoted(rest.clone(), '=') {
+            .Some(_) => {
+                match assignment_var_name(mut mk, rest.clone()) {
+                    .Some(vname) => {
+                        if is_mk_name(vname.clone()) {
+                            mk_export_add(mut mk, vname)
+                            effective = rest
+                        } else {
+                            note_unsupported(mut mk, "complex export assignment is not evaluated natively")
+                            return
+                        }
+                    },
+                    .None => {
+                        note_unsupported(mut mk, "export assignment target expansion failed")
+                        return
+                    },
+                }
+            },
+            .None => {
+                let words: Vec<str> = split_words(rest)
+                let ok: bool = words.len() > 0u64
+                for w in words.clone() {
+                    if !is_mk_name(w.clone()) {
+                        ok = false
+                    }
+                }
+                if !ok {
+                    note_unsupported(mut mk, "complex export directive is not evaluated natively")
+                    return
+                }
+                for w in words {
+                    mk_export_add(mut mk, w)
+                }
+                return
+            },
+        }
     }
+    eval_mk_statement_inner(mut mk, effective)?
+}
+
+priv fn eval_mk_statement_inner(mut mk: MkState, line: str) needs { std.sys.Fs } fails { Fault } {
     // Target-specific assignment (`$(inc) : libs := ...`): recorded
     // and skipped without applying the variable — target-scoped vars
     // do not model into modules — but the rest of the file (including
@@ -659,11 +775,11 @@ priv fn eval_mk_statement(mut mk: MkState, line: str) needs { std.sys.Fs } fails
                 // rest of the file still evaluates.
                 match expand_mk_quiet(mut mk, rhs_raw.clone()) {
                     .Some(value) => {
-                        mk.vars.insert(name.clone(), MkVar { value: move value, simple: true })
+                        mk.vars.insert(name.clone(), MkVar { value: move value, simple: true, origin: "file" })
                     },
                     .None => {
                         note_unsupported(mut mk, "expansion in simple assignment to `$name`")
-                        mk.vars.insert(name.clone(), MkVar { value: "", simple: true })
+                        mk.vars.insert(name.clone(), MkVar { value: "", simple: true, origin: "file" })
                     },
                 }
                 return
@@ -684,7 +800,7 @@ priv fn eval_mk_statement(mut mk: MkState, line: str) needs { std.sys.Fs } fails
                                 } else {
                                     "${old.value} $extra_text"
                                 }
-                                mk.vars.insert(name.clone(), MkVar { value: joined, simple: old.simple })
+                                mk.vars.insert(name.clone(), MkVar { value: joined, simple: old.simple, origin: old.origin.clone() })
                             },
                             .None => {
                                 note_unsupported(mut mk, "expansion in append assignment to `$name`")
@@ -692,7 +808,7 @@ priv fn eval_mk_statement(mut mk: MkState, line: str) needs { std.sys.Fs } fails
                         }
                     },
                     .None => {
-                        mk.vars.insert(name.clone(), MkVar { value: move rhs_raw, simple: false })
+                        mk.vars.insert(name.clone(), MkVar { value: move rhs_raw, simple: false, origin: "file" })
                     },
                 }
                 return
@@ -700,12 +816,12 @@ priv fn eval_mk_statement(mut mk: MkState, line: str) needs { std.sys.Fs } fails
             if flavor == 63u8 {
                 // `?=`
                 if !mk.vars.contains_str(name.clone()) {
-                    mk.vars.insert(name.clone(), MkVar { value: move rhs_raw, simple: false })
+                    mk.vars.insert(name.clone(), MkVar { value: move rhs_raw, simple: false, origin: "file" })
                 }
                 return
             }
             // `=` recursively expanded
-            mk.vars.insert(move name, MkVar { value: move rhs_raw, simple: false })
+            mk.vars.insert(move name, MkVar { value: move rhs_raw, simple: false, origin: "file" })
         },
         .None => {
             if find_unquoted(line, ':') is .Some(_) {
@@ -1356,7 +1472,9 @@ priv fn eval_mk_condition(mut mk: MkState, line: str) -> bool needs { std.sys.Fs
             note_unsupported(mut mk, "malformed ifdef/ifndef condition")
             return false
         }
-        let defined: bool = mk_var(mut mk, name, "").len() > 0
+        // GNU `ifdef` tests definedness (even when empty), not
+        // expansion-nonempty.
+        let defined: bool = mk.vars.contains_str(name)
         return if negated { !defined } else { defined }
     }
     let neg: bool = starts_with_word(line, "ifneq")
@@ -1568,6 +1686,41 @@ priv fn expand_mk_ref(mut mk: MkState, inner: str) -> Option<str> needs { std.sy
             return mk_call_function(mut mk, fname, rest)
         }
     }
+    // Direct-form template invocation `$(tmpl args...)`: builtin
+    // names were handled above, so a first word naming a defined
+    // user template (`define` origin, or a body using positional
+    // parameters) expands through the `$(call ...)` template path
+    // with the remaining words as arguments.
+    if trimmed.contains(" ") || trimmed.contains("\t") {
+        let dwords: Vec<str> = split_words(trimmed.clone())
+        if dwords.len() > 1u64 {
+            let first: str = dwords[0].clone()
+            if is_mk_name(first.clone()) && mk.vars.contains_str(first.clone()) {
+                let tpl: Option<(str, str)> = match mk.vars.get_view(first.clone()) {
+                    .Some(v) => .Some((v.origin.clone(), v.value.clone())),
+                    .None => .None,
+                }
+                match tpl {
+                    .Some((torigin, tbody)) => {
+                        let is_tpl: bool = torigin == "define" || tbody.contains("\u{24}(1)") || tbody.contains("\u{24}{1}") || tbody.contains("\u{24}1")
+                        if is_tpl && !tbody.starts_with("__") {
+                            let targs: Vec<str> = []
+                            let tai: u64 = 1
+                            while tai < dwords.len() {
+                                match expand_mk_quiet(mut mk, dwords[tai].clone()) {
+                                    .Some(s) => targs.push(s),
+                                    .None => return .None,
+                                }
+                                tai += 1
+                            }
+                            return mk_expand_template(mut mk, first, targs)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
     // Substitution reference $(VAR:from=to) / $(VAR:%.c=%.o). The
     // base name may itself be computed (`$(LOCAL_$(X):.c=.o)`) and
     // the pattern/replacement may contain expansions, so expand all
@@ -1762,15 +1915,225 @@ priv fn args_words(args: Vec<str>) -> Vec<str> {
     out
 }
 
+/// Tokenises an already-expanded `$(shell ...)` argument: simple
+/// single/double quoting is honoured, and shell metacharacters
+/// (`;|&<>` backtick, backslash, `$`, newlines) reject the whole
+/// command (`.None` = unsupported, Kati/lenient degrade). Nothing
+/// is ever executed.
+priv fn mk_shell_tokens(s: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let active: bool = false
+    let quote: u8 = 0u8
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || c == '`' || c == '\\' || c == '\n' || c == '\r' || c == '\u{24}' {
+            return .None
+        }
+        if quote != 0u8 {
+            if c == quote {
+                quote = 0u8
+            } else {
+                cur.push_byte(c)
+                active = true
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' || c == '"' {
+            quote = c
+            active = true
+            i += 1
+            continue
+        }
+        if c == ' ' || c == '\t' {
+            if active {
+                out.push(bytes_to_str(cur.clone()))
+                cur = std.bytes.Bytes.new()
+                active = false
+            }
+            i += 1
+            continue
+        }
+        cur.push_byte(c)
+        active = true
+        i += 1
+    }
+    if quote != 0u8 {
+        return .None
+    }
+    if active {
+        out.push(bytes_to_str(cur.clone()))
+    }
+    .Some(out)
+}
+
+/// Restricted `$(shell ...)` emulator for common safe patterns
+/// only: `echo` (after variable expansion), `pwd` (module dir),
+/// `basename`/`dirname` (existing path helpers), and
+/// `find <dir> -name <pat>` (via `expand_pattern`). Everything
+/// else returns `.None` (unsupported). Never executes a shell.
+priv fn mk_shell(mut mk: MkState, rest: str) -> Option<str> needs { std.sys.Fs } {
+    let expanded: str = match expand_mk_quiet(mut mk, rest.clone()) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let tokens: Vec<str> = match mk_shell_tokens(expanded.clone()) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    if tokens.len() == 0u64 {
+        return .Some("")
+    }
+    let cmd: str = tokens[0].clone()
+    if cmd == "echo" {
+        let args: Vec<str> = []
+        let ai: u64 = 1
+        while ai < tokens.len() {
+            args.push(tokens[ai].clone())
+            ai += 1
+        }
+        if args.len() > 0u64 && args[0] == "-n" {
+            let trimmed_args: Vec<str> = []
+            let ti: u64 = 1
+            while ti < args.len() {
+                trimmed_args.push(args[ti].clone())
+                ti += 1
+            }
+            return .Some(words_join(trimmed_args))
+        }
+        return .Some(words_join(args))
+    }
+    if cmd == "pwd" {
+        if tokens.len() != 1u64 {
+            return .None
+        }
+        return .Some(if mk.dir.len() == 0u64 { "." } else { mk.dir.clone() })
+    }
+    if cmd == "basename" {
+        if tokens.len() < 2u64 || tokens.len() > 3u64 {
+            return .None
+        }
+        let base: str = base_part(tokens[1].clone())
+        if tokens.len() == 3u64 {
+            let suffix: str = tokens[2].clone()
+            if suffix.len() > 0u64 && base.ends_with(suffix.clone()) {
+                base = base[0..(base.len() - suffix.len())].clone()
+            }
+        }
+        return .Some(base)
+    }
+    if cmd == "dirname" {
+        if tokens.len() != 2u64 {
+            return .None
+        }
+        let d: str = dir_part(tokens[1].clone())
+        return .Some(if d.len() == 0u64 { "." } else { d })
+    }
+    if cmd == "find" {
+        if tokens.len() != 4u64 || tokens[2] != "-name" || !mk.fs_enabled {
+            return .None
+        }
+        let fdir: str = tokens[1].clone()
+        let pat: str = tokens[3].clone()
+        if pat.contains("/") {
+            return .None
+        }
+        let globs: Vec<str> = if fdir == "." {
+            ["**/$pat", pat.clone()]
+        } else {
+            [join_fs(fdir.clone(), "**/$pat"), join_fs(fdir.clone(), pat.clone())]
+        }
+        let results: Vec<str> = []
+        for g in globs {
+            let files: Vec<str> = try {
+                expand_pattern(mk.dir.clone(), g.clone())?
+            } catch {
+                Fault { .. } => [],
+            }
+            for f in files {
+                let r: str = if fdir.starts_with("/") {
+                    f.clone()
+                } else if mk.dir == "/" && f.starts_with("/") {
+                    f[1..f.len()].clone()
+                } else if mk.dir.len() > 0u64 && f.starts_with("${mk.dir}/") {
+                    f[(mk.dir.len() + 1u64)..f.len()].clone()
+                } else {
+                    f.clone()
+                }
+                if !results.contains(r.clone()) {
+                    results.push(r)
+                }
+            }
+        }
+        results.sort()
+        return .Some(words_join(results))
+    }
+    .None
+}
+
+/// `$(file <path)` read form: content of an existing file under
+/// the same candidate dirs as nested includes (path as given,
+/// module dir, top), bounded at 1 MiB. Write forms and missing
+/// files return `.None`.
+priv fn mk_file_read(mut mk: MkState, rest: str) -> Option<str> needs { std.sys.Fs } {
+    let expanded: str = match expand_mk_quiet(mut mk, rest.clone()) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let t: str = trim(expanded)
+    if !t.starts_with("<") {
+        return .None
+    }
+    let path: str = trim(t[1..t.len()].clone())
+    if path.len() == 0u64 || path.contains(" ") || path.contains("\t") || path.contains(",") || path.contains("\n") || path.contains("<") || path.contains(">") {
+        return .None
+    }
+    if !mk.fs_enabled {
+        return .None
+    }
+    let candidates: Vec<str> = [
+        normalize_path(path.clone()),
+        join_fs(mk.dir.clone(), path.clone()),
+        join_fs(mk.top.clone(), path.clone()),
+    ]
+    let cand: str = ""
+    let ci: u64 = 0
+    while ci < candidates.len() {
+        if cand.len() == 0u64 && exists_f(candidates[ci].clone()) {
+            cand = candidates[ci].clone()
+        }
+        ci += 1
+    }
+    if cand.len() == 0u64 {
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        .Some(read_text_f(cand.clone())?)
+    } catch {
+        Fault { .. } => .None,
+    }
+    match text_opt {
+        .Some(text) => {
+            if text.len() > 1048576u64 {
+                .None
+            } else {
+                .Some(text)
+            }
+        },
+        .None => .None,
+    }
+}
+
 priv fn mk_call_function(mut mk: MkState, fname: str, rest: str) -> Option<str> needs { std.sys.Fs } {
     if fname == "call" {
         return mk_call(mut mk, rest)
     }
     if fname == "shell" {
-        // Tier 1 refuses shell evaluation: it is the main fidelity
-        // hazard (side effects at parse time). The driver falls back
-        // to Kati when this fails.
-        return .None
+        // Restricted emulator only (see `mk_shell`): common safe
+        // patterns return real output, everything else `.None`.
+        return mk_shell(mut mk, rest)
     }
     if fname == "error" {
         // `$(error ...)` must not silently become "": failing the
@@ -1829,7 +2192,7 @@ priv fn mk_call_function(mut mk: MkState, fname: str, rest: str) -> Option<str> 
             // Bind the loop variable (like `let`) so every reference
             // form expands correctly: $(f), ${f}, $f, $(f:.c=.o), and
             // nested calls such as $(patsubst %.c,%.o,$(f)).
-            mk.vars.insert(varname.clone(), MkVar { value: word.clone(), simple: true })
+            mk.vars.insert(varname.clone(), MkVar { value: word.clone(), simple: true, origin: "file" })
             match expand_mk_quiet(mut mk, body.clone()) {
                 .Some(s) => pieces.push(s),
                 .None => {
@@ -1934,7 +2297,9 @@ priv fn mk_call_function(mut mk: MkState, fname: str, rest: str) -> Option<str> 
                 if fname == "value" {
                     return .Some(v.value.clone())
                 }
-                return .Some("file")
+                // `define` bodies report GNU origin `file` (their
+                // internal "define" marker drives direct-form calls).
+                return .Some(if v.origin == "define" || v.origin.len() == 0u64 { "file" } else { v.origin.clone() })
             },
             .None => {
                 return .Some(if fname == "value" { "" } else { "undefined" })
@@ -1973,7 +2338,7 @@ priv fn mk_call_function(mut mk: MkState, fname: str, rest: str) -> Option<str> 
                 let set_ok: bool = if lflavor == 58u8 {
                     match expand_mk_quiet(mut mk, lval_raw.clone()) {
                         .Some(expanded) => {
-                            mk.vars.insert(lname.clone(), MkVar { value: move expanded, simple: true })
+                            mk.vars.insert(lname.clone(), MkVar { value: move expanded, simple: true, origin: "file" })
                             true
                         },
                         .None => false,
@@ -1993,24 +2358,24 @@ priv fn mk_call_function(mut mk: MkState, fname: str, rest: str) -> Option<str> 
                                     } else {
                                         "${old.value} $extra_text"
                                     }
-                                    mk.vars.insert(lname.clone(), MkVar { value: joined, simple: old.simple })
+                                    mk.vars.insert(lname.clone(), MkVar { value: joined, simple: old.simple, origin: old.origin.clone() })
                                     true
                                 },
                                 .None => false,
                             }
                         },
                         .None => {
-                            mk.vars.insert(lname.clone(), MkVar { value: move lval_raw, simple: false })
+                            mk.vars.insert(lname.clone(), MkVar { value: move lval_raw, simple: false, origin: "file" })
                             true
                         },
                     }
                 } else if lflavor == 63u8 {
                     if old_var.is_none() {
-                        mk.vars.insert(lname.clone(), MkVar { value: move lval_raw, simple: false })
+                        mk.vars.insert(lname.clone(), MkVar { value: move lval_raw, simple: false, origin: "file" })
                     }
                     true
                 } else {
-                    mk.vars.insert(lname.clone(), MkVar { value: move lval_raw, simple: false })
+                    mk.vars.insert(lname.clone(), MkVar { value: move lval_raw, simple: false, origin: "file" })
                     true
                 }
                 if !set_ok {
@@ -2043,8 +2408,8 @@ priv fn mk_call_function(mut mk: MkState, fname: str, rest: str) -> Option<str> 
         }
     }
     if fname == "file" {
-        // `$(file <...)` reads/writes files: outside the safe subset.
-        return .None
+        // Read form `$(file <path)` only (see `mk_file_read`).
+        return mk_file_read(mut mk, rest)
     }
     let raw_args: Vec<str> = split_top_commas(rest)
     if fname == "subst" && raw_args.len() > 3 {
@@ -2270,6 +2635,36 @@ priv fn mk_call(mut mk: MkState, rest: str) -> Option<str> needs { std.sys.Fs } 
     if callee == "include-path-for" {
         return .Some("")
     }
+    if callee == "inherit-product" || callee == "inherit-product-if-exists" {
+        // `$(call inherit-product,path)`: evaluate the product
+        // makefile on this shared state (best effort: product
+        // files often set included-manifest vars). Missing file:
+        // unsupported for inherit-product, silent for -if-exists.
+        let if_exists: bool = callee == "inherit-product-if-exists"
+        if args.len() == 0u64 || trim(args[0].clone()).len() == 0u64 {
+            return if if_exists { .Some("") } else { .None }
+        }
+        if !mk.fs_enabled {
+            return if if_exists { .Some("") } else { .None }
+        }
+        // Extra args (inherit-product-if-exists takes one path in
+        // practice; some callers pass a second) are followed too.
+        let argi: u64 = 0
+        let all_ok: bool = true
+        while argi < args.len() {
+            let p: str = trim(args[argi].clone())
+            if p.len() > 0u64 {
+                if !mk_follow_include(mut mk, p.clone()) {
+                    all_ok = false
+                }
+            }
+            argi += 1
+        }
+        if all_ok {
+            return .Some("")
+        }
+        return if if_exists { .Some("") } else { .None }
+    }
     if callee == "all-makefiles-under" || callee == "first-makefiles-under" || callee == "all-named-subdir-makefiles" || callee == "all-subdir-makefiles" {
         // The driver discovers every Android.mk in the tree itself;
         // `eval_mk_include` consumes this sentinel as a no-op (the
@@ -2338,6 +2733,13 @@ priv fn mk_call(mut mk: MkState, rest: str) -> Option<str> needs { std.sys.Fs } 
         return .Some(pat)
     }
     // User-defined template from `define NAME ... endef`.
+    return mk_expand_template(mut mk, callee, args)
+}
+
+/// Expands a user template body with positional `args` substituted
+/// for `$(1)`/`$1`/... (shared by `$(call tmpl,...)` and the
+/// direct form `$(tmpl args...)`).
+priv fn mk_expand_template(mut mk: MkState, callee: str, args: Vec<str>) -> Option<str> needs { std.sys.Fs } {
     match mk.vars.get_cloned(callee.clone()) {
         .Some(v) => {
             if v.value.starts_with("__") {
