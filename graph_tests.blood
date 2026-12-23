@@ -1,0 +1,153 @@
+/// Tests for defaults merging, variants, deps and ordering.
+namespace slice
+
+priv fn mod1(kind: str, name: str, dir: str) -> Module {
+    Module {
+        kind: kind.clone(),
+        name: name.clone(),
+        dir: dir.clone(),
+        props: [],
+        from_mk: false,
+    }
+}
+
+priv fn with_prop(m: Module, name: str, value: Value) -> Module {
+    let out: Module = m.clone()
+    out.set_prop(name.clone(), value)
+    out
+}
+
+priv fn strs_value(items: Vec<str>) -> Value {
+    let out: Vec<Value> = []
+    for s in items {
+        out.push(.Str(s.clone()))
+    }
+    .List(out)
+}
+
+priv fn test_config() -> Config {
+    Config.defaults(".", "linux", "x86_64")
+}
+
+test "defaults lists prepend and scalars are inherited" {
+    let defaults: Module = with_prop(mod1("cc_defaults", "libfoo_defaults", "pkg"), "cflags", strs_value(["-DDEF"]))
+    let lib: Module = with_prop(mod1("cc_library", "libfoo", "pkg"), "defaults", strs_value(["libfoo_defaults"]))
+    let lib2: Module = with_prop(lib, "srcs", strs_value(["foo.c"]))
+    let lib3: Module = with_prop(lib2, "cflags", strs_value(["-DOWN"]))
+    let g: Graph = build_graph([defaults, lib3], test_config(), [], true)?
+    // cc_library expands to android/arm64 + linux/x86_64 variants.
+    assert g.instances.len() == 2u64
+    let flags: Vec<str> = g.instances[0].module.list_prop("cflags")
+    assert flags.len() == 2u64
+    assert flags[0] == "-DDEF"
+    assert flags[1] == "-DOWN"
+}
+
+test "variant-aware dependency resolution" {
+    let lib: Module = with_prop(mod1("cc_library", "libfoo", "pkg"), "srcs", strs_value(["foo.c"]))
+    let bin: Module = with_prop(mod1("cc_binary", "tool", "pkg"), "shared_libs", strs_value(["libfoo"]))
+    let bin2: Module = with_prop(bin, "srcs", strs_value(["main.c"]))
+    let g: Graph = build_graph([lib, bin2], test_config(), [], true)?
+    // libfoo: device+host variants; tool: device only. One dep edge.
+    let dep_edges: u64 = 0u64
+    for e in g.deps {
+        dep_edges += e.len()
+    }
+    assert dep_edges == 1u64
+}
+
+test "conditional arch properties apply per variant" {
+    let lib: Module = mod1("cc_library", "libfoo", "pkg")
+    lib = with_prop(lib, "srcs", strs_value(["foo.c"]))
+    let arch_fields: Vec<Prop> = [Prop { name: "arm64", value: .Struct([Prop { name: "srcs", value: strs_value(["arm64.c"]) }]) }]
+    lib = with_prop(lib, "arch", .Struct(arch_fields))
+    let g: Graph = build_graph([lib], test_config(), [], true)?
+    let saw_arm64_src: bool = false
+    for inst in g.instances {
+        if inst.variant.arch == "arm64" && inst.module.list_prop("srcs").contains("arm64.c") {
+            saw_arm64_src = true
+        }
+    }
+    assert saw_arm64_src
+}
+
+test "dependency cycles are reported" {
+    let a: Module = with_prop(mod1("cc_library", "a", "pkg"), "shared_libs", strs_value(["b"]))
+    let b: Module = with_prop(mod1("cc_library", "b", "pkg"), "shared_libs", strs_value(["a"]))
+    let err: bool = try {
+        let _g: Graph = build_graph([a, b], test_config(), [], true)?
+        false
+    } catch {
+        Fault { .. } => true,
+    }
+    assert err
+}
+
+test "generated_headers references pull genrules into the closure" {
+    let gen0: Module = mod1("genrule", "genhdr", "pkg")
+    let gen: Module = with_prop(gen0, "out", strs_value(["generated.h"]))
+    let lib0: Module = mod1("cc_library", "libfoo", "pkg")
+    let lib1: Module = with_prop(lib0, "srcs", strs_value(["foo.c"]))
+    let lib: Module = with_prop(lib1, "generated_headers", strs_value([":genhdr"]))
+    // Target-directed: building only libfoo must include the genrule.
+    let g: Graph = build_graph([gen, lib], test_config(), ["libfoo"], false)?
+    let found_gen: bool = false
+    let i: u64 = 0
+    while i < g.instances.len() {
+        if g.instances[i].base == "genhdr" && g.keep[i] {
+            found_gen = true
+        }
+        i += 1
+    }
+    assert found_gen
+}
+
+test "companion types may share a module name" {
+    let ndk: Module = mod1("ndk_library", "libz", "pkg")
+    let lib: Module = with_prop(mod1("cc_library", "libz", "pkg"), "srcs", strs_value(["z.c"]))
+    let g: Graph = build_graph([ndk, lib], test_config(), [], true)?
+    // ndk_library (common) + cc_library (android + host variants).
+    assert g.instances.len() == 3u64
+}
+
+test "soong_config variables apply by namespace" {
+    let ctype: Module = mod1("soong_config_module_type", "acme_cc", "pkg")
+    ctype = with_prop(ctype, "config_namespace", .Str("acme"))
+    ctype = with_prop(ctype, "variables", strs_value(["board"]))
+    ctype = with_prop(ctype, "bool_variables", strs_value(["feature"]))
+    let board_fields: Vec<Prop> = [
+        Prop { name: "soc_a", value: .Struct([Prop { name: "cflags", value: strs_value(["-DSOC_A"]) }]) },
+        Prop { name: "conditions_default", value: .Struct([Prop { name: "cflags", value: strs_value(["-DGENERIC"]) }]) },
+    ]
+    let feature_fields: Vec<Prop> = [
+        Prop { name: "cflags", value: strs_value(["-DFEATURE"]) },
+    ]
+    let scv: Vec<Prop> = [
+        Prop { name: "board", value: .Struct(board_fields) },
+        Prop { name: "feature", value: .Struct(feature_fields) },
+    ]
+    let lib: Module = mod1("acme_cc", "libx", "pkg")
+    lib = with_prop(lib, "srcs", strs_value(["x.c"]))
+    lib = with_prop(lib, "soong_config_variables", .Struct(scv))
+    let cfg: Config = test_config()
+    cfg.product_variables = [
+        Prop { name: "soong_config.acme.board", value: .Str("soc_a") },
+        Prop { name: "soong_config.acme.feature", value: .Bool(true) },
+    ]
+    let g: Graph = build_graph([ctype, lib], cfg, [], true)?
+    assert g.instances.len() == 1u64
+    let flags: Vec<str> = g.instances[0].module.list_prop("cflags")
+    assert flags.contains("-DSOC_A")
+    assert flags.contains("-DFEATURE")
+    assert !flags.contains("-DGENERIC")
+}
+
+test "unknown targets are reported" {
+    let err: bool = try {
+        let _g: Graph = build_graph([], test_config(), ["nope"], false)?
+        false
+    } catch {
+        Fault { .. } => true,
+    }
+    assert err
+}

@@ -1,0 +1,49 @@
+// A tiny tree exercising the main Slice module families.
+// Build it with: ../../slice --top . --run tool   (from this dir: slice --run tool)
+
+cc_defaults {
+    name: "mini_defaults",
+    cflags: ["-Wall", "-Wextra"],
+}
+
+filegroup {
+    name: "mini_headers",
+    srcs: ["include/*.h"],
+}
+
+genrule {
+    name: "mini_generated",
+    srcs: ["config.txt"],
+    out: ["generated.h"],
+    cmd: "sed 's/@VERSION@/1.0/' $(in) > $(out)",
+    tool_files: ["config.txt"],
+}
+
+cc_library {
+    name: "libmini",
+    defaults: ["mini_defaults"],
+    srcs: ["mini.c"],
+    generated_headers: [":mini_generated"],
+    header_libs: ["mini_headers"],
+    export_include_dirs: ["include"],
+}
+
+cc_binary {
+    name: "tool",
+    defaults: ["mini_defaults"],
+    host: true,
+    srcs: ["main.c"],
+    shared_libs: ["libmini"],
+}
+
+java_library {
+    name: "minijava",
+    srcs: ["src/com/example/Mini.java"],
+}
+
+prebuilt_etc {
+    name: "mini_config",
+    src: "config.txt",
+    sub_dir: "mini",
+    filename: "mini.cfg",
+}

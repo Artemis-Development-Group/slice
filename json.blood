@@ -1,0 +1,97 @@
+/// A tiny JSON reader for Slice's config file, producing the same
+/// `Value` tree the `.bp` parser produces. Only what configuration
+/// needs: objects, arrays, strings, integers, booleans and `null`
+/// (read as an empty string). Fractional numbers are rejected rather
+/// than silently rounded.
+namespace slice
+
+pub fn parse_json(src: Vec<u8>, path: str) -> Value fails { Fault } {
+    let p: BpParser = BpParser.new(src, path.clone(), "")
+    let v: Value = json_value(mut p)?
+    p.skip_trivia()
+    if !p.at_end() {
+        fail p.fault("trailing characters after JSON value")
+    }
+    v
+}
+
+priv fn json_value(mut p: BpParser) -> Value fails { Fault } {
+    p.skip_trivia()
+    let c: u8 = p.peek()
+    if c == '{' {
+        p.bump_quiet()
+        let fields: Vec<Prop> = []
+        loop {
+            p.skip_trivia()
+            if p.peek() == '}' {
+                p.bump_quiet()
+                break
+            }
+            if p.at_end() {
+                fail p.fault("unterminated JSON object")
+            }
+            let key: str = p.read_string()?
+            p.expect(':', "expected `:` in JSON object")?
+            let val: Value = json_value(mut p)?
+            fields.push(Prop { name: move key, value: move val })
+            p.skip_trivia()
+            if p.peek() == ',' {
+                p.bump_quiet()
+            } else if p.peek() != '}' {
+                fail p.fault("expected `,` or `}` in JSON object")
+            }
+        }
+        return .Struct(move fields)
+    }
+    if c == '[' {
+        p.bump_quiet()
+        let items: Vec<Value> = []
+        loop {
+            p.skip_trivia()
+            if p.peek() == ']' {
+                p.bump_quiet()
+                break
+            }
+            if p.at_end() {
+                fail p.fault("unterminated JSON array")
+            }
+            items.push(json_value(mut p)?)
+            p.skip_trivia()
+            if p.peek() == ',' {
+                p.bump_quiet()
+            } else if p.peek() != ']' {
+                fail p.fault("expected `,` or `]` in JSON array")
+            }
+        }
+        return .List(move items)
+    }
+    if c == '"' {
+        return .Str(p.read_string()?)
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        let n: i64 = p.read_int()?
+        let next: u8 = p.peek()
+        if next == '.' || next == 'e' || next == 'E' {
+            fail p.fault("non-integer numbers are not supported in config")
+        }
+        return .Int(n)
+    }
+    if c == 't' || c == 'f' {
+        let word: str = p.read_ident()?
+        if word == "true" {
+            return .Bool(true)
+        }
+        if word == "false" {
+            return .Bool(false)
+        }
+        fail p.fault("invalid JSON literal `$word`")
+    }
+    if c == 'n' {
+        let word: str = p.read_ident()?
+        if word == "null" {
+            return .Str("")
+        }
+        fail p.fault("invalid JSON literal `$word`")
+    }
+    fail p.fault("expected a JSON value")
+}

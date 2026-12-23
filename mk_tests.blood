@@ -1,0 +1,81 @@
+/// Tests for the Android.mk subset evaluator.
+namespace slice
+
+priv fn eval(text: str) -> (Vec<Module>, Vec<str>) fails { Fault } {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let state: MkState = MkState.new(c)
+    eval_mk(mut state, text.clone(), "pkg/Android.mk", "pkg", false)?
+}
+
+test "evaluates a shared library module" {
+    let text: str = "LOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := libfoo\nLOCAL_SRC_FILES := foo.c bar.cpp\nLOCAL_SHARED_LIBRARIES := liblog\nLOCAL_CFLAGS := -Wall\ninclude $(BUILD_SHARED_LIBRARY)\n"
+    let (mods, unsupported) = eval(text)?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    assert mods[0].kind == "cc_library_shared"
+    assert mods[0].name == "libfoo"
+    assert mods[0].from_mk
+    assert mods[0].list_prop("srcs").len() == 2u64
+    assert mods[0].list_prop("shared_libs")[0] == "liblog"
+}
+
+test "clear vars resets locals but keeps LOCAL_PATH" {
+    let text: str = "LOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := one\nLOCAL_SRC_FILES := one.c\ninclude $(BUILD_EXECUTABLE)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := two\nLOCAL_SRC_FILES := two.c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, _) = eval(text)?
+    assert mods.len() == 2u64
+    assert mods[0].dir == "pkg"
+    assert mods[1].list_prop("srcs")[0] == "two.c"
+}
+
+test "conditionals gate modules" {
+    let text: str = "LOCAL_PATH := $(call my-dir)\nifeq ($(TARGET_ARCH),arm64)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := armlib\nLOCAL_SRC_FILES := arm.c\ninclude $(BUILD_STATIC_LIBRARY)\nendif\n"
+    let (mods, _) = eval(text)?
+    assert mods.len() == 1u64
+    assert mods[0].name == "armlib"
+}
+
+test "define templates with eval add sources" {
+    let text: str = "define add_obj\nLOCAL_SRC_FILES += $(1).o\nendef\nLOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := main.c\n$(eval $(call add_obj,extra))\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, unsupported) = eval(text)?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 2u64
+    assert srcs[0] == "main.c"
+    assert srcs[1] == "extra.o"
+}
+
+test "foreach expands per word" {
+    let text: str = "LOCAL_PATH := $(call my-dir)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(foreach f,a b,$(f).c)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, _) = eval(text)?
+    assert mods[0].list_prop("srcs").len() == 2u64
+    assert mods[0].list_prop("srcs")[0] == "a.c"
+    assert mods[0].list_prop("srcs")[1] == "b.c"
+}
+
+test "substitution references rewrite suffixes" {
+    let text: str = "LOCAL_PATH := $(call my-dir)\nSRCS := a.c b.c\nOBJS1 := $(SRCS:.c=.o)\nOBJS2 := $(SRCS:%.c=%.o)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(OBJS1) $(OBJS2)\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, _) = eval(text)?
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 4u64
+    assert srcs[0] == "a.o"
+    assert srcs[3] == "b.o"
+}
+
+test "computed variable names" {
+    let text: str = "LOCAL_PATH := $(call my-dir)\nX := FOO\nFOO := bar.c\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $($(X))\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, _) = eval(text)?
+    assert mods[0].list_prop("srcs")[0] == "bar.c"
+}
+
+test "assignment flavors: += appends, ?= only when undefined" {
+    let text: str = "LOCAL_PATH := $(call my-dir)\nFOO := a\nFOO += b\nBAR ?= first\nBAR ?= second\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := m\nLOCAL_SRC_FILES := $(FOO).c $(BAR).c\ninclude $(BUILD_EXECUTABLE)\n"
+    let (mods, _) = eval(text)?
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    // `$(FOO).c` expands to `a b.c` (FOO is "a b"); `$(BAR).c` to `first.c`.
+    assert srcs.len() == 3u64
+    assert srcs[0] == "a"
+    assert srcs[1] == "b.c"
+    assert srcs[2] == "first.c"
+}

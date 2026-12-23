@@ -1,0 +1,136 @@
+/// Command-line parsing. Flags mirror the `m`/`soong_ui` surface
+/// Slice replaces (`--out`, `--kati` modes, targets as module names).
+namespace slice
+
+pub struct Options {
+    pub top: str,
+    pub out_dir: str,
+    pub config_path: str,
+    pub product: str,
+    pub target_arch: str,
+    pub host_arch: str,
+    pub target_os: str,
+    pub host_os: str,
+    pub kati_mode: str,
+    pub run: bool,
+    pub all: bool,
+    pub force: bool,
+    pub verbose: bool,
+    pub lenient: bool,
+    pub sysroot: str,
+    pub jobs: u64,
+    pub targets: Vec<str>,
+}
+
+pub fn Options.empty() -> Options {
+    Options {
+        top: ".",
+        out_dir: "",
+        config_path: "",
+        product: "",
+        target_arch: "",
+        host_arch: "",
+        target_os: "",
+        host_os: "",
+        kati_mode: "auto",
+        run: false,
+        all: false,
+        force: false,
+        verbose: false,
+        lenient: false,
+        sysroot: "",
+        jobs: 0u64,
+        targets: [],
+    }
+}
+
+pub const HELP_TEXT: str = "slice - a fast Soong-compatible Android build generator\n\nusage: slice [options] [targets...]\n\nDiscovers Android.bp (and Android.mk) files under the top\ndirectory, resolves the module graph, and writes a Ninja\nmanifest to <out>/slice/build.ninja. With --run it then\ninvokes ninja. Targets are module names; with no targets\neverything is generated.\n\noptions:\n  --top DIR            tree root (default: .)\n  --out DIR            output root (default: out, or SLICE_OUT env)\n  --config FILE        JSON config (soong.variables subset)\n  --product NAME       product name (kati suffix, makevars)\n  --target-arch ARCH   default arm64\n  --host-arch ARCH     default x86_64\n  --target-os OS       default android\n  --host-os OS         default: this host\n  --kati auto|on|off   Android.mk fallback delegation (auto)\n  --run                run ninja after generating\n  --all                generate every module (default with no targets)\n  --force              regenerate even if the fingerprint matches\n  --lenient            skip unknown module deps with warnings (partial trees)\n  --sysroot DIR        Android sysroot (NDK) for device variants\n  -j, --jobs N         ninja parallelism (0 = ninja default)\n  -v, --verbose        extra diagnostics\n  --help               this text\n  --version            print slice version\n"
+
+pub fn parse_args(args: Vec<str>) -> Options fails { Fault } {
+    let opts: Options = Options.empty()
+    let i: u64 = 0
+    let after_dd: bool = false
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if after_dd {
+            opts.targets.push(arg.clone())
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
+        if arg == "--run" {
+            opts.run = true
+        } else if arg == "--all" {
+            opts.all = true
+        } else if arg == "--force" {
+            opts.force = true
+        } else if arg == "-v" || arg == "--verbose" {
+            opts.verbose = true
+        } else if arg == "--lenient" {
+            opts.lenient = true
+        } else if arg == "--sysroot" {
+            i += 1
+            opts.sysroot = need_value(args, i, "--sysroot")?
+        } else if arg.starts_with("--sysroot=") {
+            opts.sysroot = arg[10..arg.len()].clone()
+        } else if arg == "--top" {
+            i += 1
+            opts.top = need_value(args, i, "--top")?
+        } else if arg == "--out" {
+            i += 1
+            opts.out_dir = need_value(args, i, "--out")?
+        } else if arg == "--config" {
+            i += 1
+            opts.config_path = need_value(args, i, "--config")?
+        } else if arg == "--product" {
+            i += 1
+            opts.product = need_value(args, i, "--product")?
+        } else if arg == "--target-arch" || arg == "--arch" {
+            i += 1
+            opts.target_arch = need_value(args, i, "--target-arch")?
+        } else if arg == "--host-arch" {
+            i += 1
+            opts.host_arch = need_value(args, i, "--host-arch")?
+        } else if arg == "--target-os" {
+            i += 1
+            opts.target_os = need_value(args, i, "--target-os")?
+        } else if arg == "--host-os" {
+            i += 1
+            opts.host_os = need_value(args, i, "--host-os")?
+        } else if arg == "--kati" {
+            i += 1
+            opts.kati_mode = need_value(args, i, "--kati")?
+        } else if arg == "-j" || arg == "--jobs" {
+            i += 1
+            let txt: str = need_value(args, i, "--jobs")?
+            opts.jobs = parse_u64_or(txt, 0u64)
+        } else if arg.starts_with("--jobs=") {
+            opts.jobs = parse_u64_or(arg[7..arg.len()].clone(), 0u64)
+        } else if arg.starts_with("--out=") {
+            opts.out_dir = arg[6..arg.len()].clone()
+        } else if arg.starts_with("--top=") {
+            opts.top = arg[6..arg.len()].clone()
+        } else if arg.starts_with("--config=") {
+            opts.config_path = arg[9..arg.len()].clone()
+        } else if arg.starts_with("--product=") {
+            opts.product = arg[10..arg.len()].clone()
+        } else if arg.starts_with("-") && arg.len() > 1u64 {
+            fail Fault { msg: "unknown option `$arg` (try --help)" }
+        } else {
+            opts.targets.push(arg.clone())
+        }
+        i += 1
+    }
+    opts
+}
+
+priv fn need_value(args: Vec<str>, i: u64, flag: str) -> str fails { Fault } {
+    if i >= args.len() {
+        fail Fault { msg: "option $flag needs a value" }
+    }
+    args[i].clone()
+}

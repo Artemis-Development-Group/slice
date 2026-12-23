@@ -1,0 +1,13 @@
+/// `slice`: a fast, low-memory reimplementation of Android's Soong build
+/// system, written in Blood. It reads `Android.bp` (and, for backward
+/// compatibility, `Android.mk`) files and generates a Ninja build graph.
+///
+/// See `README.md` for usage and `docs/ARCHITECTURE.md` for the design.
+Package {
+    name: "slice"
+    src: "."
+    version: "0.1.0"
+    entry: "slice.main"
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock]
+    test_caps: [.Fs, .Env, .Stdio, .Process, .Clock]
+}

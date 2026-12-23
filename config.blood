@@ -1,0 +1,321 @@
+/// Build configuration: the slice of `soong.variables` + kati product
+/// variables that generation actually reads, plus Slice's own knobs.
+namespace slice
+
+@derive(std.Show)
+pub struct Variant {
+    pub os: str,
+    pub arch: str,
+}
+
+@derive(std.Show)
+pub struct Config {
+    pub top: str,
+    pub out_dir: str,
+    pub product: str,
+    pub target_os: str,
+    pub target_arch: str,
+    pub host_os: str,
+    pub host_arch: str,
+    pub device_arches: Vec<str>,
+    pub product_variables: Vec<Prop>,
+    pub cc: str,
+    pub cxx: str,
+    pub ar: str,
+    pub javac: str,
+    pub jar: str,
+    pub rustc: str,
+    pub python3: str,
+    pub ninja: str,
+    pub kati_mode: str,
+    pub android_sysroot: str,
+    pub android_cc: str,
+    pub android_cxx: str,
+    pub run: bool,
+    pub emit_all: bool,
+    pub verbose: bool,
+    pub lenient: bool,
+}
+
+/// `host_os`/`host_arch` come from the running machine; everything
+/// else defaults to a device `arm64` Android build.
+pub fn Config.defaults(top: str, host_os: str, host_arch: str) -> Config {
+    let arches: Vec<str> = []
+    arches.push("arm64")
+    Config {
+        top: top.clone(),
+        out_dir: "out",
+        product: "",
+        target_os: "android",
+        target_arch: "arm64",
+        host_os: host_os.clone(),
+        host_arch: host_arch.clone(),
+        device_arches: move arches,
+        product_variables: [],
+        cc: "clang",
+        cxx: "clang++",
+        ar: "llvm-ar",
+        javac: "javac",
+        jar: "jar",
+        rustc: "rustc",
+        python3: "python3",
+        ninja: "ninja",
+        kati_mode: "auto",
+        android_sysroot: "",
+        android_cc: "",
+        android_cxx: "",
+        run: false,
+        emit_all: false,
+        verbose: false,
+        lenient: false,
+    }
+}
+
+/// The (OS, arch) variants modules expand to: one per device arch,
+/// plus the host pair.
+pub fn Config.variants(c: Config) -> Vec<Variant> {
+    let out: Vec<Variant> = []
+    for a in c.device_arches {
+        if !variant_present(out, c.target_os, a) {
+            out.push(Variant { os: c.target_os.clone(), arch: a.clone() })
+        }
+    }
+    let primary: str = if c.device_arches.len() == 0 {
+        c.target_arch.clone()
+    } else {
+        c.device_arches[0].clone()
+    }
+    if !variant_present(out, c.target_os, primary) {
+        out.push(Variant { os: c.target_os.clone(), arch: primary })
+    }
+    if !variant_present(out, c.host_os, c.host_arch) {
+        out.push(Variant { os: c.host_os.clone(), arch: c.host_arch.clone() })
+    }
+    out
+}
+
+priv fn variant_present(vs: Vec<Variant>, os: str, arch: str) -> bool {
+    for v in vs {
+        if v.os == os && v.arch == arch {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Variant.is_host(v: Variant, c: Config) -> bool {
+    v.os == c.host_os && v.arch == c.host_arch
+}
+
+/// The Clang `--target=` triple for a variant. Extend as arches land;
+/// unknown pairs fall back to the arch name alone.
+pub fn Config.cc_target(c: Config, v: Variant) -> str from {} {
+    if v.os == "android" {
+        // API-level suffix selects the NDK sysroot crt* files.
+        if v.arch == "arm64" {
+            return "aarch64-linux-android34"
+        }
+        if v.arch == "arm" {
+            return "arm-linux-androideabi34"
+        }
+        if v.arch == "x86_64" {
+            return "x86_64-linux-android34"
+        }
+        if v.arch == "x86" {
+            return "i686-linux-android34"
+        }
+        if v.arch == "riscv64" {
+            return "riscv64-linux-android35"
+        }
+        return v.arch.clone()
+    }
+    if v.os == "linux" && v.arch == "aarch64" {
+        return "aarch64-linux-gnu"
+    }
+    if v.os == "linux" && v.arch == "arm64" {
+        return "aarch64-linux-gnu"
+    }
+    if v.os == "linux" && v.arch == "x86_64" {
+        return "x86_64-linux-gnu"
+    }
+    if v.os == "linux" && v.arch == "x86" {
+        return "i686-linux-gnu"
+    }
+    if v.os == "windows" {
+        if v.arch == "x86_64" {
+            return "x86_64-pc-windows-msvc"
+        }
+        return v.arch.clone()
+    }
+    if v.os == "darwin" || v.os == "macos" {
+        if v.arch == "arm64" {
+            return "arm64-apple-darwin"
+        }
+        return "x86_64-apple-darwin"
+    }
+    v.arch.clone()
+}
+
+/// The Eclipse-style product-variable test: `product_variables` keys
+/// are on when the config value is truthy (`true`, non-empty string,
+/// non-zero int). Unknown keys are off.
+pub fn Config.pvar_on(c: Config, key: str) -> bool {
+    for p in c.product_variables {
+        if p.name == key {
+            match p.value {
+                .Bool(b) => return b,
+                .Str(s) => return s.len() > 0,
+                .Int(n) => return n != 0,
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+/// The `soong_config.<namespace>.<variable>` product variable as
+/// text ("" when unset). This is where `soong_config_set` values from
+/// BoardConfig.mk land in Slice's config.
+pub fn Config.soong_value(c: Config, ns: str, var: str) -> str {
+    let key: str = "soong_config.$ns.$var"
+    for p in c.product_variables {
+        if p.name == key {
+            match p.value {
+                .Str(s) => return s.clone(),
+                .Bool(b) => return if b { "true" } else { "false" },
+                _ => return p.value.render(),
+            }
+        }
+    }
+    ""
+}
+
+pub fn Config.soong_on(c: Config, ns: str, var: str) -> bool {
+    let v: str = c.soong_value(ns.clone(), var.clone())
+    v.len() > 0 && v != "false"
+}
+
+/// Folds a parsed JSON config object into `c`. Unknown keys are
+/// ignored (forward compatibility with `soong.variables`).
+pub fn Config.apply_json(mut c: Config, v: Value) {
+    match v {
+        .Struct(fields) => {
+            for f in fields {
+                apply_one(mut c, f)
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn apply_one(mut c: Config, f: Prop) {
+    let key: str = f.name.clone()
+    if key == "product" {
+        c.product = f.value.str_or("")
+    } else if key == "out_dir" {
+        c.out_dir = f.value.str_or(c.out_dir)
+    } else if key == "target_arch" {
+        c.target_arch = f.value.str_or(c.target_arch)
+    } else if key == "target_os" {
+        c.target_os = f.value.str_or(c.target_os)
+    } else if key == "host_arch" {
+        c.host_arch = f.value.str_or(c.host_arch)
+    } else if key == "host_os" {
+        c.host_os = f.value.str_or(c.host_os)
+    } else if key == "cc" {
+        c.cc = f.value.str_or(c.cc)
+    } else if key == "cxx" {
+        c.cxx = f.value.str_or(c.cxx)
+    } else if key == "ar" {
+        c.ar = f.value.str_or(c.ar)
+    } else if key == "javac" {
+        c.javac = f.value.str_or(c.javac)
+    } else if key == "jar" {
+        c.jar = f.value.str_or(c.jar)
+    } else if key == "rustc" {
+        c.rustc = f.value.str_or(c.rustc)
+    } else if key == "python3" {
+        c.python3 = f.value.str_or(c.python3)
+    } else if key == "ninja" {
+        c.ninja = f.value.str_or(c.ninja)
+    } else if key == "android_sysroot" {
+        c.android_sysroot = f.value.str_or(c.android_sysroot)
+    } else if key == "android_cc" {
+        c.android_cc = f.value.str_or(c.android_cc)
+    } else if key == "android_cxx" {
+        c.android_cxx = f.value.str_or(c.android_cxx)
+    } else if key == "device_arches" {
+        let arches: Vec<str> = f.value.strings()
+        if arches.len() > 0 {
+            c.device_arches = move arches
+        }
+    } else if key == "product_variables" {
+        match f.value {
+            .Struct(pvs) => {
+                c.product_variables = pvs.clone()
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Stable text form used for the generation fingerprint.
+pub fn Config.canonical(c: Config) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(c.top)
+    b.push_str("\n")
+    b.push_str(c.out_dir)
+    b.push_str("\n")
+    b.push_str(c.product)
+    b.push_str("\n")
+    b.push_str(c.target_os)
+    b.push_str("\n")
+    b.push_str(c.target_arch)
+    b.push_str("\n")
+    b.push_str(c.host_os)
+    b.push_str("\n")
+    b.push_str(c.host_arch)
+    b.push_str("\n")
+    b.push_str(join_strs(c.device_arches.clone(), ","))
+    b.push_str("\n")
+    for p in c.product_variables {
+        b.push_str(p.name)
+        b.push_str("=")
+        b.push_str(p.value.render())
+        b.push_str("\n")
+    }
+    b.push_str(c.cc)
+    b.push_str("\n")
+    b.push_str(c.cxx)
+    b.push_str("\n")
+    b.push_str(c.ar)
+    b.push_str("\n")
+    b.push_str(c.javac)
+    b.push_str("\n")
+    b.push_str(c.jar)
+    b.push_str("\n")
+    b.push_str(c.rustc)
+    b.push_str("\n")
+    b.push_str(c.python3)
+    b.push_str("\n")
+    b.push_str(c.kati_mode)
+    b.push_str("\n")
+    if c.lenient {
+        b.push_str("lenient")
+    }
+    b.push_str("\n")
+    b.push_str(c.android_sysroot)
+    b.push_str("\n")
+    b.push_str(c.android_cc)
+    b.push_str("\n")
+    b.push_str(c.android_cxx)
+    bytes_to_str(b)
+}
+
+pub fn Config.out_path(c: Config, rel: str) -> str from {} {
+    std.path.join(c.out_dir, rel)
+}
+
+pub fn Config.slice_dir(c: Config) -> str from {} {
+    std.path.join(c.out_dir, "slice")
+}

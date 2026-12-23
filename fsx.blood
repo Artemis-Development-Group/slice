@@ -1,0 +1,120 @@
+/// Fault-converting wrappers over `std.sys.Fs`: everything outside
+/// this file deals only with `Fault`.
+namespace slice
+
+pub fn read_text_f(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail Fault { msg: "cannot read $path" },
+    }
+}
+
+pub fn read_bytes_f(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => fail Fault { msg: "cannot read $path" },
+    }
+}
+
+pub fn write_text_f(path: str, text: str) needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        _ => fail Fault { msg: "cannot write $path" },
+    }
+}
+
+pub fn write_bytes_f(path: str, data: [u8]) needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.Fs.write(path, vec_of_bytes(data))?
+    } catch {
+        _ => fail Fault { msg: "cannot write $path" },
+    }
+}
+
+priv fn vec_of_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+pub fn exists_f(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn list_f(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.Fs.list(path)?
+    } catch {
+        _ => fail Fault { msg: "cannot list directory $path" },
+    }
+}
+
+pub fn rename_f(from: str, to: str) needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.Fs.rename(from, to)?
+    } catch {
+        _ => fail Fault { msg: "cannot rename $from to $to" },
+    }
+}
+
+pub fn make_dir_all_f(path: str) needs { std.sys.Fs } fails { Fault } {
+    if path.len() == 0 || path == "." {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        _ => fail Fault { msg: "cannot create directory $path" },
+    }
+}
+
+/// Joins `dir` and `rel` for filesystem paths (absolute `rel`, or a
+/// `rel` already rooted at `dir`, wins).
+pub fn join_fs(dir: str, rel: str) -> str from {} {
+    if rel.starts_with("/") {
+        return rel.clone()
+    }
+    if dir.len() == 0 || dir == "." {
+        return normalize_path(rel)
+    }
+    if rel == dir || rel.starts_with("$dir/") {
+        return normalize_path(rel)
+    }
+    normalize_path(std.path.join(dir, rel))
+}
+
+pub fn normalize_path(p: str) -> str {
+    std.path.normalize(p)
+}
+
+/// The directory part of a path (`""` when there is none).
+pub fn dir_part(path: str) -> str from {} {
+    let last: i64 = -1i64
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            last = i.to_i64()
+        }
+        i += 1
+    }
+    if last < 0i64 {
+        return ""
+    }
+    if last == 0i64 {
+        return "/"
+    }
+    path[0..last.to_u64()].clone()
+}
+
+pub fn base_part(path: str) -> str {
+    notdir_of(path)
+}

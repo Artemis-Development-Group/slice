@@ -1,0 +1,57 @@
+/// Tests for the Blueprint parser.
+namespace slice
+
+priv fn bp(text: str) -> Vec<Module> fails { Fault } {
+    parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+}
+
+test "parses a cc_library with lists and nested structs" {
+    let mods: Vec<Module> = bp("cc_library {\n    name: \"libfoo\",\n    srcs: [\"foo.c\", \"bar.cpp\"],\n    shared_libs: [\"liblog\"],\n    arch: { arm64: { srcs: [\"arm64.c\"] } },\n}\n")?
+    assert mods.len() == 1u64
+    assert mods[0].kind == "cc_library"
+    assert mods[0].name == "libfoo"
+    assert mods[0].dir == "pkg"
+    assert mods[0].list_prop("srcs").len() == 2u64
+    assert mods[0].struct_prop("arch").len() == 1u64
+}
+
+test "parses top-level variables and += appends" {
+    let text: str = "common_srcs = [\"a.c\"],\ncommon_srcs += [\"b.c\"],\ncc_binary {\n    name: \"tool\",\n    srcs: common_srcs,\n}\n"
+    let mods: Vec<Module> = bp(text)?
+    assert mods.len() == 1u64
+    assert mods[0].list_prop("srcs").len() == 2u64
+    assert mods[0].list_prop("srcs")[1] == "b.c"
+}
+
+test "parses comments, booleans, ints and select()" {
+    let text: str = "// line comment\n/* block */\ncc_library {\n    name: \"libbar\", // trailing\n    host_supported: true,\n    shard_size: 4,\n    cflags: select(arch(), { arm64: [\"-DARM64\"], default: [] }),\n}\n"
+    let mods: Vec<Module> = bp(text)?
+    assert mods[0].bool_prop("host_supported", false)
+    assert mods[0].str_prop("cflags", "").len() == 0u64
+    let cflags: Value = prop_value(mods[0], "cflags")
+    assert cflags is .Struct(_)
+}
+
+test "flags a module without a name" {
+    let err: bool = try {
+        let _mods: Vec<Module> = bp("cc_library { srcs: [\"x.c\"] }\n")?
+        false
+    } catch {
+        Fault { .. } => true,
+    }
+    assert err
+}
+
+test "additive expressions concatenate lists" {
+    let text: str = "base = [\"a\"],\ncc_library {\n    name: \"libx\",\n    srcs: base + [\"b.c\"],\n    cflags: [\"-DONE\"] + [\"-DTWO\"],\n}\n"
+    let mods: Vec<Module> = bp(text)?
+    assert mods[0].list_prop("srcs").len() == 2u64
+    assert mods[0].list_prop("srcs")[1] == "b.c"
+    assert mods[0].list_prop("cflags").len() == 2u64
+}
+
+test "package modules take their name from the directory" {
+    let mods: Vec<Module> = bp("package { default_visibility: [\"//visibility:public\"] }\n")?
+    assert mods.len() == 1u64
+    assert mods[0].name == "pkg"
+}

@@ -1,0 +1,519 @@
+/// Entrypoint and driver: config → discovery → fingerprint gate →
+/// parse (cached) → resolve → emit → [ninja]. Mirrors `soong_ui` +
+/// `soong_build` collapsed into one binary, with content-hash
+/// generation skipping instead of Soong's bootstrap/depfile dance.
+namespace slice
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = os_args()
+        if args.contains("--help") || args.contains("-h") {
+            let _written: bool = try {
+                std.sys.Stdio.write_out_or_broken_pipe(HELP_TEXT)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return 0u8
+        }
+        if args.contains("--version") {
+            let _written2: bool = try {
+                std.sys.Stdio.write_out_or_broken_pipe("slice $SLICE_VERSION_TEXT\n")?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return 0u8
+        }
+        match run_cli(args) {
+            .Ok(code) => code,
+            .Err(Fault { msg }) => {
+                std.sys.Stdio.eprintln("slice: $msg")
+                1u8
+            },
+        }
+    }
+}
+
+priv fn os_args() -> Vec<str> needs { std.sys.Env } {
+    let raw: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    let out: Vec<str> = []
+    for b in raw {
+        out.push(std.text.from_utf8_lossy(b.view_of()))
+    }
+    out
+}
+
+priv fn host_os_name() -> str {
+    match std.os.target() {
+        .Windows => "windows",
+        .MacOs => "macos",
+        _ => "linux",
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> Result<u8, Fault> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    try {
+        .Ok(run_cli_inner(args)?)
+    } catch {
+        Fault { msg } => .Err(Fault { msg: msg.clone() }),
+    }
+}
+
+priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Fault } {
+    let opts: Options = parse_args(args)?
+    let mut_host_os: str = if opts.host_os.len() > 0 {
+        opts.host_os.clone()
+    } else {
+        host_os_name()
+    }
+    let mut_host_arch: str = if opts.host_arch.len() > 0 {
+        opts.host_arch.clone()
+    } else {
+        "x86_64"
+    }
+    let c: Config = Config.defaults(opts.top.clone(), mut_host_os.clone(), mut_host_arch.clone())
+    if opts.config_path.len() > 0 {
+        let cfg_bytes: Vec<u8> = read_bytes_f(opts.config_path.clone())?
+        let cfg_val: Value = parse_json(cfg_bytes, opts.config_path.clone())?
+        c.apply_json(cfg_val)
+    }
+    apply_opts(mut c, opts)
+    apply_env(mut c)
+
+    let slice_dir: str = c.slice_dir()
+    make_dir_all_f(slice_dir.clone())?
+    let cache_dir: str = std.path.join(slice_dir.clone(), "cache")
+    make_dir_all_f(cache_dir.clone())?
+
+    let (bp_files, mk_files) = discover(c.clone())?
+    let glob_hash: u64 = glob_fingerprint(c.clone(), bp_files.clone())?
+    let fp_extra: str = if opts.all || opts.targets.len() == 0 {
+        "all"
+    } else {
+        join_strs(opts.targets.clone(), ",")
+    }
+    let fp: str = fingerprint_text(c.clone(), bp_files.clone(), mk_files.clone(), glob_hash, fp_extra)
+    let ninja_path: str = std.path.join(slice_dir.clone(), "build.ninja")
+    let fp_path: str = std.path.join(slice_dir.clone(), "fingerprint.txt")
+    let stored: str = if exists_f(fp_path.clone()) {
+        read_text_f(fp_path.clone())?
+    } else {
+        ""
+    }
+    if !opts.force && stored == fp && exists_f(ninja_path.clone()) {
+        std.sys.Stdio.eprintln("slice: up to date (no generation work)")
+        if opts.run {
+            return run_ninja(c.clone(), opts)?
+        }
+        return 0u8
+    }
+
+    let modules: Vec<Module> = load_modules(c.clone(), bp_files.clone(), mk_files.clone(), cache_dir.clone())?
+    let emit_all: bool = opts.all || opts.targets.len() == 0
+    let graph: Graph = build_graph(modules, c.clone(), opts.targets.clone(), emit_all)?
+    for wmsg in graph.warnings.clone() {
+        std.sys.Stdio.eprintln("slice: warning: $wmsg")
+    }
+
+    let tmp_path: str = std.path.join(slice_dir.clone(), "build.ninja.tmp")
+    let stat: EmitStat = emit_graph(graph.clone(), c.clone(), tmp_path.clone(), opts.targets.clone())?
+    rename_f(tmp_path.clone(), ninja_path.clone())?
+    write_text_f(fp_path.clone(), fp.clone())?
+
+    let stubs: u64 = emit_mk_stubs(graph.clone(), c.clone(), join_fs(slice_dir.clone(), stub_name(c.clone())))?
+    emit_make_vars(c.clone(), join_fs(slice_dir.clone(), makevars_name(c.clone())))?
+    let minfo: u64 = emit_module_info(graph.clone(), c.clone(), std.path.join(slice_dir.clone(), "module-info.json"))?
+
+    if stat.dup_skipped > 0u64 {
+        std.sys.Stdio.eprintln("slice: ${stat.dup_skipped} module(s) skipped: duplicate output paths")
+    }
+    if stat.unknown > 0u64 {
+        std.sys.Stdio.eprintln("slice: ${stat.unknown} module(s) use types Slice does not fully implement yet (emitted as phony stubs; see docs/ROADMAP.md)")
+    }
+    std.sys.Stdio.eprintln("slice: wrote $ninja_path (${stat.edges} edges, $stubs make-stub modules, $minfo module-info entries)")
+    if opts.run {
+        return run_ninja(c.clone(), opts)?
+    }
+    0u8
+}
+
+priv fn apply_opts(mut c: Config, opts: Options) {
+    if opts.out_dir.len() > 0 {
+        c.out_dir = opts.out_dir.clone()
+    }
+    if opts.product.len() > 0 {
+        c.product = opts.product.clone()
+    }
+    if opts.target_arch.len() > 0 {
+        c.target_arch = opts.target_arch.clone()
+        c.device_arches = [opts.target_arch.clone()]
+    }
+    if opts.target_os.len() > 0 {
+        c.target_os = opts.target_os.clone()
+    }
+    if opts.host_arch.len() > 0 {
+        c.host_arch = opts.host_arch.clone()
+    }
+    if opts.host_os.len() > 0 {
+        c.host_os = opts.host_os.clone()
+    }
+    c.kati_mode = opts.kati_mode.clone()
+    c.run = opts.run
+    c.verbose = opts.verbose
+    c.lenient = opts.lenient
+    if opts.sysroot.len() > 0 {
+        c.android_sysroot = opts.sysroot.clone()
+    }
+    ()
+}
+
+priv fn apply_env(mut c: Config) needs { std.sys.Env } {
+    match std.sys.Env.var("SLICE_ANDROID_SYSROOT") {
+        .Some(v) => {
+            if c.android_sysroot.len() == 0 && v.len() > 0 {
+                c.android_sysroot = v
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("SLICE_OUT") {
+        .Some(v) => {
+            if c.out_dir == "out" && v.len() > 0 {
+                c.out_dir = v
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("TARGET_PRODUCT") {
+        .Some(v) => {
+            if c.product.len() == 0 {
+                c.product = v
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("TARGET_ARCH") {
+        .Some(v) => {
+            if c.target_arch == "arm64" && v.len() > 0 {
+                c.target_arch = v.clone()
+                c.device_arches = [v]
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn kati_found() -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which("ckati", std.sys.WhichMode.AllowScripts) is .Some(_) || std.sys.which("kati", std.sys.WhichMode.AllowScripts) is .Some(_)
+}
+
+priv fn stub_name(c: Config) -> str {
+    if c.product.len() > 0 {
+        "Android-${c.product}.mk"
+    } else {
+        "Android.mk"
+    }
+}
+
+priv fn makevars_name(c: Config) -> str {
+    if c.product.len() > 0 {
+        "make_vars-${c.product}.mk"
+    } else {
+        "make_vars.mk"
+    }
+}
+
+priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>) needs { std.sys.Fs } fails { Fault } {
+    let bp: Vec<FileHash> = []
+    let mk: Vec<FileHash> = []
+    let out_abs: str = c.out_dir.clone()
+    let top: str = if c.top.len() == 0 {
+        "."
+    } else {
+        c.top.clone()
+    }
+    walk_dir(top.clone(), out_abs, mut bp, mut mk)?
+    sort_file_hashes(mut bp)
+    sort_file_hashes(mut mk)
+    (bp, mk)
+}
+
+priv fn sort_file_hashes(mut v: Vec<FileHash>) {
+    let i: u64 = 1
+    while i < v.len() {
+        let key: FileHash = v[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && v[j.to_u64()].path > key.path {
+            let prev: FileHash = v[j.to_u64()].clone()
+            filehash_replace_at(mut v, (j + 1i64).to_u64(), prev)
+            j -= 1i64
+        }
+        filehash_replace_at(mut v, (j + 1i64).to_u64(), key)
+        i += 1
+    }
+}
+
+priv fn walk_dir(dir: str, out_name: str, mut bp: Vec<FileHash>, mut mk: Vec<FileHash>) needs { std.sys.Fs } fails { Fault } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        list_f(dir.clone())?
+    } catch {
+        Fault { .. } => return,
+    }
+    for e in entries {
+        let name: str = e.name.clone()
+        if name == ".git" || name == ".repo" {
+            continue
+        }
+        let p: str = join_fs(dir, name)
+        match e.kind {
+            .Dir => {
+                if name == out_name || p == out_name || name == "out" {
+                    continue
+                }
+                if exists_f(join_fs(p.clone(), "slice/fingerprint.txt")) {
+                    continue
+                }
+                walk_dir(p, out_name, mut bp, mut mk)?
+            },
+            .File => {
+                if name.ends_with(".bp") {
+                    let data: Vec<u8> = read_bytes_f(p.clone())?
+                    bp.push(FileHash { path: p.clone(), hash: hash_bytes(data.clone()), size: data.len() })
+                } else if name == "Android.mk" {
+                    let data2: Vec<u8> = read_bytes_f(p.clone())?
+                    mk.push(FileHash { path: p.clone(), hash: hash_bytes(data2.clone()), size: data2.len() })
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Hashes the sorted list of every file path under the top: any
+/// added/removed file that a `srcs` glob could match changes the
+/// fingerprint. One walk total (the previous per-directory walks
+/// were quadratic on large trees).
+priv fn glob_fingerprint(c: Config, bp_files: Vec<FileHash>) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let h: u64 = 0xCBF29CE484222325u64
+    let top: str = if c.top.len() == 0 {
+        "."
+    } else {
+        c.top.clone()
+    }
+    let files: Vec<str> = []
+    collect_all_files(top.clone(), c.out_dir.clone(), mut files)?
+    sort_strs(mut files)
+    for fp in files {
+        h = hash_update(h, fp.clone())
+        h = hash_update(h, "\n")
+    }
+    hash_finalize(h)
+}
+
+priv fn collect_all_files(dir: str, out_name: str, mut acc: Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        list_f(dir.clone())?
+    } catch {
+        Fault { .. } => return,
+    }
+    for e in entries {
+        let name: str = e.name.clone()
+        if name == ".git" || name == ".repo" {
+            continue
+        }
+        let p: str = join_fs(dir, name)
+        match e.kind {
+            .Dir => {
+                if name == out_name || p == out_name || name == "out" {
+                    continue
+                }
+                collect_all_files(p, out_name, mut acc)?
+            },
+            .File => {
+                acc.push(p.clone())
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn sort_strs(mut v: Vec<str>) {
+    let i: u64 = 1
+    while i < v.len() {
+        let key: str = v[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && v[j.to_u64()] > key {
+            let prev: str = v[j.to_u64()].clone()
+            let _done: bool = try {
+                let _old: str = std.Vec.replace(mut v, (j + 1i64).to_u64(), prev.clone())?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            j -= 1i64
+        }
+        let _done2: bool = try {
+            let _old2: str = std.Vec.replace(mut v, (j + 1i64).to_u64(), key.clone())?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+        i += 1
+    }
+}
+
+priv fn load_modules(c: Config, bp_files: Vec<FileHash>, mk_files: Vec<FileHash>, cache_dir: str) -> Vec<Module> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Fault } {
+    let modules: Vec<Module> = []
+    for f in bp_files.clone() {
+        let dir: str = module_dir(f.path.clone())
+        let cache_path: str = std.path.join(cache_dir, "${hex_u64(f.hash)}.bp")
+        let cached: str = if exists_f(cache_path.clone()) {
+            read_text_f(cache_path.clone())?
+        } else {
+            ""
+        }
+        let mods: Vec<Module> = parse_modules_cache(cached.clone(), f.hash, dir.clone())
+        if mods.len() == 0 {
+            let data: Vec<u8> = read_bytes_f(f.path.clone())?
+            mods = parse_bp(data, f.path.clone(), dir.clone())?
+            let rendered: str = render_modules_cache(mods.clone(), f.hash)
+            let _wrote: bool = try {
+                write_text_f(cache_path.clone(), rendered)?
+                true
+            } catch {
+                Fault { msg } => {
+                    if c.verbose {
+                        std.sys.Stdio.eprintln("slice: parse cache write failed: $msg")
+                    }
+                    false
+                },
+            }
+        }
+        for m in move mods {
+            modules.push(m)
+        }
+    }
+    let unsupported_all: Vec<str> = []
+    for f in mk_files.clone() {
+        let dir2: str = module_dir(f.path.clone())
+        let text: str = read_text_f(f.path.clone())?
+        let state: MkState = MkState.new(c)
+        let outcome: Result<(Vec<Module>, Vec<str>), Fault> = try {
+            .Ok(eval_mk(mut state, text.clone(), f.path.clone(), dir2.clone(), true)?)
+        } catch {
+            Fault { msg } => .Err(Fault { msg: msg.clone() }),
+        }
+        match outcome {
+            .Ok((mods2, unsupported)) => {
+                for u in unsupported.clone() {
+                    unsupported_all.push(u.clone())
+                }
+                for m2 in move mods2 {
+                    modules.push(m2)
+                }
+            },
+            .Err(ferr) => {
+                if c.lenient {
+                    std.sys.Stdio.eprintln("slice: warning: skipping ${f.path}: ${ferr.msg}")
+                } else {
+                    fail ferr
+                }
+            },
+        }
+    }
+    if unsupported_all.len() > 0 {
+        if c.lenient {
+            for u in unsupported_all.clone() {
+                std.sys.Stdio.eprintln("slice: warning: $u (skipped in lenient mode)")
+            }
+        } else if c.kati_mode != "off" && kati_found() {
+            std.sys.Stdio.eprintln("slice: ${unsupported_lines(unsupported_all.clone())} Android.mk construct(s) outside the native subset; delegating to Kati")
+            run_kati(c.clone())?
+        } else {
+            let first: str = unsupported_all[0].clone()
+            fail Fault { msg: "$first (install kati, or use --kati on, for full Android.mk support)" }
+        }
+    }
+    modules
+}
+
+priv fn unsupported_lines(items: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u64(items.len())
+    bytes_to_str(b)
+}
+
+priv fn module_dir(path: str) -> str {
+    let d: str = dir_part(path)
+    if d.len() == 0 {
+        "."
+    } else {
+        d
+    }
+}
+
+priv fn run_kati(c: Config) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let prog: str = match std.sys.which("ckati", std.sys.WhichMode.AllowScripts) {
+        .Some(p) => p,
+        .None => match std.sys.which("kati", std.sys.WhichMode.AllowScripts) {
+            .Some(p) => p,
+            .None => fail Fault { msg: "kati not found on PATH" },
+        },
+    }
+    let out_dir: str = c.out_dir.clone()
+    let suffix: str = if c.product.len() > 0 {
+        "-${c.product}"
+    } else {
+        ""
+    }
+    let cmd: std.sys.Command = std.sys.command(prog.clone())
+    std.sys.arg(mut cmd, "--ninja")
+    std.sys.arg(mut cmd, "--ninja_dir=$out_dir")
+    std.sys.arg(mut cmd, "--ninja_suffix=$suffix")
+    std.sys.arg(mut cmd, "--regen")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "Android.mk")
+    cmd.stdout = std.sys.Stream.Inherit
+    std.sys.in_dir(mut cmd, c.top.clone())
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        _ => fail Fault { msg: "failed to run kati" },
+    }
+    match output.status {
+        .Code { code } => {
+            if code == 0u8 {
+                0u8
+            } else {
+                fail Fault { msg: "kati exited with status $code" }
+            }
+        },
+        _ => fail Fault { msg: "kati did not exit normally" },
+    }
+}
+
+priv fn run_ninja(c: Config, opts: Options) -> u8 needs { std.sys.Process } fails { Fault } {
+    let ninja_path: str = std.path.join(c.slice_dir(), "build.ninja")
+    let cmd: std.sys.Command = std.sys.command(c.ninja.clone())
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, ninja_path.clone())
+    if opts.jobs > 0u64 {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("-j")
+        jb.push_u64(opts.jobs)
+        std.sys.arg(mut cmd, bytes_to_str(jb))
+    }
+    for t in opts.targets.clone() {
+        std.sys.arg(mut cmd, t.clone())
+    }
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        _ => fail Fault { msg: "failed to run ninja (install ninja or drop --run)" },
+    }
+    match output.status {
+        .Code { code } => code,
+        _ => 1u8,
+    }
+}

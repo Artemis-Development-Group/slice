@@ -1,0 +1,1136 @@
+/// Resolution: defaults merging, conditional properties, variant
+/// expansion, dependency resolution and topological ordering. This is
+/// Soong's mutator pipeline collapsed into pure functions over the
+/// flat module list.
+namespace slice
+
+/// A `soong_config_module_type` declaration: the generated module
+/// type name maps to a config namespace and its variable kinds.
+@derive(std.Show)
+pub struct ConfigType {
+    pub ns: str,
+    pub string_vars: Vec<str>,
+    pub bool_vars: Vec<str>,
+    pub list_vars: Vec<str>,
+    pub value_vars: Vec<str>,
+}
+
+@derive(std.Show)
+pub struct Instance {
+    pub module: Module,
+    pub variant: Variant,
+    pub base: str,
+}
+
+pub struct Graph {
+    pub instances: Vec<Instance>,
+    pub deps: Vec<Vec<u64>>,
+    pub order: Vec<u64>,
+    pub keep: Vec<bool>,
+    pub extern_libs: Vec<str>,
+    pub warnings: Vec<str>,
+    pub rank: Vec<u64>,
+}
+
+pub fn is_defaults_kind(kind: str) -> bool {
+    kind.ends_with("_defaults")
+}
+
+pub fn is_cc_kind(kind: str) -> bool {
+    kind.starts_with("cc_")
+}
+
+/// The well-known system libraries that need no module in the tree.
+pub fn is_system_lib(name: str) -> bool {
+    match name {
+        "libc" => true,
+        "libm" => true,
+        "libdl" => true,
+        "libpthread" => true,
+        "liblog" => true,
+        "libstdc++" => true,
+        "libc.so" => true,
+        "libm.so" => true,
+        "libdl.so" => true,
+        "libpthread.so" => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Defaults + conditional merging
+
+/// Merges `lower` under `base`: `base` wins scalars, lists keep
+/// lower-then-base order (Soong prepends each defaults layer, so
+/// defaults flags precede the module's own), structs merge by key.
+pub fn merge_under_value(base: Value, lower: Value) -> Value {
+    match base {
+        .List(items) => {
+            match lower {
+                .List(low_items) => {
+                    let out: Vec<Value> = []
+                    for it in low_items {
+                        out.push(it.clone())
+                    }
+                    for it in items {
+                        out.push(it.clone())
+                    }
+                    return .List(out)
+                },
+                _ => return base.clone(),
+            }
+        },
+        .Struct(fields) => {
+            match lower {
+                .Struct(low_fields) => {
+                    let out: Vec<Prop> = []
+                    for f in fields {
+                        out.push(Prop { name: f.name.clone(), value: f.value.clone() })
+                    }
+                    for lf in low_fields {
+                        let merged: bool = false
+                        let i: u64 = 0
+                        while i < out.len() {
+                            if out[i].name == lf.name {
+                                let combined: Value = merge_under_value(out[i].value.clone(), lf.value.clone())
+                                out[i].value = combined
+                                merged = true
+                                break
+                            }
+                            i += 1
+                        }
+                        if !merged {
+                            out.push(Prop { name: lf.name.clone(), value: lf.value.clone() })
+                        }
+                    }
+                    return .Struct(out)
+                },
+                _ => return base.clone(),
+            }
+        },
+        _ => return base.clone(),
+    }
+}
+
+/// Merges `over` onto `base`: `over` wins scalars, lists keep
+/// base-then-over order, structs merge key by key.
+pub fn merge_over_value(base: Value, over: Value) -> Value {
+    match base {
+        .List(items) => {
+            match over {
+                .List(over_items) => {
+                    let out: Vec<Value> = []
+                    for it in items {
+                        out.push(it.clone())
+                    }
+                    for it in over_items {
+                        out.push(it.clone())
+                    }
+                    return .List(out)
+                },
+                _ => return over.clone(),
+            }
+        },
+        .Struct(fields) => {
+            match over {
+                .Struct(over_fields) => {
+                    let out: Vec<Prop> = []
+                    for f in fields {
+                        out.push(Prop { name: f.name.clone(), value: f.value.clone() })
+                    }
+                    for of in over_fields {
+                        let merged: bool = false
+                        let i: u64 = 0
+                        while i < out.len() {
+                            if out[i].name == of.name {
+                                let combined: Value = merge_over_value(out[i].value.clone(), of.value.clone())
+                                out[i].value = combined
+                                merged = true
+                                break
+                            }
+                            i += 1
+                        }
+                        if !merged {
+                            out.push(Prop { name: of.name.clone(), value: of.value.clone() })
+                        }
+                    }
+                    return .Struct(out)
+                },
+                _ => return over.clone(),
+            }
+        },
+        _ => return over.clone(),
+    }
+}
+
+priv fn merge_props(mut m: Module, props: Vec<Prop>, over: bool) {
+    for p in props {
+        if p.name == "name" {
+            continue
+        }
+        let have: bool = m.has_prop(p.name)
+        if have {
+            let cur: Value = prop_value(m, p.name)
+            let combined: Value = if over {
+                merge_over_value(cur, p.value.clone())
+            } else {
+                merge_under_value(cur, p.value.clone())
+            }
+            m.set_prop(p.name.clone(), combined)
+        } else {
+            m.props.push(Prop { name: p.name.clone(), value: p.value.clone() })
+        }
+    }
+}
+
+pub fn prop_value(m: Module, key: str) -> Value from {} {
+    for p in m.props {
+        if p.name == key {
+            return p.value.clone()
+        }
+    }
+    .Str("")
+}
+
+priv fn is_cond_key(key: str) -> bool {
+    key == "arch" || key == "target" || key == "os" || key == "product_variables"
+}
+
+/// Applies one conditional struct (`arch`/`target`/`os`/
+/// `product_variables`) for `variant`, recursing into nested
+/// conditionals. Matching conditional values win over base values.
+priv fn apply_conditional(mut m: Module, key: str, fields: Vec<Prop>, v: Variant, c: Config) {
+    if key == "arch" {
+        for f in fields {
+            if f.name == v.arch || f.name == "common" {
+                if f.value is .Struct(sub) {
+                    merge_cond_fields(mut m, sub.clone(), v, c)
+                }
+            }
+        }
+        return
+    }
+    if key == "os" {
+        for f in fields {
+            if f.name == v.os || f.name == "common" {
+                if f.value is .Struct(sub) {
+                    merge_cond_fields(mut m, sub.clone(), v, c)
+                }
+            }
+        }
+        return
+    }
+    if key == "target" {
+        let host_branch: bool = v.os == c.host_os
+        for f in fields {
+            let hit: bool = target_key_matches(f.name.clone(), v, c, host_branch)
+            if hit {
+                if f.value is .Struct(sub) {
+                    merge_cond_fields(mut m, sub.clone(), v, c)
+                }
+            }
+        }
+        return
+    }
+    if key == "product_variables" {
+        for f in fields {
+            if c.pvar_on(f.name) {
+                if f.value is .Struct(sub) {
+                    merge_cond_fields(mut m, sub.clone(), v, c)
+                }
+            }
+        }
+    }
+}
+
+priv fn merge_cond_fields(mut m: Module, fields: Vec<Prop>, v: Variant, c: Config) {
+    for f in fields {
+        if is_cond_key(f.name) {
+            if f.value is .Struct(sub) {
+                apply_conditional(mut m, f.name.clone(), sub.clone(), v, c)
+            }
+        } else if f.name != "name" {
+            let props: Vec<Prop> = [Prop { name: f.name.clone(), value: f.value.clone() }]
+            merge_props(mut m, props, true)
+        }
+    }
+}
+
+/// Soong `target.*` squashing, simplified: host variants match
+/// `host`, the host OS name, `host_<os>`, `<os>_<arch>`, libc flavor
+/// and `not_windows`; device variants match the OS name, `android`
+/// (for Android), `<os>_<arch>`, `android64`/`android32`.
+priv fn target_key_matches(name: str, v: Variant, c: Config, host_branch: bool) -> bool {
+    if name == v.os || name == "common" || name == "not_windows" && v.os != "windows" {
+        return true
+    }
+    if name == "${v.os}_${v.arch}" {
+        return true
+    }
+    if host_branch {
+        if name == "host" || name == "host_${v.os}" {
+            return true
+        }
+        if v.os == "linux" && (name == "linux" || name == "linux_glibc" || name == "linux_musl" || name == "glibc" || name == "musl") {
+            return true
+        }
+        if v.os == "darwin" || v.os == "macos" {
+            if name == "darwin" || name == "macos" {
+                return true
+            }
+        }
+        return false
+    }
+    if v.os == "android" && name == "android" {
+        return true
+    }
+    let is64: bool = v.arch == "arm64" || v.arch == "x86_64" || v.arch == "riscv64"
+    if name == "android64" && is64 {
+        return true
+    }
+    if name == "android32" && !is64 {
+        return true
+    }
+    false
+}
+
+priv fn apply_conditionals(mut m: Module, v: Variant, c: Config, registry: Map<str, ConfigType>) {
+    let keys: Vec<str> = ["target", "os", "arch", "product_variables"]
+    for key in keys {
+        let fields: Vec<Prop> = m.struct_prop(key)
+        if fields.len() > 0 {
+            apply_conditional(mut m, key.clone(), fields, v, c)
+        }
+        m.drop_prop(key.clone())
+    }
+    apply_soong_config(mut m, v, registry, c)
+    eval_selects(mut m, v, c)
+}
+
+/// Applies `soong_config_variables` for modules whose kind was
+/// generated by a `soong_config_module_type` in this tree.
+priv fn apply_soong_config(mut m: Module, v: Variant, registry: Map<str, ConfigType>, c: Config) {
+    let ct_opt: Option<ConfigType> = registry.get_cloned(m.kind.clone())
+    match ct_opt {
+        .Some(ct) => {
+            let fields: Vec<Prop> = m.struct_prop("soong_config_variables")
+            for f in fields {
+                apply_soong_var(mut m, v, ct, f, c)
+            }
+        },
+        .None => (),
+    }
+    m.drop_prop("soong_config_variables")
+}
+
+priv fn merge_soong_fields(mut m: Module, fields: Vec<Prop>, v: Variant, c: Config) {
+    for sf in fields {
+        if is_cond_key(sf.name.clone()) {
+            if sf.value is .Struct(sub) {
+                apply_conditional(mut m, sf.name.clone(), sub.clone(), v, c)
+            }
+        } else if sf.name != "conditions_default" && sf.name != "name" {
+            let props: Vec<Prop> = [Prop { name: sf.name.clone(), value: sf.value.clone() }]
+            merge_props(mut m, props, true)
+        }
+    }
+}
+
+priv fn cond_default_fields(sub: Vec<Prop>) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    for sf in sub {
+        if sf.name == "conditions_default" {
+            if sf.value is .Struct(inner) {
+                return inner.clone()
+            }
+            return out
+        }
+    }
+    out
+}
+
+priv fn substitute_percent(v: Value, val: str) -> Value {
+    match v {
+        .Str(s) => {
+            let a: str = replace_all(s.clone(), "%s", val)
+            .Str(replace_all(a, "%d", val))
+        },
+        .List(items) => {
+            let out: Vec<Value> = []
+            for it in items {
+                out.push(substitute_percent(it, val))
+            }
+            .List(out)
+        },
+        .Struct(fields) => {
+            let out: Vec<Prop> = []
+            for f in fields {
+                out.push(Prop { name: f.name.clone(), value: substitute_percent(f.value.clone(), val) })
+            }
+            .Struct(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn apply_soong_var(mut m: Module, v: Variant, ct: ConfigType, f: Prop, c: Config) {
+    if f.value is .Struct(sub) {
+        let varname: str = f.name.clone()
+        if ct.bool_vars.contains(varname.clone()) {
+            if c.soong_on(ct.ns.clone(), varname.clone()) {
+                merge_soong_fields(mut m, sub.clone(), v, c)
+            } else {
+                merge_soong_fields(mut m, cond_default_fields(sub.clone()), v, c)
+            }
+            return
+        }
+        if ct.string_vars.contains(varname.clone()) {
+            let want: str = c.soong_value(ct.ns.clone(), varname.clone())
+            let picked: Vec<Prop> = cond_default_fields(sub.clone())
+            for sf in sub.clone() {
+                if sf.name == want {
+                    if sf.value is .Struct(inner) {
+                        picked = inner.clone()
+                    }
+                    break
+                }
+            }
+            merge_soong_fields(mut m, picked, v, c)
+            return
+        }
+        if ct.value_vars.contains(varname.clone()) {
+            let val: str = c.soong_value(ct.ns.clone(), varname.clone())
+            for sf in sub.clone() {
+                if sf.name == "conditions_default" {
+                    continue
+                }
+                let props: Vec<Prop> = [Prop { name: sf.name.clone(), value: substitute_percent(sf.value.clone(), val) }]
+                merge_props(mut m, props, true)
+            }
+            return
+        }
+        if ct.list_vars.contains(varname.clone()) {
+            let val2: str = c.soong_value(ct.ns.clone(), varname.clone())
+            for sf in sub.clone() {
+                if sf.name != "conditions_default" {
+                    let props: Vec<Prop> = [Prop { name: sf.name.clone(), value: substitute_percent(sf.value.clone(), val2) }]
+                    merge_props(mut m, props, true)
+                }
+            }
+            return
+        }
+        merge_soong_fields(mut m, cond_default_fields(sub.clone()), v, c)
+    }
+}
+
+pub fn build_soong_registry(raw: Vec<Module>) -> Map<str, ConfigType> {
+    let registry: Map<str, ConfigType> = Map.new<str, ConfigType>()
+    for m in raw {
+        if m.kind == "soong_config_module_type" {
+            let tname: str = m.name.clone()
+            if tname.len() > 0 {
+                registry.insert(tname.clone(), ConfigType {
+                    ns: m.str_prop("config_namespace", ""),
+                    string_vars: m.list_prop("variables"),
+                    bool_vars: m.list_prop("bool_variables"),
+                    list_vars: m.list_prop("list_variables"),
+                    value_vars: m.list_prop("value_variables"),
+                })
+            }
+        }
+    }
+    registry
+}
+
+/// Evaluates `select(cond, cases)` property values (kept by the parser
+/// as `$select_cond`/`$select_cases` structs) for this variant.
+/// Supported conditions: `arch()`, `os()`, `target()`; anything else
+/// (e.g. `soong_config_variable(...)`, not yet wired to config) falls
+/// back to the `default` case.
+priv fn eval_selects(mut m: Module, v: Variant, c: Config) {
+    let kept: Vec<Prop> = []
+    let old_props: Vec<Prop> = m.props.clone()
+    for p in move old_props {
+        let resolved: Value = resolve_select(p.value.clone(), v, c)
+        if resolved is .Str(s) && s == "\u{1}slice-unset" {
+            continue
+        }
+        let resolved2: Value = resolved.clone()
+        match move resolved2 {
+            .Struct(fields) => {
+                if is_select_struct(fields) {
+                    continue
+                }
+                kept.push(Prop { name: move p.name, value: .Struct(fields) })
+            },
+            _ => kept.push(Prop { name: move p.name, value: resolved }),
+        }
+    }
+    m.props = move kept
+}
+
+priv fn is_select_struct(fields: Vec<Prop>) -> bool {
+    if fields.len() == 0 {
+        return false
+    }
+    fields[0].name == "\u{24}select_cond"
+}
+
+priv fn is_unset(v: Value) -> bool {
+    match v {
+        .Str(s) => s == "\u{1}slice-unset",
+        _ => false,
+    }
+}
+
+priv fn resolve_select(v: Value, variant: Variant, c: Config) -> Value {
+    match v {
+        .List(items) => {
+            let out: Vec<Value> = []
+            for it in items {
+                let r: Value = resolve_select(it.clone(), variant, c)
+                if is_unset(r.clone()) {
+                    continue
+                }
+                match r {
+                    .List(inner) => {
+                        for x in inner {
+                            out.push(x.clone())
+                        }
+                    },
+                    _ => out.push(r.clone()),
+                }
+            }
+            return .List(out)
+        },
+        .Struct(fields) => {
+            if fields.len() > 0 && fields[0].name == "\u{24}select_append_base" {
+                let base: Value = resolve_select(fields[0].value.clone(), variant, c)
+                let sel: Value = resolve_select(fields[1].value.clone(), variant, c)
+                if is_unset(base.clone()) {
+                    return sel
+                }
+                if is_unset(sel.clone()) {
+                    return base
+                }
+                return add_values(base, sel)
+            }
+            if !is_select_struct(fields) {
+                let out_fields: Vec<Prop> = []
+                for f in fields {
+                    let r: Value = resolve_select(f.value.clone(), variant, c)
+                    if !is_unset(r.clone()) {
+                        out_fields.push(Prop { name: f.name.clone(), value: r })
+                    }
+                }
+                return .Struct(out_fields)
+            }
+            let cond: str = fields[0].value.str_or("")
+            let cases: Value = if fields.len() > 1 {
+                fields[1].value.clone()
+            } else {
+                .Str("")
+            }
+            match cases {
+                .Struct(case_fields) => {
+                    let picked: Option<Value> = .None
+                    let fallback: Option<Value> = .None
+                    let any_pick: Option<Value> = .None
+                    let bind_name: str = if fields.len() > 2 {
+                        fields[2].value.str_or("")
+                    } else {
+                        ""
+                    }
+                    for cf in case_fields {
+                        if cf.name == "default" {
+                            fallback = .Some(cf.value.clone())
+                        } else if cf.name.starts_with("any @") {
+                            let mv: str = select_match_value(cond.clone(), variant, c)
+                            any_pick = .Some(substitute_ident_word(cf.value.clone(), bind_name, mv))
+                        } else if select_key_matches(cond, cf.name.clone(), variant, c) {
+                            picked = .Some(cf.value.clone())
+                            break
+                        }
+                    }
+                    match picked {
+                        .Some(val) => resolve_select(val, variant, c),
+                        .None => match any_pick {
+                            .Some(val) => resolve_select(val, variant, c),
+                            .None => match fallback {
+                                .Some(val) => resolve_select(val, variant, c),
+                                .None => .Str("\u{1}slice-unset"),
+                            },
+                        },
+                    }
+                },
+                _ => resolve_select(cases.clone(), variant, c),
+            }
+        },
+        _ => v.clone(),
+    }
+}
+
+/// Extracts the double-quoted strings from a select condition.
+pub fn quoted_args(cond: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_q: bool = false
+    let i: u64 = 0
+    while i < cond.len() {
+        let ch: u8 = cond.byte(i)
+        if ch == '"' {
+            if in_q {
+                out.push(bytes_to_str(cur))
+                cur.clear()
+                in_q = false
+            } else {
+                in_q = true
+            }
+        } else if in_q {
+            cur.push_byte(ch)
+        }
+        i += 1
+    }
+    out
+}
+
+/// The single value a select condition tests against ("" when the
+/// condition kind is unknown or the config value is unset).
+pub fn select_match_value(cond: str, v: Variant, c: Config) -> str {
+    if cond.contains("soong_config_variable") {
+        let args: Vec<str> = quoted_args(cond.clone())
+        if args.len() >= 2 {
+            return c.soong_value(args[0].clone(), args[1].clone())
+        }
+        return ""
+    }
+    if cond.contains("product_variable(") {
+        let pargs: Vec<str> = quoted_args(cond.clone())
+        if pargs.len() >= 1 && c.pvar_on(pargs[0].clone()) {
+            return "true"
+        }
+        return "false"
+    }
+    if cond.contains("release_flag(") {
+        // Slice has no release-flag config yet: treat flags as off.
+        return "false"
+    }
+    if cond.contains("arch()") {
+        return v.arch.clone()
+    }
+    if cond.contains("os()") || cond.contains("target()") {
+        return v.os.clone()
+    }
+    ""
+}
+
+priv fn select_key_matches(cond: str, key: str, v: Variant, c: Config) -> bool {
+    if key == "default" {
+        return true
+    }
+    let tcond: str = trim(cond.clone())
+    let tkey: str = trim(key.clone())
+    if tcond.starts_with("(") && tkey.starts_with("(") {
+        let cparts: Vec<str> = split_top_commas(tcond[1..(tcond.len() - 1)].clone())
+        let kparts: Vec<str> = split_on(tkey[1..(tkey.len() - 1)].clone(), ",")
+        if cparts.len() != kparts.len() {
+            return false
+        }
+        let i: u64 = 0
+        while i < cparts.len() {
+            if !select_key_matches(cparts[i].clone(), trim(kparts[i].clone()), v, c) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if tcond.contains("os()") || tcond.contains("target()") {
+        if tkey == v.os {
+            return true
+        }
+        let os_name: str = if v.os == c.host_os {
+            "host"
+        } else {
+            v.os.clone()
+        }
+        return tkey == os_name
+    }
+    tkey == select_match_value(tcond, v, c)
+}
+
+/// Replaces whole-word occurrences of identifier `name` in string
+/// values with `val` (for `any @name` select bindings).
+pub fn substitute_ident_word(v: Value, name: str, val: str) -> Value {
+    match v {
+        .Str(s) => .Str(replace_ident_word(s.clone(), name.clone(), val.clone())),
+        .List(items) => {
+            let out: Vec<Value> = []
+            for it in items {
+                out.push(substitute_ident_word(it.clone(), name.clone(), val.clone()))
+            }
+            .List(out)
+        },
+        .Struct(fields) => {
+            let out: Vec<Prop> = []
+            for f in fields {
+                out.push(Prop { name: f.name.clone(), value: substitute_ident_word(f.value.clone(), name.clone(), val.clone()) })
+            }
+            .Struct(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+pub fn replace_ident_word(s: str, name: str, val: str) -> str {
+    if name.len() == 0 {
+        return s.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let ch: u8 = s.byte(i)
+        let word_start: bool = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+        if word_start {
+            let j: u64 = i
+            while j < s.len() && ident_char_pub(s.byte(j)) {
+                j += 1
+            }
+            let word: str = s[i..j].clone()
+            if word == name {
+                b.push_str(val)
+            } else {
+                b.push_str(word)
+            }
+            i = j
+            continue
+        }
+        b.push_byte(ch)
+        i += 1
+    }
+    bytes_to_str(b)
+}
+
+priv fn ident_char_pub(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// ---------------------------------------------------------------------
+// Defaults resolution
+
+priv fn apply_defaults_for(modules: Vec<Module>, index: Map<str, u64>, idx: u64, depth: u64, mut warnings: Vec<str>) -> Module fails { Fault } {
+    if depth > 64u64 {
+        fail Fault { msg: "defaults chain too deep at module ${modules[idx].name}" }
+    }
+    let m: Module = modules[idx].clone()
+    let defaults: Vec<str> = m.list_prop("defaults")
+    for dname in defaults {
+        let didx_opt: Option<u64> = index.lookup(dname.clone())
+        match didx_opt {
+            .Some(didx) => {
+                let dmod: Module = apply_defaults_for(modules, index, didx, depth + 1u64, mut warnings)?
+                merge_props(mut m, dmod.props, false)
+            },
+            .None => {
+                // Shared defaults often live in other packages; on a
+                // partial tree, warn and skip rather than failing.
+                let msg: str = "module ${m.name} uses unknown defaults `$dname` (skipped)"
+                if !warnings.contains(msg.clone()) {
+                    warnings.push(msg)
+                }
+            },
+        }
+    }
+    m.drop_prop("defaults")
+    m
+}
+
+// ---------------------------------------------------------------------
+// Variants + dependency resolution
+
+priv fn variants_for(m: Module, c: Config) -> Vec<Variant> {
+    let out: Vec<Variant> = []
+    let hostv: Variant = Variant { os: c.host_os.clone(), arch: c.host_arch.clone() }
+    if m.kind.contains("_host") {
+        out.push(hostv)
+        return out
+    }
+    if !is_cc_kind(m.kind) && !m.kind.starts_with("rust_") {
+        out.push(Variant { os: "", arch: "" })
+        return out
+    }
+    if m.bool_prop("host", false) {
+        out.push(hostv)
+        return out
+    }
+    if !m.bool_prop("device_supported", true) {
+        out.push(hostv)
+        return out
+    }
+    for v in c.variants() {
+        if v.os == c.target_os {
+            out.push(v.clone())
+        }
+    }
+    let want_host: bool = m.kind.contains("library") || m.kind == "cc_test" || m.bool_prop("host_supported", false)
+    if want_host {
+        out.push(hostv)
+    }
+    if out.len() == 0 {
+        out.push(Variant { os: c.target_os.clone(), arch: c.target_arch.clone() })
+    }
+    out
+}
+
+pub fn instance_key(v: Variant, name: str) -> str from {} {
+    "${v.os}/${v.arch}:$name"
+}
+
+/// Dep names declared by a module: every `*_libs`/`deps` list, plus
+/// module references (`:name`, `:name{tag}`, `name:file`) in any list
+/// property (`srcs`, `generated_headers`, `tool_files`, ...).
+pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in m.props {
+        if p.value is .List(_) {
+            if p.name == "deps" || p.name == "runtime_deps" || p.name == "required" || p.name.ends_with("_libs") {
+                for s in p.value.strings() {
+                    push_dep(mut out, s)
+                }
+            }
+        }
+    }
+    for p in m.props {
+        if p.value is .List(_) {
+            for s in p.value.strings() {
+                if s.starts_with(":") {
+                    let rest: str = s[1..s.len()].clone()
+                    let name: str = before_colon(rest)
+                    push_dep(mut out, name)
+                } else if s.contains(":") {
+                    let head: str = before_colon(s)
+                    if known.lookup(head) is .Some(_) {
+                        push_dep(mut out, head)
+                    }
+                } else if (p.name == "generated_headers" || p.name == "generated_sources" || p.name == "tools") && known.lookup(s.clone()) is .Some(_) {
+                    push_dep(mut out, s.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn push_dep(mut out: Vec<str>, raw: str) {
+    let name: str = raw.clone()
+    if name.starts_with(":") {
+        let stripped: str = name[1..name.len()].clone()
+        name = stripped
+    }
+    // Cut `:file` and `{tag}` suffixes.
+    let cut: u64 = name.len()
+    let i: u64 = 0
+    while i < name.len() {
+        let c: u8 = name.byte(i)
+        if c == ':' || c == '{' {
+            cut = i
+            break
+        }
+        i += 1
+    }
+    if cut < name.len() {
+        let trimmed: str = name[0..cut].clone()
+        name = trimmed
+    }
+    if name.len() == 0 {
+        return
+    }
+    if !out.contains(name.clone()) {
+        out.push(name.clone())
+    }
+}
+
+pub fn before_colon(s: str) -> str from {} {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ':' {
+            return s[0..i].clone()
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+/// Resolves the whole tree: defaults, variants, deps, order, closure.
+pub fn build_graph(raw_in: Vec<Module>, c: Config, targets: Vec<str>, emit_all: bool) -> Graph fails { Fault } {
+    // Soong's platform_tools_version singleton always exists; synthesize
+    // it when the tree does not define it (it lives in build/soong).
+    let raw: Vec<Module> = raw_in.clone()
+    let defined_ptv: bool = false
+    let referenced_ptv: bool = false
+    for m in raw.clone() {
+        if m.name == "platform_tools_version" {
+            defined_ptv = true
+        }
+        for p in m.props.clone() {
+            if p.value is .List(_) {
+                for item in p.value.strings() {
+                    if item == "platform_tools_version" || item == ":platform_tools_version" {
+                        referenced_ptv = true
+                    }
+                }
+            }
+        }
+    }
+    if referenced_ptv && !defined_ptv {
+        raw.push(Module {
+            kind: "genrule",
+            name: "platform_tools_version",
+            dir: c.top.clone(),
+            props: [
+                Prop { name: "out", value: .List([.Str("platform_tools_version.h")]) },
+                Prop { name: "cmd", value: .Str("printf '%s\\n' '#pragma once' '#define PLATFORM_TOOLS_VERSION \"slice\"' > $(out)") },
+            ],
+            from_mk: false,
+        })
+    }
+    let index: Map<str, u64> = Map.new<str, u64>()
+    let early_warnings: Vec<str> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let name: str = raw[i].name.clone()
+        match index.lookup(name.clone()) {
+            .Some(existing) => {
+                // Soong allows companion types to share a name
+                // (cc_library + ndk_library, source + prebuilt);
+                // same-kind duplicates are an error unless lenient
+                // (partial trees collide across packages). The first
+                // definition wins name resolution either way.
+                if raw[existing].kind == raw[i].kind {
+                    if c.lenient {
+                        let msg: str = "duplicate module name `$name` of kind ${raw[i].kind} in ${raw[i].dir} (first definition wins)"
+                        if !early_warnings.contains(msg.clone()) {
+                            early_warnings.push(msg)
+                        }
+                    } else {
+                        fail Fault { msg: "duplicate module name `$name` of kind ${raw[i].kind} (in ${raw[i].dir} and elsewhere)" }
+                    }
+                }
+            },
+            .None => {
+                index.insert(move name, i)
+            },
+        }
+        i += 1
+    }
+
+    let known: Map<str, bool> = Map.new<str, bool>()
+    for m in raw {
+        known.insert(m.name.clone(), true)
+    }
+
+    let registry: Map<str, ConfigType> = build_soong_registry(raw.clone())
+    let warnings: Vec<str> = early_warnings
+    let instances: Vec<Instance> = []
+    for idx in 0..raw.len() {
+        let base: Module = apply_defaults_for(raw, index, idx, 0u64, mut warnings)?
+        if is_defaults_kind(base.kind) {
+            continue
+        }
+        if base.kind == "package" || base.kind == "soong_namespace" || base.kind == "license" || base.kind.starts_with("soong_config_") {
+            continue
+        }
+        for v in variants_for(base, c) {
+            let inst_m: Module = base.clone()
+            apply_conditionals(mut inst_m, v, c, registry)
+            instances.push(Instance {
+                module: move inst_m,
+                variant: v.clone(),
+                base: base.name.clone(),
+            })
+        }
+    }
+
+    let by_key: Map<str, u64> = Map.new<str, u64>()
+    let j: u64 = 0
+    while j < instances.len() {
+        let key: str = instance_key(instances[j].variant, instances[j].base.clone())
+        match by_key.lookup(key.clone()) {
+            .Some(existing) => {
+                // Prefer cc_* instances over companions (ndk_library
+                // wrappers, prebuilt stubs) for dependency resolution.
+                let exist_cc: bool = instances[existing].module.kind.starts_with("cc_")
+                let new_cc: bool = instances[j].module.kind.starts_with("cc_")
+                if new_cc && !exist_cc {
+                    by_key.insert(move key, j)
+                }
+            },
+            .None => {
+                by_key.insert(move key, j)
+            },
+        }
+        j += 1
+    }
+
+    let deps: Vec<Vec<u64>> = []
+    let extern_libs: Vec<str> = []
+    let k: u64 = 0
+    while k < instances.len() {
+        let edges: Vec<u64> = []
+        for dname in dep_names(instances[k].module, known) {
+            if dname == instances[k].base {
+                continue
+            }
+            let hit: Option<u64> = resolve_dep(by_key, instances[k].variant, dname.clone(), c)
+            match hit {
+                .Some(t) => {
+                    if !edges.contains(t) {
+                        edges.push(t)
+                    }
+                },
+                .None => {
+                    if is_system_lib(dname.clone()) {
+                        if !extern_libs.contains(dname.clone()) {
+                            extern_libs.push(dname.clone())
+                        }
+                    } else if c.lenient {
+                        let msg: str = "module ${instances[k].base} depends on unknown module `$dname` (skipped)"
+                        if !warnings.contains(msg.clone()) {
+                            warnings.push(msg)
+                        }
+                    } else {
+                        fail Fault { msg: "module ${instances[k].base} depends on unknown module `$dname`" }
+                    }
+                },
+            }
+        }
+        deps.push(move edges)
+        k += 1
+    }
+
+    let order: Vec<u64> = topo_order(instances, deps)?
+    let rank: Vec<u64> = []
+    let rp: u64 = 0
+    while rp < instances.len() {
+        rank.push(0u64)
+        rp += 1
+    }
+    let rpos: u64 = 0
+    while rpos < order.len() {
+        u64_replace_at(mut rank, order[rpos], rpos)
+        rpos += 1
+    }
+
+    let keep: Vec<bool> = []
+    let t: u64 = 0
+    while t < instances.len() {
+        keep.push(false)
+        t += 1
+    }
+    if emit_all || targets.len() == 0 {
+        let t2: u64 = 0
+        while t2 < keep.len() {
+            bool_replace_at(mut keep, t2, true)
+            t2 += 1
+        }
+    } else {
+        for target in targets {
+            let found: bool = false
+            let t3: u64 = 0
+            while t3 < instances.len() {
+                if instances[t3].base == target {
+                    found = true
+                    mark_reachable(mut keep, deps, t3)
+                }
+                t3 += 1
+            }
+            if !found {
+                fail Fault { msg: "unknown target `$target`" }
+            }
+        }
+    }
+
+    Graph {
+        instances: move instances,
+        deps: move deps,
+        order: move order,
+        keep: move keep,
+        extern_libs: move extern_libs,
+        warnings: move warnings,
+        rank: move rank,
+    }
+}
+
+priv fn resolve_dep(by_key: Map<str, u64>, from: Variant, name: str, c: Config) -> Option<u64> {
+    let exact: str = instance_key(from, name.clone())
+    if by_key.lookup(exact) is .Some(v) {
+        return .Some(v)
+    }
+    let plain: str = instance_key(Variant { os: "", arch: "" }, name.clone())
+    if by_key.lookup(plain) is .Some(v) {
+        return .Some(v)
+    }
+    let hostv: Variant = Variant { os: c.host_os.clone(), arch: c.host_arch.clone() }
+    if by_key.lookup(instance_key(hostv, name.clone())) is .Some(v) {
+        return .Some(v)
+    }
+    for v in c.variants() {
+        if by_key.lookup(instance_key(v, name)) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn mark_reachable(mut keep: Vec<bool>, deps: Vec<Vec<u64>>, start: u64) {
+    let stack: Vec<u64> = []
+    stack.push(start)
+    while stack.len() > 0 {
+        let cur: u64 = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => std.u64.MAX,
+        }
+        if cur == std.u64.MAX {
+            break
+        }
+        if keep[cur] {
+            continue
+        }
+        bool_replace_at(mut keep, cur, true)
+        for d in deps[cur] {
+            stack.push(d)
+        }
+    }
+}
+
+priv fn topo_order(instances: Vec<Instance>, deps: Vec<Vec<u64>>) -> Vec<u64> fails { Fault } {
+    let state: Vec<u64> = []
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < instances.len() {
+        state.push(0u64)
+        i += 1
+    }
+    let s: u64 = 0
+    while s < instances.len() {
+        visit(s, instances, deps, mut state, mut order)?
+        s += 1
+    }
+    order
+}
+
+priv fn visit(u: u64, instances: Vec<Instance>, deps: Vec<Vec<u64>>, mut state: Vec<u64>, mut order: Vec<u64>) fails { Fault } {
+    if state[u] == 2u64 {
+        return
+    }
+    if state[u] == 1u64 {
+        fail Fault { msg: "dependency cycle involving module ${instances[u].base}" }
+    }
+    u64_replace_at(mut state, u, 1u64)
+    for d in deps[u] {
+        visit(d, instances, deps, mut state, mut order)?
+    }
+    u64_replace_at(mut state, u, 2u64)
+    order.push(u)
+}

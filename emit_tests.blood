@@ -1,0 +1,62 @@
+/// Tests for glob matching, wildcard matching and Ninja escaping.
+namespace slice
+
+test "ninja escaping" {
+    assert ninja_escape("plain/path.c") == "plain/path.c"
+    assert ninja_escape("with space.c") == "with$ space.c"
+    assert ninja_escape("a\u{24}b") == "a\u{24}\u{24}b"
+    assert ninja_escape("a:b") == "a$:b"
+}
+
+test "path segment glob" {
+    assert glob_match("src/*.java", "src/Main.java")
+    assert !glob_match("src/*.java", "src/com/Main.java")
+    assert glob_match("src/*.java", "src/.hidden.java")
+}
+
+test "double star glob crosses directories" {
+    assert glob_match("src/**/*.java", "src/Main.java")
+    assert glob_match("src/**/*.java", "src/com/android/Main.java")
+    assert !glob_match("src/**/*.java", "src/com/android/Main.kt")
+    assert glob_match("**", "any/thing/at/all")
+    assert glob_match("a/**", "a/b/c")
+}
+
+test "make wildcard percent patterns" {
+    assert pat_match("%.c", "foo.c")
+    assert pat_match("src/%.cpp", "src/x/y.cpp")
+    assert wildcard_match("lib*.so", "libfoo.so")
+    assert !wildcard_match("lib*.so", "libfoo.a")
+}
+
+test "hash functions are stable" {
+    assert hash_bytes(std.bytes.of_str("hello")) == hash_bytes(std.bytes.of_str("hello"))
+    assert hash_bytes(std.bytes.of_str("hello")) != hash_bytes(std.bytes.of_str("hellp"))
+    assert hex_u64(0x1234u64).len() == 16u64
+}
+
+test "rust crate outputs and types" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    let m: Module = Module {
+        kind: "rust_library",
+        name: "my-lib",
+        dir: "pkg",
+        props: [],
+        from_mk: false,
+    }
+    let inst: Instance = Instance {
+        module: m,
+        variant: Variant { os: "linux", arch: "x86_64" },
+        base: "my-lib",
+    }
+    assert rust_output(c.clone(), inst.clone()) == "out/slice/gen/linux_x86_64/my-lib/libmy_lib.rlib"
+    assert crate_type_of("rust_binary_host") == "bin"
+    assert crate_type_of("rust_proc_macro") == "proc-macro"
+    assert crate_type_of("rust_library_static") == "staticlib"
+    assert crate_name_of(inst) == "my_lib"
+}
+
+test "genrule command substitution" {
+    assert replace_all("$(in) > $(out)", "$(in)", "\u{24}in") == "\u{24}in > $(out)"
+    assert replace_all("a\u{24}\u{24}b", "\u{24}\u{24}", "\u{24}\u{24}") == "a\u{24}\u{24}b"
+}

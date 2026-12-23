@@ -1,0 +1,368 @@
+/// The property/module model shared by the `.bp` parser, the `.mk`
+/// evaluator and the resolver. A Blueprint value is a small JSON-like
+/// tree; keeping the *whole* tree (instead of decoding into per-module
+/// structs the way Soong does with reflection) is what lets Slice
+/// carry modules it does not fully understand yet as typed data.
+namespace slice
+
+/// The one error type Slice code fails with. `msg` already carries the
+/// file/line context, so callers print it verbatim and exit non-zero.
+@derive(std.Show)
+pub struct Fault {
+    pub msg: str,
+}
+
+/// A Blueprint property value.
+@derive(std.Show)
+pub enum Value {
+    Str(str),
+    Bool(bool),
+    Int(i64),
+    List(Vec<Value>),
+    Struct(Vec<Prop>),
+}
+
+/// One `name: value` pair inside a module or a nested struct.
+@derive(std.Show)
+pub struct Prop {
+    pub name: str,
+    pub value: Value,
+}
+
+/// One build module: a `kind` (`cc_library`, `genrule`, …) plus its
+/// properties.
+@derive(std.Show)
+pub struct Module {
+    pub kind: str,
+    pub name: str,
+    pub dir: str,
+    pub props: Vec<Prop>,
+    pub from_mk: bool = false,
+}
+
+pub fn Module.named(kind: str, name: str, dir: str) -> Module {
+    Module {
+        kind: kind.clone(),
+        name: name.clone(),
+        dir: dir.clone(),
+        props: [],
+        from_mk: false,
+    }
+}
+
+/// The string at `key`, or `fallback` when absent or not a string.
+pub fn Module.str_prop(m: Module, key: str, fallback: str) -> str from {} {
+    for p in m.props {
+        if p.name == key {
+            if p.value is .Str(s) {
+                return s.clone()
+            }
+            return fallback.clone()
+        }
+    }
+    fallback.clone()
+}
+
+/// The strings of the list at `key` (non-string items are skipped).
+pub fn Module.list_prop(m: Module, key: str) -> Vec<str> from {} {
+    let out: Vec<str> = []
+    for p in m.props {
+        if p.name == key {
+            if p.value is .List(items) {
+                for item in items {
+                    if item is .Str(s) {
+                        out.push(s.clone())
+                    }
+                }
+            }
+            return out
+        }
+    }
+    out
+}
+
+pub fn Module.bool_prop(m: Module, key: str, fallback: bool) -> bool {
+    for p in m.props {
+        if p.name == key {
+            if p.value is .Bool(b) {
+                return b
+            }
+            return fallback
+        }
+    }
+    fallback
+}
+
+pub fn Module.has_prop(m: Module, key: str) -> bool {
+    for p in m.props {
+        if p.name == key {
+            return true
+        }
+    }
+    false
+}
+
+/// The nested struct at `key`, if any, as its property list.
+pub fn Module.struct_prop(m: Module, key: str) -> Vec<Prop> from {} {
+    let out: Vec<Prop> = []
+    for p in m.props {
+        if p.name == key {
+            if p.value is .Struct(fields) {
+                return fields.clone()
+            }
+            return out
+        }
+    }
+    out
+}
+
+/// Sets (or replaces) the property `key`, preserving property order.
+pub fn Module.set_prop(mut m: Module, key: str, value: Value) {
+    let i: u64 = 0
+    while i < m.props.len() {
+        if m.props[i].name == key {
+            prop_replace_at(mut m.props, i, Prop { name: key.clone(), value: value.clone() })
+            return
+        }
+        i += 1
+    }
+    m.props.push(Prop { name: key.clone(), value: value.clone() })
+}
+
+/// Removes `key` if present.
+pub fn Module.drop_prop(mut m: Module, key: str) {
+    let kept: Vec<Prop> = []
+    let old_props: Vec<Prop> = m.props.clone()
+    for p in move old_props {
+        if p.name != key {
+            kept.push(Prop { name: move p.name, value: move p.value })
+        }
+    }
+    m.props = move kept
+}
+
+pub fn Value.str_or(v: Value, fallback: str) -> str from {} {
+    match v {
+        .Str(s) => s.clone(),
+        _ => fallback.clone(),
+    }
+}
+
+/// The strings inside a list value (empty for other shapes).
+pub fn Value.strings(v: Value) -> Vec<str> from {} {
+    let out: Vec<str> = []
+    match v {
+        .List(items) => {
+            for item in items {
+                if item is .Str(s) {
+                    out.push(s.clone())
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn Value.is_empty_list(v: Value) -> bool {
+    match v {
+        .List(items) => items.len() == 0,
+        _ => false,
+    }
+}
+
+/// Renders a value back to Blueprint syntax. The parse cache stores
+/// modules in this form, so rendering must round-trip through the
+/// parser in `bp.blood`.
+pub fn Value.render(v: Value) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    Value.write_rendered(v, mut b)
+    bytes_to_str(b)
+}
+
+priv fn Value.write_rendered(v: Value, mut b: std.bytes.Bytes) {
+    match v {
+        .Str(s) => {
+            b.push_byte('"')
+            let i: u64 = 0
+            while i < s.len() {
+                let c: u8 = s.byte(i)
+                match c {
+                    '"' => b.push_str("\\\""),
+                    '\\' => b.push_str("\\\\"),
+                    '\n' => b.push_str("\\n"),
+                    '\t' => b.push_str("\\t"),
+                    '\r' => b.push_str("\\r"),
+                    _ => b.push_byte(c),
+                }
+                i += 1
+            }
+            b.push_byte('"')
+        },
+        .Bool(t) => {
+            if t {
+                b.push_str("true")
+            } else {
+                b.push_str("false")
+            }
+        },
+        .Int(n) => b.push_i64(n),
+        .List(items) => {
+            b.push_str("[")
+            let first: bool = true
+            for item in items {
+                if !first {
+                    b.push_str(", ")
+                }
+                first = false
+                Value.write_rendered(item, mut b)
+            }
+            b.push_str("]")
+        },
+        .Struct(fields) => {
+            b.push_str("{")
+            let first: bool = true
+            for f in fields {
+                if !first {
+                    b.push_str(", ")
+                }
+                first = false
+                if needs_quoted_key(f.name.clone()) {
+                    Value.write_rendered(.Str(f.name.clone()), mut b)
+                } else {
+                    b.push_str(f.name)
+                }
+                b.push_str(": ")
+                Value.write_rendered(f.value, mut b)
+            }
+            b.push_str("}")
+        },
+    }
+}
+
+/// True when a property name cannot be rendered bare (identifiers
+/// only; internal `$select_*` markers must be quoted to reparse).
+pub fn needs_quoted_key(name: str) -> bool {
+    if name.len() == 0 {
+        return true
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+        if !ok {
+            return true
+        }
+        if i == 0u64 && c >= '0' && c <= '9' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Validates and converts built bytes to text. Bytes Slice builds are
+/// UTF-8 by construction; the fallback keeps this infallible.
+pub fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+/// `str.find` as an `Option` (the failure is `NotFound`).
+pub fn find_str(s: str, sep: str) -> Option<u64> {
+    try {
+        .Some(s.find(sep)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+pub fn find_str_from(s: str, sep: str, from: u64) -> Option<u64> {
+    try {
+        .Some(s.find_from(sep, from)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+pub fn join_strs(items: Vec<str>, sep: str) -> str from {} {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first: bool = true
+    for item in items {
+        if !first {
+            b.push_str(sep)
+        }
+        first = false
+        b.push_str(item)
+    }
+    bytes_to_str(b)
+}
+
+pub fn indent_lines(text: str, pad: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let n: u64 = text.len()
+    let fresh: bool = true
+    while at < n {
+        if fresh {
+            b.push_str(pad)
+            fresh = false
+        }
+        let c: u8 = text.byte(at)
+        b.push_byte(c)
+        if c == '\n' {
+            fresh = true
+        }
+        at += 1
+    }
+    bytes_to_str(b)
+}
+
+/// `std.Vec.replace` that cannot fail the caller (index is checked).
+pub fn prop_replace_at(mut v: Vec<Prop>, i: u64, p: Prop) {
+    let _done: bool = try {
+        let _old: Prop = std.Vec.replace(mut v, i, p.clone())?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+pub fn u64_replace_at(mut v: Vec<u64>, i: u64, x: u64) {
+    let _done: bool = try {
+        let _old: u64 = std.Vec.replace(mut v, i, x)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+pub fn bool_replace_at(mut v: Vec<bool>, i: u64, x: bool) {
+    let _done: bool = try {
+        let _old: bool = std.Vec.replace(mut v, i, x)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+pub fn pair_replace_at(mut v: Vec<(u64, str)>, i: u64, x: (u64, str)) {
+    let _done: bool = try {
+        let _old: (u64, str) = std.Vec.replace(mut v, i, x.clone())?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+pub fn filehash_replace_at(mut v: Vec<FileHash>, i: u64, x: FileHash) {
+    let _done: bool = try {
+        let _old: FileHash = std.Vec.replace(mut v, i, x.clone())?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}

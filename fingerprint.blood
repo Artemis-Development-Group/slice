@@ -1,0 +1,132 @@
+/// Content hashing, the generation fingerprint, and the parsed-`.bp`
+/// cache. Hashing is FNV-1a-64 with a SplitMix64 finaliser: a fast
+/// change detector, deliberately not cryptography.
+namespace slice
+
+/// One discovered build-definition file and its content hash.
+@derive(std.Show)
+pub struct FileHash {
+    pub path: str,
+    pub hash: u64,
+    pub size: u64,
+}
+
+@overflow(wrap)
+pub fn hash_update(h: u64, data: [u8]) -> u64 {
+    let mut_state: u64 = h
+    let i: u64 = 0
+    while i < data.len() {
+        mut_state = (mut_state ^ data[i].to_u64()) * 1099511628211u64
+        i += 1
+    }
+    mut_state
+}
+
+@overflow(wrap)
+pub fn hash_finalize(h: u64) -> u64 {
+    let z: u64 = h
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+pub fn hash_bytes(data: [u8]) -> u64 {
+    hash_finalize(hash_update(0xCBF29CE484222325u64, data))
+}
+
+pub fn hash_combine(h: u64, v: u64) -> u64 {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u64_le(v)
+    hash_update(h, b.view_of())
+}
+
+pub fn hex_u64(v: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let shift: u64 = 60u64
+    while true {
+        let nib: u64 = (v >> shift) & 15u64
+        b.push_byte(digits.byte(nib))
+        if shift == 0u64 {
+            break
+        }
+        shift -= 4u64
+    }
+    bytes_to_str(b)
+}
+
+/// The canonical fingerprint text compared across runs. Any change in
+/// the config, the `.bp` set, the `.mk` set or glob results changes
+/// it, and Slice regenerates; identical text means "no Slice work".
+pub fn fingerprint_text(c: Config, bp: Vec<FileHash>, mk: Vec<FileHash>, glob_hash: u64, extra: str) -> str {
+    let h_bp: u64 = hash_file_list(bp)
+    let h_mk: u64 = hash_file_list(mk)
+    let h_cfg: u64 = hash_bytes(c.canonical())
+    "slice-fingerprint-v1\nconfig=$h_cfg\nbp=$h_bp\nmk=$h_mk\nglobs=$glob_hash\nslice=$SLICE_VERSION_NUM\nextra=$extra\n"
+}
+
+pub const SLICE_VERSION_NUM: u64 = 6
+
+priv fn hash_file_list(files: Vec<FileHash>) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    for f in files {
+        h = hash_update(h, f.path)
+        h = hash_update(h, "\n")
+        h = hash_combine(h, f.hash)
+        h = hash_combine(h, f.size)
+    }
+    hash_finalize(h)
+}
+
+pub fn hash_file_list_pub(files: Vec<FileHash>) -> u64 {
+    hash_file_list(files)
+}
+
+/// Renders parsed modules back to `.bp` text for the parse cache.
+/// The first line records the content hash the cache entry belongs
+/// to, so a stale or torn entry is detected on load.
+pub fn render_modules_cache(modules: Vec<Module>, content_hash: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("// slice-cache-v1 ")
+    b.push_u64(content_hash)
+    b.push_str("\n")
+    for m in modules {
+        b.push_str(m.kind)
+        b.push_str(" {\n")
+        let first: bool = true
+        for p in m.props {
+            if !first {
+                b.push_str(",\n")
+            }
+            first = false
+            b.push_str("    ")
+            b.push_str(p.name)
+            b.push_str(": ")
+            b.push_str(p.value.render())
+        }
+        if m.props.len() > 0 {
+            b.push_str("\n")
+        }
+        b.push_str("}\n")
+    }
+    bytes_to_str(b)
+}
+
+/// Parses a cache entry written by `render_modules_cache`, returning
+/// an empty list when the header does not match `content_hash`.
+pub fn parse_modules_cache(text: str, content_hash: u64, dir: str) -> Vec<Module> {
+    let header: str = "// slice-cache-v1 $content_hash\n"
+    if !text.starts_with(header) {
+        let empty: Vec<Module> = []
+        return empty
+    }
+    let body: str = text[header.len()..text.len()]
+    try {
+        parse_bp(std.bytes.of_str(body), "cache", dir.clone())?
+    } catch {
+        Fault { .. } => {
+            let empty: Vec<Module> = []
+            empty
+        },
+    }
+}
