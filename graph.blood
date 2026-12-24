@@ -393,7 +393,12 @@ priv fn apply_conditional(mut m: Module, key: str, move fields: Vec<Prop>, v: Va
         for f in move fields {
             let fname: str = f.name.clone()
             let fval: Value = move f.value
-            let hit: bool = target_key_matches(fname, v, c, host_branch)
+            // `native_bridge` branch: Slice has no native-bridge
+            // variant axis, so match it for modules declaring
+            // native_bridge_supported (berberis hello_world tests
+            // are enabled ONLY there: enabled:false +
+            // target.native_bridge.enabled:true).
+            let hit: bool = target_key_matches(fname.clone(), v, c, host_branch) || (fname == "native_bridge" && m.bool_prop("native_bridge_supported", false))
             if hit {
                 if fval is .Struct(sub) {
                     merge_cond_fields(mut m, move sub, v, c)
