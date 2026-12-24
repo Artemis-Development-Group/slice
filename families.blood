@@ -7525,6 +7525,68 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
         }
         return pairs
     }
+    // Post-conditional form for cc_prebuilt_library: srcs live in
+    // top-level `shared`/`static` sub-structs (flattened from
+    // target.<os>_<arch> stanzas by apply_conditionals). Dests are
+    // the canonical cc shared/static paths.
+    {
+        let kind0: str = m.kind.clone()
+        if kind0 == "cc_prebuilt_library" || kind0 == "cc_prebuilt_library_shared" || kind0 == "cc_prebuilt_library_static" {
+            for flavour in ["shared".clone(), "static".clone()] {
+                if kind0 == "cc_prebuilt_library_shared" && flavour.clone() != "shared" {
+                    continue
+                }
+                if kind0 == "cc_prebuilt_library_static" && flavour.clone() != "static" {
+                    continue
+                }
+                let ffields: Vec<Prop> = m.struct_prop(flavour.clone())
+                if ffields.len() == 0u64 {
+                    continue
+                }
+                let pats: Vec<str> = []
+                let fsrc: str = struct_str_field(ffields.clone(), "src")
+                if fsrc.len() > 0 {
+                    pats.push(fsrc.clone())
+                }
+                for p in struct_list_field(ffields.clone(), "srcs").view_of() {
+                    if !pats.contains(p.clone()) {
+                        pats.push(p.clone())
+                    }
+                }
+                let fdest: str = if flavour.clone() == "shared" {
+                    cc_shared_path(c, inst)
+                } else {
+                    cc_static_path(c, inst)
+                }
+                for pat in pats.view_of() {
+                    let files: Vec<str> = []
+                    if pat.starts_with(":") || pat.contains(":") {
+                        for o in ref_outputs_c(g, inst.variant, pat.clone(), c, mut cache)? {
+                            files.push(o.clone())
+                        }
+                    } else {
+                        for f in expand_pattern_c(m.dir, pat.clone(), mut cache)? {
+                            files.push(f.clone())
+                        }
+                    }
+                    for f in files.view_of() {
+                        let d: str = if files.len() == 1u64 {
+                            fdest.clone()
+                        } else {
+                            "$gd/${sanitize_rel(module_rel(m.dir, f.clone()))}"
+                        }
+                        if !seen_dest.contains(d.clone()) {
+                            seen_dest.insert(d.clone(), true)
+                            pairs.push((f.clone(), d))
+                        }
+                    }
+                }
+            }
+            if pairs.len() > 0 {
+                return pairs
+            }
+        }
+    }
     // srcs-style dests: `prebuilt_*` kinds install under
     // <partition>/<sub_dir> (honouring the parallel `dsts`
     // mapping and implicit filename_from_src), cc_prebuilts
