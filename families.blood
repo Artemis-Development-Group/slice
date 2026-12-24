@@ -617,7 +617,7 @@ priv fn find_best_among(g: Graph, from: Variant, candidates: Vec<u64>, c: Config
             }
             ai += 1
         }
-        let score: u64 = axis_rank * 16u64 + find_base_rank(from.clone(), v.clone(), c.clone())
+        let score: u64 = axis_rank * 16u64 + find_base_rank(from, v, c)
         if best.is_none() || score < best_score {
             best = .Some(i)
             best_score = score
@@ -693,19 +693,19 @@ pub fn find_inst_dep(g: Graph, depender_idx: u64, name: str, c: Config) -> Optio
                 }
             }
             if pkg_cands.len() > 0 {
-                return find_best_among(g, from.clone(), pkg_cands, c)
+                return find_best_among(g, from, pkg_cands, c)
             }
         }
         if cands.len() > 0 {
-            return find_best_among(g, from.clone(), cands, c)
+            return find_best_among(g, from, cands, c)
         }
     }
     if has_pkg && pkg.len() > 0u64 && bare.len() > 0u64 {
-        match find_inst_dir(g, from.clone(), bare.clone(), pkg.clone(), c.clone()) {
+        match find_inst_dir(g, from, bare, pkg, c) {
             .Some(i) => return .Some(i),
             .None => (),
         }
-        match find_inst_dir(g, from.clone(), bare.clone(), join_fs(c.top.clone(), pkg.clone()), c.clone()) {
+        match find_inst_dir(g, from, bare, join_fs(c.top, pkg), c) {
             .Some(i) => return .Some(i),
             .None => (),
         }
@@ -3352,13 +3352,14 @@ priv fn exported_dirs_c(g: Graph, dep_idx: u64, c: Config, mut cache: EmitCache)
         .None => (),
     }
     let dirs: Vec<str> = []
+    let dir_seen: Map<str, bool> = Map.new<str, bool>()
     let seen: Map<u64, bool> = Map.new<u64, bool>()
-    collect_exported_c(g, dep_idx, c, mut dirs, 0u64, mut cache, mut seen)?
+    collect_exported_c(g, dep_idx, c, mut dirs, mut dir_seen, 0u64, mut cache, mut seen)?
     cache.exp_dirs.insert(dep_idx, dirs.clone())
     dirs
 }
 
-priv fn collect_exported_c(g: Graph, dep_idx: u64, c: Config, mut dirs: Vec<str>, depth: u64, mut cache: EmitCache, mut seen: Map<u64, bool>) needs { std.sys.Fs } fails { Fault } {
+priv fn collect_exported_c(g: Graph, dep_idx: u64, c: Config, mut dirs: Vec<str>, mut dir_seen: Map<str, bool>, depth: u64, mut cache: EmitCache, mut seen: Map<u64, bool>) needs { std.sys.Fs } fails { Fault } {
     // No depth cutoff: the per-walk seen set bounds the walk to
     // one visit per instance and cuts cycles, so a depth limit
     // only truncated legitimate transitive dirs (and cached
@@ -3370,7 +3371,7 @@ priv fn collect_exported_c(g: Graph, dep_idx: u64, c: Config, mut dirs: Vec<str>
     match cache.exp_dirs.lookup(dep_idx) {
         .Some(hit) => {
             for d in hit {
-                push_unique_str(mut dirs, d)
+                push_unique_map(mut dirs, mut dir_seen, d)
             }
             return
         },
@@ -3386,40 +3387,40 @@ priv fn collect_exported_c(g: Graph, dep_idx: u64, c: Config, mut dirs: Vec<str>
         let gd_dep: str = gen_dir(c, dep)
         let exp_dirs: Vec<str> = dep.module.list_prop("export_include_dirs")
         if exp_dirs.len() == 0 {
-            push_unique_str(mut dirs, gd_dep.clone())
+            push_unique_map(mut dirs, mut dir_seen, gd_dep.clone())
         }
         for d in exp_dirs {
-            push_unique_str(mut dirs, join_fs(gd_dep.clone(), d.clone()))
+            push_unique_map(mut dirs, mut dir_seen, join_fs(gd_dep.clone(), d.clone()))
         }
     }
     for d in dep.module.list_prop("export_include_dirs") {
         if dep_kind == "genrule" || dep_kind == "gensrcs" || dep_kind.ends_with("_genrule") {
             continue
         }
-        push_unique_str(mut dirs, join_fs(dep.module.dir, d.clone()))
+        push_unique_map(mut dirs, mut dir_seen, join_fs(dep.module.dir, d.clone()))
     }
     // cc_aconfig_library re-exports its generated include dir.
     if dep.module.kind == "cc_aconfig_library" {
-        push_unique_str(mut dirs, "${gen_dir(c, dep)}/include")
+        push_unique_map(mut dirs, mut dir_seen, "${gen_dir(c, dep)}/include")
     }
     for pat in dep.module.list_prop("extra_export_include_dirs_deps") {
-        push_unique_str(mut dirs, extra_deps_dir(dep.module.dir, pat.clone()))
+        push_unique_map(mut dirs, mut dir_seen, extra_deps_dir(dep.module.dir, pat.clone()))
     }
     if dep.module.kind.contains("headers") || dep.module.kind == "filegroup" {
         for f in src_files_c(dep.module, c, mut cache)? {
-            push_unique_str(mut dirs, dir_part(f.clone()))
+            push_unique_map(mut dirs, mut dir_seen, dir_part(f.clone()))
         }
     }
     for r in dep.module.list_prop("export_generated_headers") {
         for o in ref_outputs_c(g, dep.variant, r.clone(), c, mut cache)? {
-            push_unique_str(mut dirs, dir_part(o.clone()))
+            push_unique_map(mut dirs, mut dir_seen, dir_part(o.clone()))
         }
     }
     for key in ["export_header_lib_headers", "export_static_lib_headers", "export_shared_lib_headers"] {
         for hname in dep.module.list_prop(key) {
             match find_inst(g, dep.variant, hname.clone(), c) {
                 .Some(hidx) => {
-                    collect_exported_c(g, hidx, c, mut dirs, depth + 1u64, mut cache, mut seen)?
+                    collect_exported_c(g, hidx, c, mut dirs, mut dir_seen, depth + 1u64, mut cache, mut seen)?
                 },
                 .None => (),
             }
@@ -3431,7 +3432,7 @@ priv fn collect_exported_c(g: Graph, dep_idx: u64, c: Config, mut dirs: Vec<str>
         for hname in dep.module.list_prop(key) {
             match find_inst(g, dep.variant, hname.clone(), c) {
                 .Some(hidx) => {
-                    collect_exported_c(g, hidx, c, mut dirs, depth + 1u64, mut cache, mut seen)?
+                    collect_exported_c(g, hidx, c, mut dirs, mut dir_seen, depth + 1u64, mut cache, mut seen)?
                 },
                 .None => (),
             }
@@ -3592,17 +3593,18 @@ priv fn include_flags_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitCa
 
 priv fn include_flags_compute_m_c(g: Graph, inst: Instance, m: Module, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
     let dirs: Vec<str> = []
+    let dir_seen: Map<str, bool> = Map.new<str, bool>()
     for d in m.list_prop("local_include_dirs") {
-        push_unique_str(mut dirs, join_fs(m.dir, d.clone()))
+        push_unique_map(mut dirs, mut dir_seen, join_fs(m.dir, d.clone()))
     }
     for pat in m.list_prop("extra_include_dir_deps") {
-        push_unique_str(mut dirs, extra_deps_dir(m.dir, pat.clone()))
+        push_unique_map(mut dirs, mut dir_seen, extra_deps_dir(m.dir, pat.clone()))
     }
     // Own generated headers/sources live in the gen dir.
     for key in ["generated_headers", "generated_sources", "export_generated_headers"] {
         for r in m.list_prop(key) {
             for o in ref_outputs_c(g, inst.variant, r.clone(), c, mut cache)? {
-                push_unique_str(mut dirs, dir_part(o.clone()))
+                push_unique_map(mut dirs, mut dir_seen, dir_part(o.clone()))
             }
         }
     }
@@ -3611,13 +3613,13 @@ priv fn include_flags_compute_m_c(g: Graph, inst: Instance, m: Module, c: Config
     let dfv: Variant = device_first_variant(c)
     for r in m.list_prop("device_first_generated_headers") {
         for o in ref_outputs_c(g, dfv, r.clone(), c, mut cache)? {
-            push_unique_str(mut dirs, dir_part(o.clone()))
+            push_unique_map(mut dirs, mut dir_seen, dir_part(o.clone()))
         }
     }
     let excl_headers: Vec<str> = m.list_prop("exclude_header_libs")
     // cc_aconfig_library compiles against its own generated header.
     if m.kind == "cc_aconfig_library" {
-        push_unique_str(mut dirs, "${gen_dir(c, inst)}/include")
+        push_unique_map(mut dirs, mut dir_seen, "${gen_dir(c, inst)}/include")
     }
     // Header-only deps contribute their exported dirs (which for
     // header-only kinds are the directories of their headers),
@@ -3629,17 +3631,17 @@ priv fn include_flags_compute_m_c(g: Graph, inst: Instance, m: Module, c: Config
         match find_inst(g, inst.variant, hname.clone(), c) {
             .Some(hidx) => {
                 for d in exported_dirs_c(g, hidx, c, mut cache)? {
-                    push_unique_str(mut dirs, d)
+                    push_unique_map(mut dirs, mut dir_seen, d)
                 }
             },
             .None => (),
         }
     }
     for d in m.list_prop("export_include_dirs") {
-        push_unique_str(mut dirs, join_fs(m.dir, d.clone()))
+        push_unique_map(mut dirs, mut dir_seen, join_fs(m.dir, d.clone()))
     }
     for d in m.list_prop("include_dirs") {
-        push_unique_str(mut dirs, join_fs(c.top, d))
+        push_unique_map(mut dirs, mut dir_seen, join_fs(c.top, d))
     }
     for key in ["header_libs", "shared_libs", "static_libs", "whole_static_libs"] {
         for dep_name in m.list_prop(key) {
@@ -3655,7 +3657,7 @@ priv fn include_flags_compute_m_c(g: Graph, inst: Instance, m: Module, c: Config
             match find_inst(g, inst.variant, dep_name.clone(), c) {
                 .Some(didx) => {
                     for d in exported_dirs_c(g, didx, c, mut cache)? {
-                        push_unique_str(mut dirs, d)
+                        push_unique_map(mut dirs, mut dir_seen, d)
                     }
                 },
                 .None => (),
@@ -3665,7 +3667,7 @@ priv fn include_flags_compute_m_c(g: Graph, inst: Instance, m: Module, c: Config
     // Soong's CommonGlobalIncludes: added to every cc compile when
     // the directory exists in this tree (cc/config/global.go).
     for gp in global_includes_c(c, mut cache) {
-        push_unique_str(mut dirs, gp)
+        push_unique_map(mut dirs, mut dir_seen, gp)
     }
     let flags: Vec<str> = []
     for d in dirs {
@@ -3678,14 +3680,15 @@ priv fn include_flags_compute_m_c(g: Graph, inst: Instance, m: Module, c: Config
     // self, flagExporter.exportIncludes), plain
     // `system_include_dirs`, and dep-reexported system dirs.
     let sysdirs: Vec<str> = []
+    let sys_seen: Map<str, bool> = Map.new<str, bool>()
     for d in m.list_prop("export_system_include_dirs") {
-        push_unique_str(mut sysdirs, join_fs(m.dir, d.clone()))
+        push_unique_map(mut sysdirs, mut sys_seen, join_fs(m.dir, d.clone()))
     }
     for d in m.list_prop("system_include_dirs") {
-        push_unique_str(mut sysdirs, join_fs(m.dir, d.clone()))
+        push_unique_map(mut sysdirs, mut sys_seen, join_fs(m.dir, d.clone()))
     }
     for d in exported_system_dirs_c(g, inst, m, c, mut cache)? {
-        push_unique_str(mut sysdirs, d.clone())
+        push_unique_map(mut sysdirs, mut sys_seen, d.clone())
     }
     for d in sysdirs {
         if d.len() > 0 {
@@ -3788,6 +3791,14 @@ priv fn collect_exported_cflags_c(g: Graph, dep_idx: u64, c: Config, mut out: Ve
 
 priv fn push_unique_str(mut v: Vec<str>, s: str) {
     if !v.contains(s) {
+        v.push(s.clone())
+    }
+}
+
+/// Map-backed dedup push (O(1) per add vs linear contains scan).
+priv fn push_unique_map(mut v: Vec<str>, mut seen: Map<str, bool>, s: str) {
+    if !seen.contains(s) {
+        seen.insert(s.clone(), true)
         v.push(s.clone())
     }
 }
@@ -3955,14 +3966,16 @@ priv fn emit_license_metadata_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Confi
     }
     let (kinds, conditions, texts) = license_effective_c(g, idx, c, mut cache)?
     let dep_meta: Vec<str> = []
+    let dep_meta_seen: Map<str, bool> = Map.new<str, bool>()
     let dep_outs: Vec<str> = []
+    let dep_outs_seen: Map<str, bool> = Map.new<str, bool>()
     for d in g.deps[idx].view_of() {
         let dep: Instance = g.instances[d]
         if !license_metadata_exempt(dep.module.kind.clone()) {
-            push_unique_str(mut dep_meta, license_metadata_path(c, dep))
+            push_unique_map(mut dep_meta, mut dep_meta_seen, license_metadata_path(c, dep))
         }
         for o in module_outputs_c(g, d, c, mut cache)? {
-            push_unique_str(mut dep_outs, o.clone())
+            push_unique_map(mut dep_outs, mut dep_outs_seen, o.clone())
         }
     }
     let own_outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
@@ -5275,7 +5288,7 @@ priv fn cert_for_ref_c(g: Graph, from: Instance, c: Config, mut cache: EmitCache
 /// walks `static_libs` recursively (cycle-guarded by instance),
 /// collecting each dep's `.jar` outputs only (.aar/.srcjar
 /// outputs are not classpath inputs).
-priv fn java_static_jars_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache, mut out: Vec<str>, mut seen: Map<u64, bool>) needs { std.sys.Fs } fails { Fault } {
+priv fn java_static_jars_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache, mut out: Vec<str>, mut seen_out: Map<str, bool>, mut seen: Map<u64, bool>) needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     for name in inst.module.list_prop("static_libs") {
         match find_inst_dep(g, idx, name.clone(), c) {
@@ -5283,11 +5296,12 @@ priv fn java_static_jars_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache, 
                 if !seen.contains(didx) {
                     seen.insert(didx, true)
                     for o in module_outputs_c(g, didx, c, mut cache)? {
-                        if o.ends_with(".jar") && !o.contains("/dex/") && !out.contains(o.clone()) {
+                        if o.ends_with(".jar") && !o.contains("/dex/") && !seen_out.contains(o.clone()) {
+                            seen_out.insert(o.clone(), true)
                             out.push(o.clone())
                         }
                     }
-                    java_static_jars_c(g, didx, c, mut cache, mut out, mut seen)?
+                    java_static_jars_c(g, didx, c, mut cache, mut out, mut seen_out, mut seen)?
                 }
             },
             .None => (),
@@ -5809,7 +5823,8 @@ priv fn emit_java_dex_edge_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, 
     let mut_edges: u64 = 0u64
     let static_jars: Vec<str> = []
     let seen_static: Map<u64, bool> = Map.new<u64, bool>()
-    java_static_jars_c(g, idx, c, mut cache, mut static_jars, mut seen_static)?
+    let seen_out_static: Map<str, bool> = Map.new<str, bool>()
+    java_static_jars_c(g, idx, c, mut cache, mut static_jars, mut seen_out_static, mut seen_static)?
     let dex_ins: Vec<str> = [classes_jar.clone()]
     if static_jars.len() > 0 {
         let merged_static: str = "$gd/${inst.base}-static-merged.jar"
@@ -6822,7 +6837,8 @@ priv fn emit_android_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
     // unsigned apk, then sign (or copy when PRESIGNED).
     let static_jars: Vec<str> = []
     let seen_static: Map<u64, bool> = Map.new<u64, bool>()
-    java_static_jars_c(g, idx, c, mut cache, mut static_jars, mut seen_static)?
+    let seen_out_static: Map<str, bool> = Map.new<str, bool>()
+    java_static_jars_c(g, idx, c, mut cache, mut static_jars, mut seen_out_static, mut seen_static)?
     let dex_ins: Vec<str> = [classes_jar.clone()]
     if static_jars.len() > 0 {
         let merged_static: str = "$gd/${inst.base}-static-merged.jar"
