@@ -4931,8 +4931,10 @@ priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name:
     // Host referrers (genrules/tools consuming device-only deps
     // like apex_test via srcs) fall back to the primary device
     // variant last, mirroring Soong's cross-variant genrule deps
-    // (art-test-target-apex -> com.android.art.testing).
-    if from.os == hostv.os && from.os.len() > 0u64 && !(from.os == devv.os && from.arch == devv.arch) {
+    // (art-test-target-apex -> com.android.art.testing). Any
+    // non-device OS counts (linux_bionic/windows/darwin cross-host
+    // variants of device-only consumers, e.g. libstatic_rustlibs_for_make).
+    if from.os.len() > 0u64 && from.os != devv.os {
         bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: "", sdk: from.sdk })
         bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: "", sdk: false })
     }
