@@ -3578,6 +3578,27 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             from_mk: false,
         })
     }
+    // Soong precedence: an Android.bp module wins over the
+    // same-named Android.mk translation in the same directory
+    // (e.g. hs20-osu-client, defined in wpa_supplicant_8's
+    // Android.bp and also translated from its Android.mk): drop
+    // the mk copy so strict duplicate checks don't fire.
+    let bp_keys: Map<str, bool> = Map.new<str, bool>()
+    for m in raw {
+        if !m.from_mk {
+            bp_keys.insert("${m.dir}\u{1}${m.name}", true)
+        }
+    }
+    if bp_keys.len() > 0u64 {
+        let kept: Vec<Module> = []
+        for m in move raw {
+            if m.from_mk && bp_keys.contains("${m.dir}\u{1}${m.name}".clone()) {
+                continue
+            }
+            kept.push(m)
+        }
+        raw = kept
+    }
     let ns_defs: Map<str, Vec<str>> = build_namespace_defs(raw)
     let pkg_defs: Map<str, Vec<str>> = build_package_defs(raw)
     let index: Map<str, u64> = Map.with_capacity(raw.len())
