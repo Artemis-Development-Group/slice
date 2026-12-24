@@ -3598,9 +3598,18 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                     // soong_config_module_type registered from
                     // several bionic packages) dedupe silently
                     // even in strict mode; only differing
-                    // definitions conflict.
+                    // definitions conflict. Differing definitions
+                    // in different directories (packages) coexist
+                    // in Soong: per-package registrations
+                    // (custom_bootclasspath_fragment in Uwb vs Nfc;
+                    // per-arch vndk_prebuilt_shared snapshots under
+                    // prebuilts/vndk/v31/{arm,arm64}). The
+                    // dir-scoped registry and namespace-aware
+                    // lookup keep them apart, so warn, don't fail.
+                    // Same-directory differing duplicates still fail.
                     let identical: bool = Value.render(.Struct(raw[existing].props.clone())) == Value.render(.Struct(raw[i].props.clone()))
-                    if c.lenient || identical {
+                    let scoped_type: bool = raw[existing].dir != raw[i].dir
+                    if c.lenient || identical || scoped_type {
                         let msg: str = "duplicate module name `$name` of kind ${raw[i].kind} in ${raw[i].dir} (first definition wins)"
                         if !dup_seen.contains(msg) {
                             dup_seen.insert(msg.clone(), true)
