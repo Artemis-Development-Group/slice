@@ -7,9 +7,17 @@ v0.0.21; also builds on 0.0.19). It parses `Android.bp` (+ a native
 Ninja manifest. Goals: 100% Soong parity, faster than Soong,
 <16 GiB RAM.
 
-## Status (2026-12-23, round 7 landed, `c111d98`)
+## Status (2026-12-23, round 9 strict-mode work in progress)
 
-- `blood check` passes; **254/254 tests pass** (native).
+Round 9 landed a series of ~27 strict-mode blocker fixes
+(`869d24d..494723f`; HEAD moves fast — see `git log`, do not pin a
+hash here). Strict full-tree generation is still in progress,
+driven blocker-by-blocker; current known frontier: `apex_test`
+resolution from a `cc_genrule`, then unknown remaining blockers.
+Lenient full-tree generation already works (numbers below).
+
+- `blood check` passes; **254 tests pass** (native, at round 8;
+  round-9 work is probe-driven — re-run `blood test` when quiet).
 - Full-tree generation over artemisOS (15,643 `Android.bp`, 64
   `Android.mk`, ~66,837 modules): 70,212 instances, 499,835 edges,
   **7.7 GiB peak RSS** (lenient). An earlier uncontended run took
@@ -22,7 +30,7 @@ Ninja manifest. Goals: 100% Soong parity, faster than Soong,
 - Git: `origin` = Artemis-Development-Group/slice, commits authored
   as GuestyMC (git config already set). **Never commit
   `.slice-trial/`** (toolchains, reference clone, multi-GB trial
-  outputs). HEAD: `51dec54` (README refresh).
+  outputs). HEAD moves fast — see `git log` (do not pin a hash here).
 
 ## Building & testing Slice
 
@@ -127,14 +135,18 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 
 Encounter-driven from here — run strict generation + real compiles,
 fix the top blocker, repeat:
-1. Strict-mode (non-lenient) full-tree generation: config
-   completeness, differing-duplicate errors, Kati-only constructs.
+1. **Finish strict-mode (non-lenient) full-tree generation** —
+   in progress in round 9 (~27 blocker fixes landed; frontier:
+   `apex_test` resolution from a `cc_genrule`, then unknown). Keep
+   fix-one-blocker-at-a-time (probe loop below); config completeness,
+   differing-duplicate errors, and Kati-only constructs surface here.
 2. Compile at scale with the real sysroot/tools (thousands of edges);
-   every leaf target so far is a small subset.
+   every leaf target so far is a small subset — not yet done.
 3. Edge-parity gaps vs Soong: java (largest), copy_prebuilt, aidl,
    aconfig, license_metadata, cc_compile variants, kotlin, dex.
-4. Missing machinery: dexpreopt, R8 shrinking, aapt2 splits/
-   overlays/RRO variants, bootclasspath modeling, sanitize/LTO/
+4. Missing/minimal machinery: dexpreopt stamps, R8 edge, and aapt2
+   splits/overlays landed **minimal** in round 8 (`d41d9bb`) — full
+   fidelity still open; bootclasspath modeling, sanitize/LTO/
    native-bridge/host-cross dep transitions in families `find_inst`
    (graph side done), apex validation/compression completeness,
    HIDL companions graph-side, packaging/dist/image assembly.
@@ -143,7 +155,51 @@ fix the top blocker, repeat:
    generation perf (glob expansion in `module_outputs`/`src_files`
    is the known hot spot; graph+emit stages dominate when uncontended).
 
+Strict-probe loop (round 9 onward): one blocker at a time — run a
+strict probe, fix only the top blocker, re-probe. Always
+`nice -n 10`, always a NEW unique dir
+(`.slice-trial/strict9-<n>-XXXXXX` via `mktemp -d`), never reuse an
+old out dir for a cold run, and **never run concurrent with the
+user's Soong/siso build or another Slice generation** (one heavy
+generator at a time; the machine swaps/freezes):
+
+```sh
+D=$(mktemp -d "$PWD/.slice-trial/strict9-XXXXXX")
+nice -n 10 /usr/bin/time -v ./slice -v --log "$D/slice.log" --force -j 32 \
+  --top /home/guesty/artemisOS --out "$D/out" > "$D/time.log" 2>&1
+```
+
 Conventions learned the hard way:
+- Round-9 resolution/visibility semantics (all landed): duplicates
+  are **package-scoped** (different packages coexist with a warning;
+  `.bp` wins over a same-dir `Android.mk` translation); release-flag
+  defaults come from `build/release/flag_declarations/*.textproto`;
+  product variables fall back to `<top>/out/soong` variables files;
+  bare dep names prefer the same package (dir-keyed map);
+  `#impl`/`#stub` dep suffixes are stripped; visibility
+  pseudo-targets (`//visibility:...`, `:__subpackages__`) are not
+  module deps; cycle errors print the DFS path. `recovery:true` and
+  device-tests-only modules get no host variant; host referrers fall
+  back to the primary device variant.
+- Visibility dep-tag exemptions (round 9): strict visibility is NOT
+  enforced for `phony` `required` deps, genrule `tools`/`tool_files`,
+  bootclasspath fragments, `ndk_translation_package` deps, deps on
+  prebuilt / `java_import` / `android_app_certificate` / `apex_key`
+  targets, `certificate:` deps, and `from_mk` (Android.mk-originated)
+  edges. Semantics: same-package always passes;
+  `//visibility:override` discards preceding rules; `any_*_partition`
+  rules modeled; inherited `:__subpackages__` resolves against the
+  **defining** package; relative entries are defining-package-relative
+  and compared as top-relative dirs.
+- Discovery (round 9): `Android.bp` files plus Blueprint
+  `build=[...]`-listed sibling `.bp` files are loaded (NOT every
+  `*.bp`: fragments like crosvm's cargo2android_arch.bp are not
+  standalone and must be skipped).
+- Synthesized modules (never declared in-tree): versioned-AIDL
+  companions (round 8); `java_sdk_library` stub-scope companions,
+  `sdk_<kind>_current_<base>` snapshots, and `dump-oat-<image>`
+  phonies (round 9). Keep synthesized clones free of inherited dep
+  props that would create self-cycles.
 - Identical duplicate module definitions dedupe even in strict mode;
   differing duplicates still error. `--lenient` additionally
   downgrades unknown deps / unsupported `.mk` / per-file `.bp`

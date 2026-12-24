@@ -2007,3 +2007,356 @@ test "package default_visibility private blocks cross-package deps" {
     assert err
 }
 
+// ---------------------------------------------------------------------
+// Round 9 (strict-mode) regression coverage (helpers prefixed r9_):
+// package-scoped duplicates, BP-over-MK precedence, visibility
+// exemptions/semantics, variant suppression, same-package dep
+// preference, #impl/#stub stripping, and synthesized companions
+// (sdk stubs / sdk_<kind>_current_ snapshots / dump-oat-<image>).
+// ---------------------------------------------------------------------
+
+priv fn r9_find_dir(g: Graph, name: str, dir: str) -> u64 {
+    let i: u64 = 0u64
+    while i < g.instances.len() {
+        if g.instances[i].base == name && g.instances[i].module.dir == dir {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn r9_count_dir(g: Graph, name: str, dir: str) -> u64 {
+    let n: u64 = 0u64
+    for inst in g.instances {
+        if inst.base == name && inst.module.dir == dir {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn r9_gen(dir: str, name: str, deps: Vec<str>) -> Module {
+    let m: Module = with_prop(mod1("genrule", name.clone(), dir.clone()), "out", strs_value(["${name}.out"]))
+    if deps.len() > 0u64 {
+        with_prop(m, "deps", strs_value(deps))
+    } else {
+        m
+    }
+}
+
+priv fn r9_cc_lib(dir: str, name: str, src: str, deps: Vec<str>) -> Module {
+    let m: Module = with_prop(mod1("cc_library", name.clone(), dir.clone()), "srcs", strs_value([src.clone()]))
+    if deps.len() > 0u64 {
+        with_prop(m, "shared_libs", strs_value(deps))
+    } else {
+        m
+    }
+}
+
+test "round9 differing same-kind duplicates in different dirs coexist strict" {
+    let a: Module = r9_cc_lib("pkgA", "libdup", "a.c", [])
+    let b: Module = r9_cc_lib("pkgB", "libdup", "b.c", [])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [a, b], test_config(), [], true)? }
+    // Both copies instance (device + host each) and the clash is a
+    // warning, not a strict failure.
+    assert gt_warn_has(g.clone(), "duplicate module name `libdup` of kind cc_library")
+    assert r9_count_dir(g.clone(), "libdup", "pkgA") == 2u64
+    assert r9_count_dir(g.clone(), "libdup", "pkgB") == 2u64
+    let ia: u64 = r9_find_dir(g.clone(), "libdup", "pkgA")
+    let ib: u64 = r9_find_dir(g.clone(), "libdup", "pkgB")
+    assert ia > 0u64 && ib > 0u64 && ia != ib
+    // Contrast (covered at line ~877 too): same-dir differing
+    // duplicates still fail strict.
+    let s1: Module = r9_cc_lib("pkgA", "libdup", "a.c", [])
+    let s2: Module = r9_cc_lib("pkgA", "libdup", "z.c", [])
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(move [s1, s2], test_config(), [], true) }
+    assert err
+}
+
+test "round9 bp module wins over same-dir mk module of same name" {
+    let bpmod: Module = r9_cc_lib("pkg", "libboth", "bp.c", [])
+    let mkmod: Module = r9_cc_lib("pkg", "libboth", "mk.c", [])
+    mkmod.from_mk = true
+    // Strict build must succeed (mk copy dropped before the
+    // duplicate check) and only the bp definition instances.
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [bpmod, mkmod], test_config(), [], true)? }
+    assert gt_count_name(g.clone(), "libboth") == 2u64
+    let i: u64 = gt_find_variant(g.clone(), "libboth", "android", "arm64") - 1u64
+    assert !g.instances[i].module.from_mk
+    assert g.instances[i].module.list_prop("srcs").contains("bp.c")
+    assert !g.instances[i].module.list_prop("srcs").contains("mk.c")
+}
+
+test "round9 same-dir dep allowed despite restrictive visibility list" {
+    let tgt: Module = with_prop(r9_gen("pkgA", "restrictarget", []), "visibility", strs_value(["//pkgElsewhere"]))
+    // Same package: always allowed, whatever the list says.
+    let local: Module = r9_gen("pkgA", "local_restrict_cons", [":restrictarget"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [tgt.clone(), local], test_config(), [], true)? }
+    let iloc: u64 = gt_find(g.clone(), "local_restrict_cons") - 1u64
+    let itgt: u64 = gt_find(g.clone(), "restrictarget") - 1u64
+    assert g.deps[iloc].contains(itgt)
+    // Cross-package control: //pkgElsewhere does not list pkgB.
+    let remote: Module = r9_gen("pkgB", "remote_restrict_cons", [":restrictarget"])
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(move [tgt, remote], test_config(), [], true) }
+    assert err
+}
+
+test "round9 phony required deps are exempt from visibility" {
+    let tgt: Module = with_prop(r9_gen("pkgA", "ahatlike", []), "visibility", strs_value(["//visibility:private"]))
+    let ph: Module = with_prop(mod1("phony", "toolgroup", "pkgB"), "required", strs_value([":ahatlike"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [tgt, ph], test_config(), [], true)? }
+    let iph: u64 = gt_find(g.clone(), "toolgroup") - 1u64
+    let itgt: u64 = gt_find(g.clone(), "ahatlike") - 1u64
+    assert g.deps[iph].contains(itgt)
+}
+
+test "round9 inherited subpackages default resolves vs defining package" {
+    // Package pkgA declares :__subpackages__; the target lives in
+    // pkgA/sub, so the rule resolves against pkgA (the defining
+    // package), covering pkgA/other but not pkgB.
+    let pkg: Module = with_prop(mod1("package", "default_subpkg", "pkgA"), "default_visibility", strs_value([":__subpackages__"]))
+    let tgt: Module = r9_gen("pkgA/sub", "subtarget", [])
+    let inside: Module = r9_gen("pkgA/other", "inside_cons", [":subtarget"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [pkg.clone(), tgt.clone(), inside], test_config(), [], true)? }
+    let iin: u64 = gt_find(g.clone(), "inside_cons") - 1u64
+    let itgt: u64 = gt_find(g.clone(), "subtarget") - 1u64
+    assert g.deps[iin].contains(itgt)
+    let outside: Module = r9_gen("pkgB", "outside_cons", [":subtarget"])
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(move [pkg, tgt, outside], test_config(), [], true) }
+    assert err
+}
+
+test "round9 visibility override discards preceding defaults rules" {
+    let defs: Module = with_prop(mod1("cc_defaults", "vis_defaults", "pkgA"), "visibility", strs_value(["//visibility:private"]))
+    let lib: Module = r9_cc_lib("pkgA", "liboverride", "x.c", [])
+    lib = with_prop(lib, "defaults", strs_value(["vis_defaults"]))
+    lib = with_prop(lib, "visibility", strs_value(["//visibility:override"]))
+    let remote: Module = r9_gen("pkgB", "override_cons", [":liboverride"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [defs, lib, remote], test_config(), [], true)? }
+    // Defaults prepended their private rule; override discarded it,
+    // leaving the list effectively unspecified (public), so the
+    // cross-package dep survives strict visibility.
+    let ilib: u64 = gt_find_variant(g.clone(), "liboverride", "android", "arm64") - 1u64
+    assert g.instances[ilib].module.list_prop("visibility").contains("//visibility:private")
+    assert g.instances[ilib].module.list_prop("visibility").contains("//visibility:override")
+    let icons: u64 = gt_find(g.clone(), "override_cons") - 1u64
+    // Common (arch-less) referrers resolve common > host > primary
+    // device, so the edge may land on either liboverride variant;
+    // what matters is that it survived strict visibility at all.
+    assert g.deps[icons].len() == 1u64
+    assert g.instances[g.deps[icons][0]].base == "liboverride"
+    // Rules after the override still apply: private after override
+    // rejects the same cross-package dep.
+    let lib2: Module = r9_cc_lib("pkgA", "liboverride2", "y.c", [])
+    lib2 = with_prop(lib2, "visibility", strs_value(["//pkgZ", "//visibility:override", "//visibility:private"]))
+    let remote2: Module = r9_gen("pkgB", "override_cons2", [":liboverride2"])
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(move [lib2, remote2], test_config(), [], true) }
+    assert err
+}
+
+test "round9 any_system_partition visibility allows system image depender only" {
+    let tgt: Module = with_prop(r9_gen("pkgA", "systarget", []), "visibility", strs_value(["//visibility:any_system_partition"]))
+    let sysimg: Module = with_prop(mod1("android_system_image", "sysimg", "pkgB"), "deps", strs_value([":systarget"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [tgt.clone(), sysimg], test_config(), [], true)? }
+    let isys: u64 = gt_find(g.clone(), "sysimg") - 1u64
+    let itgt: u64 = gt_find(g.clone(), "systarget") - 1u64
+    assert g.deps[isys].contains(itgt)
+    let vendimg: Module = with_prop(mod1("android_vendor_image", "vendimg", "pkgB"), "deps", strs_value([":systarget"]))
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(move [tgt, vendimg], test_config(), [], true) }
+    assert err
+}
+
+test "round9 certificate apex_key and prebuilt targets exempt from visibility" {
+    let cert: Module = with_prop(with_prop(mod1("android_app_certificate", "cert1", "pkgA"), "certificate", .Str("platform")), "visibility", strs_value(["//visibility:private"]))
+    let key: Module = with_prop(mod1("apex_key", "key1", "pkgA"), "visibility", strs_value(["//visibility:private"]))
+    let preb: Module = with_prop(with_prop(mod1("prebuilt_etc", "preb1", "pkgA"), "src", .Str("preb.txt")), "visibility", strs_value(["//visibility:private"]))
+    let cons: Module = r9_gen("pkgB", "exempt_cons", [":cert1", ":key1", ":preb1"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [cert, key, preb, cons], test_config(), [], true)? }
+    let icons: u64 = gt_find(g.clone(), "exempt_cons") - 1u64
+    assert g.deps[icons].contains(gt_find(g.clone(), "cert1") - 1u64)
+    assert g.deps[icons].contains(gt_find(g.clone(), "key1") - 1u64)
+    assert g.deps[icons].contains(gt_find(g.clone(), "preb1") - 1u64)
+}
+
+test "round9 genrule tools and tool_files deps exempt from visibility" {
+    let t1: Module = with_prop(r9_gen("pkgA", "toolmod1", []), "visibility", strs_value(["//visibility:private"]))
+    let t2: Module = with_prop(r9_gen("pkgA", "toolmod2", []), "visibility", strs_value(["//visibility:private"]))
+    let g1: Module = r9_gen("pkgB", "uses_tools", [])
+    g1 = with_prop(g1, "tools", strs_value([":toolmod1"]))
+    g1 = with_prop(g1, "tool_files", strs_value([":toolmod2"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [t1, t2, g1], test_config(), [], true)? }
+    let icons: u64 = gt_find(g.clone(), "uses_tools") - 1u64
+    assert g.deps[icons].contains(gt_find(g.clone(), "toolmod1") - 1u64)
+    assert g.deps[icons].contains(gt_find(g.clone(), "toolmod2") - 1u64)
+}
+
+test "round9 bootclasspath fragment deps exempt from visibility" {
+    let api: Module = with_prop(with_prop(mod1("java_library", "apilib", "pkgA"), "srcs", strs_value(["Api.java"])), "visibility", strs_value(["//visibility:private"]))
+    let frag: Module = with_prop(mod1("bootclasspath_fragment", "myfragment", "pkgB"), "fragments", strs_value([":apilib"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [api, frag], test_config(), [], true)? }
+    let ifrag: u64 = gt_find(g.clone(), "myfragment") - 1u64
+    let iapi: u64 = gt_find(g.clone(), "apilib") - 1u64
+    assert g.deps[ifrag].contains(iapi)
+}
+
+test "round9 visibility entries are not collected as dep names" {
+    let lic: Module = with_prop(mod1("license", "art_license_r9", "pkgA"), "visibility", strs_value([":__subpackages__"]))
+    lic = with_prop(lic, "default_visibility", strs_value([":__subpackages__"]))
+    let known: Map<str, bool> = gt_known_map(["__subpackages__", "art_license_r9"])
+    let names: Vec<str> = dep_names(lic, known)
+    assert !names.contains("__subpackages__")
+    // End to end: the pseudo-target must not become an unknown-dep
+    // strict failure.
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lic], test_config(), [], true)? }
+    assert g.instances.len() == 1u64
+    assert gt_edges_total(g.clone()) == 0u64
+}
+
+test "round9 recovery true cc_binary gets no host variant unless host_supported" {
+    let bin: Module = with_prop(gt_depmod("cc_binary", "recbin", []), "recovery", .Bool(true))
+    let g1: Graph = provide { std.tasks.PoolTasks } { graph_of(move [bin], test_config(), [], true)? }
+    assert gt_find_variant(g1.clone(), "recbin", "android", "arm64") > 0u64
+    assert gt_find_variant(g1.clone(), "recbin", "linux", "x86_64") == 0u64
+    assert gt_count_name(g1.clone(), "recbin") == 1u64
+    // Explicit host_supported wins over the recovery suppression.
+    let bin2: Module = gt_depmod("cc_binary", "recbinhost", [])
+    bin2 = with_prop(bin2, "recovery", .Bool(true))
+    bin2 = with_prop(bin2, "host_supported", .Bool(true))
+    let g2: Graph = provide { std.tasks.PoolTasks } { graph_of(move [bin2], test_config(), [], true)? }
+    assert gt_find_variant(g2.clone(), "recbinhost", "linux", "x86_64") > 0u64
+    assert gt_find_variant(g2.clone(), "recbinhost", "android", "arm64") > 0u64
+}
+
+test "round9 device-tests-only cc_test gets no host variant" {
+    let t: Module = gt_depmod("cc_test", "devonlytest", [])
+    t = with_prop(t, "test_suites", strs_value(["device-tests"]))
+    let g1: Graph = provide { std.tasks.PoolTasks } { graph_of(move [t], test_config(), [], true)? }
+    assert gt_find_variant(g1.clone(), "devonlytest", "android", "arm64") > 0u64
+    assert gt_find_variant(g1.clone(), "devonlytest", "linux", "x86_64") == 0u64
+    // Adding a host-ish suite restores the host variant.
+    let t2: Module = gt_depmod("cc_test", "mixedtest", [])
+    t2 = with_prop(t2, "test_suites", strs_value(["device-tests", "host-tests"]))
+    let g2: Graph = provide { std.tasks.PoolTasks } { graph_of(move [t2], test_config(), [], true)? }
+    assert gt_find_variant(g2.clone(), "mixedtest", "linux", "x86_64") > 0u64
+    assert gt_find_variant(g2.clone(), "mixedtest", "android", "arm64") > 0u64
+}
+
+test "round9 host referrer dep on device-only module resolves via device fallback" {
+    let lib: Module = r9_cc_lib("pkg", "libdevonly", "dev.c", [])
+    lib = with_prop(lib, "host_supported", .Bool(false))
+    let hosttool: Module = with_prop(mod1("cc_binary_host", "hosttool", "pkg"), "shared_libs", strs_value(["libdevonly"]))
+    hosttool = with_prop(hosttool, "srcs", strs_value(["h.c"]))
+    let gen: Module = r9_gen("pkg", "devgen", [":libdevonly"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib, hosttool, gen], test_config(), [], true)? }
+    let idev: u64 = gt_find_variant(g.clone(), "libdevonly", "android", "arm64")
+    assert idev > 0u64
+    assert gt_find_variant(g.clone(), "libdevonly", "linux", "x86_64") == 0u64
+    let ihost: u64 = gt_find_variant(g.clone(), "hosttool", "linux", "x86_64") - 1u64
+    assert g.deps[ihost].contains(idev - 1u64)
+    let igen: u64 = gt_find(g.clone(), "devgen") - 1u64
+    assert g.deps[igen].contains(idev - 1u64)
+}
+
+test "round9 bare dep prefers same-package copy over first-registered global" {
+    // pkgA copy registers first (the legacy global map would pick
+    // it); a bare dep from pkgB must still get pkgB's copy.
+    let a_copy: Module = r9_gen("pkgA", "sharedgen", [])
+    let b_copy: Module = r9_gen("pkgB", "sharedgen", [])
+    let cons_a: Module = r9_gen("pkgA", "cons_a_r9", ["sharedgen"])
+    let cons_b: Module = r9_gen("pkgB", "cons_b_r9", ["sharedgen"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [a_copy, b_copy, cons_a, cons_b], test_config(), [], true)? }
+    let ia: u64 = r9_find_dir(g.clone(), "sharedgen", "pkgA")
+    let ib: u64 = r9_find_dir(g.clone(), "sharedgen", "pkgB")
+    assert ia > 0u64 && ib > 0u64 && ia != ib
+    let ica: u64 = gt_find(g.clone(), "cons_a_r9") - 1u64
+    assert g.deps[ica].contains(ia - 1u64)
+    assert !g.deps[ica].contains(ib - 1u64)
+    let icb: u64 = gt_find(g.clone(), "cons_b_r9") - 1u64
+    assert g.deps[icb].contains(ib - 1u64)
+    assert !g.deps[icb].contains(ia - 1u64)
+}
+
+test "round9 dep names strip impl and stub suffixes" {
+    let m: Module = gt_depmod("cc_binary", "artd_like", [])
+    m = with_prop(m, "shared_libs", strs_value(["libfoo#impl", "libbar#stub", ":libbaz#impl", "//pkgA:libqux#stub", "libfoo"]))
+    let known: Map<str, bool> = gt_known_map(["libfoo", "libbar", "libbaz", "libqux"])
+    let names: Vec<str> = dep_names(m, known)
+    assert names.contains("libfoo")
+    assert names.contains("libbar")
+    assert names.contains("libbaz")
+    assert names.contains("//pkgA:libqux")
+    let i: u64 = 0u64
+    while i < names.len() {
+        assert !names[i].contains("#")
+        i += 1u64
+    }
+    // End to end strict: bare and colon #-suffixed refs resolve to
+    // the base modules.
+    let foo: Module = r9_cc_lib("pkg", "libdexfile", "dex.c", [])
+    let tool: Module = gt_depmod("cc_binary", "artd_r9", [])
+    tool = with_prop(tool, "shared_libs", strs_value(["libdexfile#impl", ":libdexfile#stub"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [foo, tool], test_config(), [], true)? }
+    let idev: u64 = gt_find_variant(g.clone(), "libdexfile", "android", "arm64") - 1u64
+    let itool: u64 = gt_find_variant(g.clone(), "artd_r9", "android", "arm64") - 1u64
+    assert g.deps[itool].contains(idev)
+}
+
+test "round9 java_sdk_library synthesizes stubs and sdk-current companions" {
+    let text: str = "java_library {\n    name: \"otherlib_r9\",\n    srcs: [\"Other.java\"],\n}\njava_sdk_library {\n    name: \"minisdk_r9\",\n    srcs: [\"Mini.java\"],\n    stub_only_libs: [\"otherlib_r9\"],\n}\njava_sdk_library_import {\n    name: \"imp_r9\",\n    jars: [\"imp.jar\"],\n}\njava_library {\n    name: \"sdkconsumer_r9\",\n    srcs: [\"Cons.java\"],\n    libs: [\":minisdk_r9.stubs.module_lib\", \":minisdk_r9.stubs\", \":minisdk_r9.stubs.exportable.system_server\", \":sdk_module-lib_current_minisdk_r9\", \":sdk_public_current_minisdk_r9\", \":imp_r9.stubs.module_lib\"],\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    // Stub-scope companions for every scope, exportable or not.
+    assert gt_find(g.clone(), "minisdk_r9.stubs") > 0u64
+    assert gt_find(g.clone(), "minisdk_r9.stubs.system") > 0u64
+    assert gt_find(g.clone(), "minisdk_r9.stubs.test") > 0u64
+    assert gt_find(g.clone(), "minisdk_r9.stubs.module_lib") > 0u64
+    assert gt_find(g.clone(), "minisdk_r9.stubs.system_server") > 0u64
+    assert gt_find(g.clone(), "minisdk_r9.stubs.exportable") > 0u64
+    assert gt_find(g.clone(), "minisdk_r9.stubs.exportable.module_lib") > 0u64
+    // Snapshot companions named sdk_<kind>_current_<base>.
+    assert gt_find(g.clone(), "sdk_public_current_minisdk_r9") > 0u64
+    assert gt_find(g.clone(), "sdk_module-lib_current_minisdk_r9") > 0u64
+    assert gt_find(g.clone(), "sdk_system_current_minisdk_r9") > 0u64
+    // Import parents synthesize stubs companions too.
+    assert gt_find(g.clone(), "imp_r9.stubs.module_lib") > 0u64
+    assert gt_find(g.clone(), "sdk_public_current_imp_r9") > 0u64
+    // Scope/exportable markers on the clones; inherited dep props
+    // (stub_only_libs) are stripped so clones cannot cycle.
+    let iml: u64 = gt_find(g.clone(), "minisdk_r9.stubs.module_lib") - 1u64
+    assert g.instances[iml].module.str_prop("_stub_scope", "") == "module-lib"
+    assert !g.instances[iml].module.bool_prop("_stub_exportable", true)
+    assert !g.instances[iml].module.has_prop("stub_only_libs")
+    let iexp: u64 = gt_find(g.clone(), "minisdk_r9.stubs.exportable.system_server") - 1u64
+    assert g.instances[iexp].module.str_prop("_stub_scope", "") == "system-server"
+    assert g.instances[iexp].module.bool_prop("_stub_exportable", false)
+    // Deps on the synthesized names resolve strictly.
+    let icons: u64 = gt_find(g.clone(), "sdkconsumer_r9") - 1u64
+    assert g.deps[icons].contains(iml)
+    assert g.deps[icons].contains(iexp)
+    assert g.deps[icons].contains(gt_find(g.clone(), "sdk_module-lib_current_minisdk_r9") - 1u64)
+    assert g.deps[icons].contains(gt_find(g.clone(), "sdk_public_current_minisdk_r9") - 1u64)
+    assert g.deps[icons].contains(gt_find(g.clone(), "imp_r9.stubs.module_lib") - 1u64)
+}
+
+test "round9 dump-oat phony companions synthesized from boot images" {
+    let img_boot: Value = .Struct([Prop { name: "name", value: .Str("boot") }, Prop { name: "jars", value: strs_value(["core.jar"]) }])
+    let img_art: Value = .Struct([Prop { name: "name", value: .Str("art") }])
+    let boots: Module = with_prop(mod1("dex_bootjars", "bootjars_r9", "pkgA"), "images", .List([img_boot, img_art]))
+    let pho: Module = with_prop(mod1("phony", "dump-oat", "pkgB"), "required", strs_value(["dump-oat-boot", "dump-oat-art"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [boots, pho], test_config(), [], true)? }
+    let ib: u64 = gt_find(g.clone(), "dump-oat-boot")
+    let ia: u64 = gt_find(g.clone(), "dump-oat-art")
+    assert ib > 0u64 && ia > 0u64
+    assert g.instances[ib - 1u64].module.kind == "phony"
+    assert g.instances[ia - 1u64].module.kind == "phony"
+    let ipho: u64 = gt_find(g.clone(), "dump-oat") - 1u64
+    assert g.deps[ipho].contains(ib - 1u64)
+    assert g.deps[ipho].contains(ia - 1u64)
+    // No images prop: the default "boot" image still synthesizes.
+    let boots2: Module = mod1("art_boot_images", "artimages_r9", "pkgA")
+    let g2: Graph = provide { std.tasks.PoolTasks } { graph_of(move [boots2], test_config(), [], true)? }
+    assert gt_find(g2.clone(), "dump-oat-boot") > 0u64
+}
+
+

@@ -1497,3 +1497,58 @@ test "versioned aidl dep consumer compiles against the V1-java companion" {
         assert ctx.contains("srcjar")
     }
 }
+
+// ---------------------------------------------------------------------
+// Round 9: release-flag declaration textproto seeding
+// (Config.apply_release_flag_declaration). Declaration defaults fill
+// build_flags/build_flag_types for bool/string/int flags, but a value
+// already present (e.g. from soong.variables BuildFlags) always wins.
+// ---------------------------------------------------------------------
+
+test "round9 release flag declaration seeds bool string and int defaults" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    c.apply_release_flag_declaration("name: \"bool_flag_r9\"\ndescription: \"A bool flag.\"\nbool_value: true\n")
+    assert c.build_flag("bool_flag_r9") == "true"
+    assert c.build_flag_bool("bool_flag_r9")
+    assert c.build_flag_type("bool_flag_r9") == "bool"
+    c.apply_release_flag_declaration("name: \"bool_off_r9\"\nbool_value: false\n")
+    assert c.build_flag("bool_off_r9") == "false"
+    assert !c.build_flag_bool("bool_off_r9")
+    assert c.build_flag_type("bool_off_r9") == "bool"
+    c.apply_release_flag_declaration("name: \"string_flag_r9\"\nstring_value: \"release-value\"\n")
+    assert c.build_flag("string_flag_r9") == "release-value"
+    assert c.build_flag_type("string_flag_r9") == "string"
+    c.apply_release_flag_declaration("name: \"int_flag_r9\"\nint_value: 42\n")
+    assert c.build_flag("int_flag_r9") == "42"
+    assert c.build_flag_type("int_flag_r9") == "int"
+    c.apply_release_flag_declaration("name: \"neg_int_flag_r9\"\nint_value: -7\n")
+    assert c.build_flag("neg_int_flag_r9") == "-7"
+    // release_flag(...) selects in the graph read these seeded values.
+    assert c.build_flag("absent_flag_r9") == ""
+}
+
+test "round9 release flag declaration never overwrites existing values" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    // Simulate a soong.variables BuildFlags entry applied first.
+    c.build_flags.insert("seeded_r9".clone(), "from_soong_variables".clone())
+    c.build_flag_types.insert("seeded_r9".clone(), "string".clone())
+    c.apply_release_flag_declaration("name: \"seeded_r9\"\nbool_value: true\n")
+    assert c.build_flag("seeded_r9") == "from_soong_variables"
+    assert c.build_flag_type("seeded_r9") == "string"
+    // A declaration for the same flag with a different value kind
+    // still loses.
+    c.apply_release_flag_declaration("name: \"seeded_r9\"\nstring_value: \"other\"\n")
+    assert c.build_flag("seeded_r9") == "from_soong_variables"
+}
+
+test "round9 release flag declaration without name or value is a no-op" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    c.apply_release_flag_declaration("bool_value: true\n")
+    assert c.build_flags.len() == 0u64
+    c.apply_release_flag_declaration("name: \"valueless_r9\"\ndescription: \"no value field\"\n")
+    assert c.build_flag("valueless_r9") == ""
+    assert !c.build_flags.contains("valueless_r9".clone())
+    assert c.build_flag_type("valueless_r9") == ""
+    c.apply_release_flag_declaration("")
+    assert c.build_flags.len() == 0u64
+}

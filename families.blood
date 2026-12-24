@@ -180,6 +180,12 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
             log_flush(mut lg)
         }
         let is_ndk: bool = g.instances[idx].module.kind == "ndk_library"
+        // java_sdk_library_import stubs/sdk companions legitimately
+        // share their scope's source jars with the parent and each
+        // other, but emit no edges for them (emit_java_c early-out);
+        // skipping them would drop their distinct license_metadata
+        // edges, which consumers reference as implicit deps.
+        let is_sdk_import: bool = g.instances[idx].module.kind == "java_sdk_library_import"
         let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
         let base: str = g.instances[idx].base.clone()
         match bases.get_cloned(base.clone()) {
@@ -203,7 +209,7 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
                 break
             }
         }
-        if dup && outs.len() > 0 && !is_ndk {
+        if dup && outs.len() > 0 && !is_ndk && !is_sdk_import {
             stat.dup_skipped += 1u64
             continue
         }
@@ -901,12 +907,28 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
     if kind == "ndk_library" {
         return companion_cc_outputs_c(g, idx, c, mut cache)?
     }
-    if kind == "apex" {
+    if kind == "apex" || kind == "apex_test" {
         let signed_path: str = apex_signed_path(c, inst)
         if m.bool_prop("compressible", false) {
             return [signed_path.clone(), apex_capex_path(signed_path)]
         }
         return [signed_path]
+    }
+    if kind == "phony" || kind == "phony_rule" {
+        // Marker consumed by emit_instance_inner_c's phony edge (and,
+        // for synthesized `dump-oat-<image>` companions, the only
+        // output: dep props are stripped, so the edge is an empty
+        // phony, which Ninja accepts). Returning the marker here is
+        // what makes the `<base>` phony alias exist at all: the alias
+        // pass emits `build <base>: phony <marker>` only for modules
+        // with non-empty outputs.
+        return ["${gen_dir(c, inst)}/${inst.base}.phony"]
+    }
+    if kind == "dex_bootjars" || kind == "art_boot_images" {
+        // Stamp only (see emit_boot_images_c): jar files ride on the
+        // stamp edge as inputs, never as outputs, or the decision
+        // pass's duplicate-output guard would suppress the stamp.
+        return ["${gen_dir(c, inst)}/${inst.base}.stamp"]
     }
     if kind == "apex_key" {
         let (pubk9, privk9) = apex_key_paths_c(g, idx, c, mut cache)?
@@ -1476,11 +1498,29 @@ priv fn sdk_snapshot_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCac
 /// Per-scope prebuilt jars of a java_sdk_library_import: every
 /// nested scope struct's `jars` list (plus a flat `jars`/`jar`
 /// fallback, java_import style). Source-relative, deduped.
+/// Graph-synthesized companions (`<base>.stubs[.exportable]<suffix>`
+/// and `sdk_<kind>_current_<base>`, carrying `_stub_scope` in dash
+/// form) are scoped to exactly that one scope struct — otherwise
+/// every companion would re-publish all scopes' jars to its
+/// consumers' classpaths. Prop names use underscores
+/// (`module_lib`/`system_server`), normalized here like
+/// `sdk_enabled_scopes` does for the source kind.
 priv fn sdk_library_import_outputs(m: Module) -> Vec<str> {
     let out: Vec<str> = []
+    let stub_scope: str = m.str_prop("_stub_scope", "")
     for p in m.props.view_of() {
         match p.value {
             .Struct(fields) => {
+                let scope: str = if p.name == "module_lib" {
+                    "module-lib".clone()
+                } else if p.name == "system_server" {
+                    "system-server".clone()
+                } else {
+                    p.name.clone()
+                }
+                if stub_scope.len() > 0 && scope != stub_scope {
+                    continue
+                }
                 for f in fields.view_of() {
                     if f.name == "jars" {
                         for s in value_strings(f.value.clone()) {
@@ -3789,8 +3829,11 @@ priv fn emit_instance_inner_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config,
     if kind.starts_with("cc_") && !kind.starts_with("cc_prebuilt") {
         return emit_cc_c(mut w, g, idx, c, mut cache)?
     }
-    if kind == "apex" {
+    if kind == "apex" || kind == "apex_test" {
         return emit_apex_c(mut w, g, idx, c, mut cache)?
+    }
+    if kind == "dex_bootjars" || kind == "art_boot_images" {
+        return emit_boot_images_c(mut w, g, idx, c, mut cache)?
     }
     if kind == "apex_key" {
         // Provider-only (key.go): resolved key source paths flow
@@ -3885,7 +3928,7 @@ priv fn emit_instance_inner_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config,
         write_edge(mut w, [marker], "phony", files, [])?
         return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     }
-    if kind == "phony" {
+    if kind == "phony" || kind == "phony_rule" {
         let ins: Vec<str> = dep_outputs_c(g, idx, c, mut cache)?
         write_edge(mut w, ["${gen_dir(c, inst)}/${inst.base}.phony"], "phony", ins, [])?
         return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
@@ -7786,7 +7829,7 @@ priv fn apex_all_certs_c(g: Graph, c: Config, mut cache: EmitCache) -> (Vec<str>
     let i: u64 = 0u64
     while i < g.instances.len() {
         let inst: Instance = g.instances[i]
-        if inst.module.kind == "apex" && g.keep[i] {
+        if (inst.module.kind == "apex" || inst.module.kind == "apex_test") && g.keep[i] {
             let (pem, _pk8, presigned, _imp) = apex_cert_paths_c(g, inst, c, mut cache)?
             if !presigned && pem.len() > 0 && !pems.contains(pem.clone()) {
                 pems.push(pem)
@@ -8191,6 +8234,100 @@ priv fn apex_file_contexts_src_c(g: Graph, inst: Instance, c: Config, mut cache:
     ""
 }
 
+/// One boot-image jar entry: `:ref`/`pkg:name` resolves to the
+/// referenced module's outputs, a bare known module name likewise,
+/// anything else is a plain path under the module dir.
+priv fn boot_jar_files_c(g: Graph, inst: Instance, raw: str, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    if raw.starts_with(":") || raw.contains(":") {
+        return ref_outputs_c(g, inst.variant, raw.clone(), c, mut cache)?
+    }
+    match find_inst(g, inst.variant, raw.clone(), c) {
+        .Some(jidx) => {
+            return module_outputs_c(g, jidx, c, mut cache)?
+        },
+        .None => (),
+    }
+    [join_fs(inst.module.dir, raw.clone())]
+}
+
+/// Jar files named by a `dex_bootjars`/`art_boot_images` module: the
+/// top-level `jars` list plus each `images[]` struct's `jars` list.
+/// Real-tree modules (build/soong/Android.bp) declare neither, so
+/// this is normally empty and the stamp edge stands alone.
+priv fn boot_image_jars_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let m: Module = inst.module
+    let out: Vec<str> = []
+    for raw in m.list_prop("jars") {
+        for f in boot_jar_files_c(g, inst, raw.clone(), c, mut cache)? {
+            if !out.contains(f.clone()) {
+                out.push(f.clone())
+            }
+        }
+    }
+    for p in m.props.view_of() {
+        if p.name == "images" {
+            match p.value.clone() {
+                .List(items) => {
+                    for it in items {
+                        if it is .Struct(fields) {
+                            for fld in fields.view_of() {
+                                if fld.name == "jars" {
+                                    match fld.value.clone() {
+                                        .List(jars) => {
+                                            for j in jars.view_of() {
+                                                let raw2: str = match j.clone() {
+                                                    .Str(s) => s.clone(),
+                                                    .Var(s) => s.clone(),
+                                                    _ => "".clone(),
+                                                }
+                                                if raw2.len() > 0u64 {
+                                                    for f2 in boot_jar_files_c(g, inst, raw2.clone(), c, mut cache)? {
+                                                        if !out.contains(f2.clone()) {
+                                                            out.push(f2.clone())
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        _ => (),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    out
+}
+
+/// `dex_bootjars` / `art_boot_images` emission (minimal): a real
+/// stamp edge (`slice_genrule` touch) over the declared image jars
+/// plus resolved dep outputs. Full dexpreopt (dex2oat boot image
+/// generation) is not modelled yet; the stamp keeps the module's
+/// `<base>` phony alias (`build dex_bootjars: phony <stamp>`, via
+/// module_outputs above) meaningful and buildable, and the
+/// synthesized `dump-oat-<image>` phony companions parse as plain
+/// empty phony edges.
+priv fn emit_boot_images_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let gd: str = gen_dir(c, inst)
+    let stamp: str = "$gd/${inst.base}.stamp"
+    let ins: Vec<str> = boot_image_jars_c(g, idx, c, mut cache)?
+    for o in dep_outputs_c(g, idx, c, mut cache)? {
+        if !ins.contains(o.clone()) {
+            ins.push(o.clone())
+        }
+    }
+    write_edge(mut w, [stamp.clone()], "slice_genrule", ins.clone(), [
+        Prop { name: "cmd", value: .Str("touch $stamp".clone()) },
+    ])?
+    EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+}
+
 priv fn emit_apex_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
@@ -8322,7 +8459,7 @@ priv fn emit_apex_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
         am_extra.push(am_path.clone())
         extra.push("--android_manifest $am_path")
     }
-    if m.bool_prop("test_apex", false) {
+    if m.bool_prop("test_apex", false) || m.kind == "apex_test" {
         extra.push("--test_only")
     }
     let pfs: str = m.str_prop("payload_fs_type", "")

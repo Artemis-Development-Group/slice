@@ -6,7 +6,7 @@ Items marked ✅ are implemented and tested; everything else is
 planned work, not vapour — the module/property model in `value.blood`
 was designed so each item slots in without restructuring.
 
-## Implemented in v0.1
+## Implemented in v0.1 (status as of 2026-12-23, rounds 7–9 in progress)
 
 - ✅ Blueprint (`.bp`) parser: modules, nested structs, lists, ints,
   bools, top-level variables with `+=`, `//` and `/* */` comments,
@@ -43,38 +43,79 @@ was designed so each item slots in without restructuring.
   `module-info.json`.
 - ✅ Streaming Ninja emission (1 MiB flush), target-directed module
   closure (only requested targets' dependencies are emitted).
+- ✅ Round 7 (`c111d98`): sanitize/LTO axes, AIDL companion synthesis,
+  `cc` stanzas/STL/version-script handling, java/android aapt2→javac
+  pipeline, apex completion, restricted `Android.mk` `$(shell)`
+  emulator + `inherit-product`.
+- ✅ Round 8 (`d41d9bb`, 254 tests): versioned AIDL companions,
+  aconfig/HIDL companions, `copy_prebuilt` two-edge install, license
+  metadata edges, **minimal** dexpreopt stamps, an R8 edge into APK
+  assembly, aapt2 splits/overlay `-R`, `javac -bootclasspath`, and a
+  broader deterministic `$(shell)` emulator (`find`/`ls`/`cat`/…)
+  that never executes commands. These dex/R8/split paths are present
+  but minimal — not yet validated for full Soong fidelity at scale.
+- ✅ Round 9 strict-mode series (`869d24d..494723f`, in progress;
+  lenient full-tree generation already works, strict generation is
+  being driven forward blocker-by-blocker — see Verification):
+  package-scoped duplicate modules coexist (warning, not failure);
+  `.bp` wins over a same-dir `Android.mk` translation; release-flag
+  defaults seeded from `build/release/flag_declarations/*.textproto`;
+  product variables fall back to `<top>/out/soong` variables files;
+  visibility semantics (same-package, `//visibility:override`
+  discarding preceding rules, `any_*_partition`, inherited
+  `:__subpackages__` resolved against the defining package,
+  top-relative dirs, and dep-tag exemptions — see `AGENTS.md`);
+  `recovery:true` / device-tests-only host-variant suppression;
+  host→primary-device dep fallback; same-package preference for bare
+  dep names (dir-keyed map); `#impl`/`#stub` dep-suffix stripping;
+  visibility pseudo-targets excluded from dep extraction; Blueprint
+  `build=[...]` sibling `.bp` discovery (and loading all `*.bp`, not
+  only `Android.bp`); synthesized modules (round 8: versioned AIDL;
+  round 9: `java_sdk_library` stub companions,
+  `sdk_<kind>_current_<base>` snapshots, `dump-oat-<image>` phonies);
+  cycle errors now print the DFS path.
 
 ## Parity work remaining
 
-### Soong module families not yet emitted (fall back to phony stubs today)
+### Soong module families: emitted, but depth/parity gaps remain
 
-- `apex` family (`apex`, `prebuilt_apex`, `apex_key`, `apex_set`,
-  `override_apex`, image/multilib variant machinery).
-- `android_app` full pipeline: `aapt2` resource compilation, APK
-  packaging/signing (`certificate`), `dex` via `d8`, splits.
-- `android_library`, `android_test`, `android_robolectric_test`,
-  `runtime_resource_overlay`, `override_*` types.
-- Java depth: `java_sdk_library` (stubs/impl variants), `android_library_import`
-  AARs, annotation `plugins`, `aidl`/`proto`/`logtags` source handling,
-  `kotlinc`, dexpreopt.
-- `rust_*` depth (proc-macro flag handling, edition/features, test
-  harness), `python_*`/`sh_*` depth, `aidl_interface`, `hidl_*` families.
-- `sdk`/`sdk_snapshot`/`module_exports`, `license`, `csuite_config`,
+Rounds 7–8 landed emitters/companions for the families below, so the
+list is now about fidelity and edge parity (Slice ~500k edges vs
+Soong ~1.69M on the same tree), not absence. Remaining gaps:
+
+- `apex` family: validation/compression completeness; image/multilib
+  machinery depth.
+- `android_app`: minimal dexpreopt stamps, R8 edge, aapt2
+  splits/overlays/RRO variants (round 8) — full dexpreopt, R8
+  shrinking, and split/overlay/RRO fidelity still open.
+- Java depth (largest edge gap): `java_sdk_library` stubs/impl
+  fidelity, `android_library_import` AARs, annotation `plugins`,
+  `kotlinc`, dex edges.
+- `copy_prebuilt`, `aidl`, `aconfig`, `license_metadata`,
+  `cc_compile` variants, kotlin: edge-parity gaps vs Soong.
+- `rust_*`/`python_*`/`sh_*` depth, `hidl_*` companions (graph side).
+- `sdk`/`sdk_snapshot`/`module_exports`, `csuite_config`,
   `vts_config`, selinux/bpf/vintf/xsd/kernel single-purpose types.
-- `cc` depth: `export_*` transitivity beyond one hop, `stl` selection,
-  `sanitize`/`lto`/`pgo` flag generation, version scripts, VNDK/LLNDK,
-  `sdk_version` stub variants, `apex_available` checking, `ndk_library`.
+- `cc` depth: `export_*` transitivity, VNDK/LLNDK, `sdk_version`
+  stub variants, `apex_available` checking, sanitize/LTO and
+  native-bridge/host-cross transitions in families `find_inst`
+  (graph side done).
 - `soong_config_*` depth: `soong_config_module_type_import`, declared
   value validation (`soong_config_string_variable` values).
-- Namespaces/visibility (`soong_namespace`, `//pkg:name` resolution,
-  `visibility` enforcement) — names resolve globally today.
+- Namespaces/visibility: **done in round 9** (same-package,
+  `override`, `any_*_partition`, inherited `:__subpackages__` vs
+  defining package, top-relative dirs, dep-tag exemptions) — residual
+  work is whatever strict full-tree probes still surface.
 - `select()` beyond `arch()`/`os()`/`target()`/`soong_config_variable`:
-  release flags, `+`-appending selects, `any @var: expr` binding.
+  release-flag *declaration defaults* landed in round 9; deeper
+  release-flag/`+`-appending select fidelity may remain.
 
 ### Android.mk depth (tier 1 → tier 2 → native parity)
 
-- `$(shell …)` evaluation with a Kati-style recorded stamp, instead of
-  refusing (today: tier-2 Kati fallback when available).
+- ✅ `$(shell …)` restricted emulator (rounds 7–8: deterministic
+  `find`/`ls`/`cat`/`head`/`tail`/`grep`/`wc` + pipelines, never
+  executes). Remaining: Kati-style recorded-stamp fidelity for
+  constructs outside the emulator (tier-2 Kati fallback when available).
 - Real `$(wildcard …)` results during evaluation (today patterns echo
   back and `srcs` globs expand at emission; assignments that branch on
   wildcard results can differ).
@@ -105,33 +146,33 @@ was designed so each item slots in without restructuring.
 
 ### Verification against real AOSP
 
-Status (2026-12-23): shallow subset cloned (build/, system/core,
-system/libbase, system/logging, system/libziparchive, system/extras,
-system/tools/mkbootimg, external/zlib+sqlite+fmtlib+boringssl+avb+
-lz4+libusb+googletest, packages/apps/Settings, frameworks/base —
-1,253+ `Android.bp` files). `slice --lenient` generates the full
-subset manifest (~9.9k edges, 25.5k-line `build.ninja`, second run
-no-op) with only warnings for out-of-subset deps. Compiled end-to-end
-from the subset: `mkbootfs`, `fastboot`, `zlib_bench`
-(`--target-os linux`), `mkbootimg` (python zipapp), and an Android
-arm64 `libz.so` (NDK sysroot via `--sysroot` + `android_cc` config).
-Remaining against this tree:
+Status (2026-12-23, rounds 7–9): `slice --lenient` generates the full
+artemisOS tree (15,643 `Android.bp`, 64 `Android.mk`, ~66,837 modules
+→ 70,212 instances, 499,835 edges, 7.7 GiB peak RSS; second run
+no-op). **Strict (non-lenient) full-tree generation is in progress**:
+round 9 fixed ~27 blockers one at a time (see Implemented above);
+the current known frontier is `apex_test` resolution from a
+`cc_genrule`, with the remaining blockers still unknown until probed.
+Compiled end-to-end so far are only leaf targets (`mkbootfs`,
+`fastboot`, `zlib_bench`, `mkbootimg`, and an Android arm64 `libz.so`
+vs the NDK sysroot) — compile-at-scale is **not yet done**, and
+full-image compilation is not done. Remaining against this tree:
 
-- Drive the unknown-type stub count (1,483 modules) toward zero:
-  apex family, java/app pipelines, aidl/hidl, sdk snapshots — see the
-  family list above, ordered by stub hits in the subset log.
-- Compile more host targets from the subset (done so far: mkbootfs,
-  fastboot, zlib_bench, mkbootimg, libz android), fixing header
-  propagation, genrule tools, and default-flag gaps as they surface.
-  Generation of the subset takes ~2 min cold; profile and speed up
-  `module_outputs`/`src_files` glob expansion (currently repeated
-  per instance) and the discovery hash walk.
+- Finish strict-mode full-tree generation (one blocker at a time;
+  frontier: `apex_test` from `cc_genrule`), then driven stub-count /
+  edge-parity reduction (java largest) against Soong's manifest.
+- Compile at scale with the real sysroot/tools (thousands of edges),
+  fixing header propagation, genrule tools, and default-flag gaps as
+  they surface; profile glob expansion in `module_outputs`/`src_files`.
 - Diff Slice's `build.ninja` edge set against Soong's for the same
-  tree (same outputs, modulo ordering) once `soong_build` is available
-  in-tree (needs the `build/soong` bootstrap + product config).
+  tree (same outputs, modulo ordering) — differ harness exists; the
+  ~1.69M-vs-~500k edge gap is concentrated in java/copy_prebuilt/
+  aidl/aconfig/license/cc_compile/kotlin/dex outputs.
 - Benchmark: clean generation time/RAM, null-run time, single-header
-  edit edge count (`ninja -d explain`), at 16 GiB budget. Measured
-  2026-12-23 on the subset (WSL2, cold out/): full generation
+  edit edge count (`ninja -d explain`), at 16 GiB budget. Historical,
+  measured 2026-12-23 on the pre-round-7 shallow subset (WSL2, cold
+  out/; superseded for generation by the full-tree lenient numbers
+  above): full generation
   **4m11s wall, 31 MB peak RSS**; no-op second run **0.9s, 14 MB**.
   Clean compiles: mkbootfs ~11s, fastboot ~2m16s (480 edges),
   zlib_bench ~13s, libz (android) ~2.5s, mkbootimg ~2s.
