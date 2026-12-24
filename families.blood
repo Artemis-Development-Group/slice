@@ -230,12 +230,30 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
     // order) into its own temp file with a private cache seeded by
     // that chunk's prefilled outputs; the main thread concatenates
     // chunk files in order, preserving byte-identical output.
+    // Large emits render SEQUENTIALLY into the main writer with the
+    // shared cache instead: no 23 GiB temp-file round-trip, and
+    // cc/java closures are computed once (shared cache) rather
+    // than once per chunk (private caches). At 133k instances the
+    // temp-file IO + recomputation dominated parallel render.
     let render_chunks: u64 = if render_idxs.len() == 0u64 {
         0u64
     } else {
         (render_idxs.len() + chunk_size - 1u64) / chunk_size
     }
-    if render_chunks > 0u64 {
+    if render_idxs.len() >= 4096u64 {
+        let rpos: u64 = 0u64
+        for ridx in render_idxs.view_of() {
+            let one: EmitStat = emit_instance_c(mut w, g, ridx, c, mut cache)?
+            stat.edges += one.edges
+            stat.unknown += one.unknown
+            stat.partial += one.partial
+            rpos += 1
+            if rpos % 5000u64 == 0u64 {
+                status(mut lg, "slice: emitting $rpos/${kept.len()} instances")
+                log_flush(mut lg)
+            }
+        }
+    } else if render_chunks > 0u64 {
         let chunk_outs: Vec<Map<u64, Vec<str>>> = []
         let cpos: u64 = 0u64
         while cpos < render_chunks {
