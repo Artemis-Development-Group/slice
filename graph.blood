@@ -2524,6 +2524,19 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
         out.push(hostv.clone())
         return out
     }
+    // prebuilt_build_tool is host-only in Soong (bison/m4/flex in
+    // prebuilts/build-tools): single host variant, so its
+    // `enabled: false` + `arch: {x86_64: {enabled: true}}` stanza
+    // applies on x86_64 hosts instead of dropping everywhere.
+    if etf_kind == "prebuilt_build_tool" {
+        match explicit_bool_prop(m, "device_supported") {
+            .Some(true) => (),
+            _ => {
+                out.push(hostv.clone())
+                return out
+            },
+        }
+    }
     // `apex`/`apex_test` take the arch-less common variant like
     // Soong (single android_common variant; arch multiplication
     // happens inside apex packaging over deps). Per-arch apex
