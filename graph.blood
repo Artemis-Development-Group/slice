@@ -87,7 +87,11 @@ pub fn is_defaults_kind(kind: str) -> bool {
 }
 
 pub fn is_cc_kind(kind: str) -> bool {
-    kind.starts_with("cc_")
+    // Custom cc kinds outside the cc_ prefix (libclang_rt_prebuilt_*
+    // in bionic) are still cc modules in Soong: per-arch variants
+    // with target.<os>_<arch> conditionals (enabled:false +
+    // target.android_arm.enabled:true would otherwise drop).
+    kind.starts_with("cc_") || kind.contains("_prebuilt_library_") || kind.contains("_prebuilt_binary")
 }
 
 /// The well-known system libraries that need no module in the tree.
