@@ -3301,10 +3301,18 @@ priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Ve
     let rel_from: str = rel_to_top(from_dir, top)
     let rel_target: str = rel_to_top(target.module.dir.clone(), top)
     let entries: Vec<str> = target.module.list_prop("visibility")
+    // Relative entries (`:`, `:__subpackages__`) resolve against
+    // the package that DEFINES the list: the target's own dir for
+    // its `visibility` prop, or the ancestor package whose
+    // `default_visibility` was inherited (e.g. :__subpackages__
+    // from external/conscrypt covers external/conscrypt/apex).
+    let rel_base: str = rel_target.clone()
     if entries.len() == 0u64 {
-        match pkg_defs.get_cloned(namespace_for_dir(target.module.dir.clone(), pkg_defs)) {
+        let def_dir: str = namespace_for_dir(target.module.dir.clone(), pkg_defs)
+        match pkg_defs.get_cloned(def_dir.clone()) {
             .Some(def) => {
                 entries = def
+                rel_base = rel_to_top(def_dir, top)
             },
             .None => (),
         }
@@ -3313,7 +3321,7 @@ priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Ve
         return true
     }
     for e in entries {
-        if vis_entry_allows(e.clone(), rel_target.clone(), rel_from.clone()) {
+        if vis_entry_allows(e.clone(), rel_base.clone(), rel_from.clone()) {
             return true
         }
     }
