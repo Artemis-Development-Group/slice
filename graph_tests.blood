@@ -2359,4 +2359,76 @@ test "round9 dump-oat phony companions synthesized from boot images" {
     assert gt_find(g2.clone(), "dump-oat-boot") > 0u64
 }
 
+// ---------------------------------------------------------------------
+// Round 9 synth companions (intended behavior; blocked until the
+// graph synthesizer lands each name form): from-text/from-source
+// stubs, sdk_<kind>_<level>_android snapshots, and apex-suffixed
+// <module>.apex companions. Name forms are the literal dep strings
+// bucketed from the lenient full-tree log (sdk_public_30_android.
+// test.base, sdk_system_current_android, libcom.android.sysprop.
+// apex, *.stubs[.scope].from-text/from-source referrers).
+// ---------------------------------------------------------------------
+
+test "round9 synth from-text and from-source stubs companions resolve" {
+    let text: str = "java_sdk_library {\n    name: \"android-non-updatable\",\n    srcs: [\"Api.java\"],\n}\njava_library {\n    name: \"stubconsumer_r9\",\n    srcs: [\"Cons.java\"],\n    libs: [\":android-non-updatable.stubs.from-text\", \":android-non-updatable.stubs.system.from-text\", \":android-non-updatable.stubs.test.from-text\", \":android-non-updatable.stubs.module_lib.from-text\", \":android-non-updatable.stubs.system_server.from-text\", \":android-non-updatable.stubs.from-source\", \":android-non-updatable.stubs.system.from-source\", \":android-non-updatable.stubs.module_lib.from-source\", \":android-non-updatable.stubs.exportable.from-source\", \":android-non-updatable.stubs.exportable.system.from-source\"],\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    assert gt_find(g.clone(), "android-non-updatable.stubs.from-text") > 0u64
+    assert gt_find(g.clone(), "android-non-updatable.stubs.system.from-text") > 0u64
+    assert gt_find(g.clone(), "android-non-updatable.stubs.test.from-text") > 0u64
+    assert gt_find(g.clone(), "android-non-updatable.stubs.module_lib.from-text") > 0u64
+    assert gt_find(g.clone(), "android-non-updatable.stubs.system_server.from-text") > 0u64
+    assert gt_find(g.clone(), "android-non-updatable.stubs.from-source") > 0u64
+    assert gt_find(g.clone(), "android-non-updatable.stubs.system.from-source") > 0u64
+    assert gt_find(g.clone(), "android-non-updatable.stubs.module_lib.from-source") > 0u64
+    assert gt_find(g.clone(), "android-non-updatable.stubs.exportable.from-source") > 0u64
+    assert gt_find(g.clone(), "android-non-updatable.stubs.exportable.system.from-source") > 0u64
+    // Deps on the synthesized names resolve strictly (no unknown-dep
+    // failure) and land on same-package instances.
+    let icons: u64 = gt_find(g.clone(), "stubconsumer_r9") - 1u64
+    assert g.deps[icons].contains(gt_find(g.clone(), "android-non-updatable.stubs.from-text") - 1u64)
+    assert g.deps[icons].contains(gt_find(g.clone(), "android-non-updatable.stubs.exportable.from-source") - 1u64)
+    let ift: u64 = gt_find(g.clone(), "android-non-updatable.stubs.from-text") - 1u64
+    assert g.instances[ift].module.dir == "pkg"
+}
+
+test "round9 synth sdk level android companions resolve" {
+    // Real-tree shapes: sdk_system_current_android (no base) and
+    // sdk_public_<level>_android.test.base/.test.runner. Parents are
+    // the platform sdk libraries the snapshots are taken of.
+    let text: str = "java_sdk_library {\n    name: \"android\",\n    srcs: [\"Api.java\"],\n}\njava_sdk_library {\n    name: \"android-non-updatable\",\n    srcs: [\"Api2.java\"],\n}\njava_library {\n    name: \"sdkandroidconsumer_r9\",\n    srcs: [\"Cons.java\"],\n    libs: [\"sdk_system_current_android\", \"sdk_public_30_android.test.base\", \"sdk_public_30_android.test.runner\", \"sdk_public_34_android.test.base\", \"sdk_public_34_android.test.runner\"],\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    assert gt_find(g.clone(), "sdk_system_current_android") > 0u64
+    assert gt_find(g.clone(), "sdk_public_30_android.test.base") > 0u64
+    assert gt_find(g.clone(), "sdk_public_30_android.test.runner") > 0u64
+    assert gt_find(g.clone(), "sdk_public_34_android.test.base") > 0u64
+    assert gt_find(g.clone(), "sdk_public_34_android.test.runner") > 0u64
+    let icons: u64 = gt_find(g.clone(), "sdkandroidconsumer_r9") - 1u64
+    assert g.deps[icons].contains(gt_find(g.clone(), "sdk_system_current_android") - 1u64)
+    assert g.deps[icons].contains(gt_find(g.clone(), "sdk_public_30_android.test.base") - 1u64)
+    assert g.deps[icons].contains(gt_find(g.clone(), "sdk_public_34_android.test.runner") - 1u64)
+}
+
+test "round9 synth apex-suffixed module.apex companion resolves" {
+    // Real-tree shape: apexd depends on the literal name
+    // `libcom.android.sysprop.apex` (apex variant of the sysprop cc
+    // library). The <module>.apex companion is synthesized for a
+    // native lib available in / contained in an apex.
+    let lib: Module = r9_cc_lib("pkg", "libapexfoo_r9", "foo.c", [])
+    lib = with_prop(lib, "apex_available", strs_value(["myapex_r9"]))
+    let key: Module = mod1("apex_key", "myapex_r9.key", "pkg")
+    let apexmod: Module = with_prop(mod1("apex", "myapex_r9", "pkg"), "native_shared_libs", strs_value(["libapexfoo_r9"]))
+    apexmod = with_prop(apexmod, "key", strs_value([":myapex_r9.key"]))
+    let cons: Module = gt_depmod("cc_binary", "apexconsumer_r9", [])
+    cons = with_prop(cons, "whole_static_libs", strs_value(["libapexfoo_r9.apex"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [lib, key, apexmod, cons], test_config(), [], true)? }
+    let icomp: u64 = gt_find_variant(g.clone(), "libapexfoo_r9.apex", "android", "arm64")
+    assert icomp > 0u64
+    assert g.instances[icomp - 1u64].module.dir == "pkg"
+    assert g.instances[icomp - 1u64].module.kind == "cc_library"
+    let icons: u64 = gt_find_variant(g.clone(), "apexconsumer_r9", "android", "arm64") - 1u64
+    assert g.deps[icons].contains(icomp - 1u64)
+}
+
 

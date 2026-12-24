@@ -1552,3 +1552,150 @@ test "round9 release flag declaration without name or value is a no-op" {
     c.apply_release_flag_declaration("")
     assert c.build_flags.len() == 0u64
 }
+
+// ---------------------------------------------------------------------
+// Round 9 emit dispatch: apex_test outputs, dump-oat phony targets,
+// phony module_outputs marker. Intended emitted text for the
+// families dispatch shapes (apex_test -> emit_apex_c signed .apex;
+// synthesized dump-oat-<image> phony companions -> phony alias).
+// ---------------------------------------------------------------------
+
+test "apex_test outputs include .apex path in emitted ninja" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/foo.c", "")?
+        std.sys.write_text("/pkg/testkey.pem", "")?
+        std.sys.write_text("/pkg/testkey.avbpubkey", "")?
+        std.sys.write_text("/pkg/apex_manifest.json", "")?
+        std.sys.write_text("/pkg/file_contexts", "")?
+        let text_bp: str = "apex_key {\n    name: \"myapextest.key\",\n    public_key: \"testkey.avbpubkey\",\n    private_key: \"testkey.pem\",\n}\ncc_library {\n    name: \"libfoo\",\n    srcs: [\"foo.c\"],\n    host_supported: false,\n}\napex_test {\n    name: \"myapextest\",\n    key: \":myapextest.key\",\n    manifest: \"apex_manifest.json\",\n    file_contexts: \"file_contexts\",\n    native_shared_libs: [\"libfoo\"],\n}\n"
+        let text: str = et_emit_graph_text(text_bp, "/build-apex-test.ninja")?
+        // Dispatch fix: apex_test reaches the apex emitter, whose
+        // signed output is the .apex path (not a generic stamp).
+        assert text.contains("myapextest.apex")
+        let apex_line: str = et_line_containing(text.clone(), "myapextest.apex")
+        assert apex_line.len() > 0u64
+        assert text.contains("slice_apexer") || text.contains("slice_avb_apex")
+    }
+}
+
+test "dump-oat-boot phony target emitted for dex_bootjars and art_boot_images probe shapes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        // Probe shape 1 (no images prop): both boot-image modules
+        // synthesize the default dump-oat-boot phony, consumed by a
+        // phony_rule requiring it.
+        let bp1: str = "dex_bootjars {\n    name: \"dex_bootjars_r9e\",\n    visibility: [\"//visibility:public\"],\n}\nart_boot_images {\n    name: \"art_boot_images_r9e\",\n    visibility: [\"//visibility:public\"],\n}\nphony_rule {\n    name: \"dump-oat\",\n    required: [\"dump-oat-boot\"],\n}\n"
+        let text1: str = et_emit_graph_text(bp1, "/build-dump-oat-1.ninja")?
+        assert text1.contains("build dump-oat-boot: phony")
+        assert text1.contains("build dump-oat: phony")
+        assert text1.contains("dump-oat-boot.phony")
+        // Probe shape 2 (named images): each declared image gets
+        // its own dump-oat-<image> phony alias target.
+        let bp2: str = "dex_bootjars {\n    name: \"dex_bootjars_named_r9e\",\n    images: [{name: \"boot\", jars: []}, {name: \"art\", jars: []}],\n}\nphony_rule {\n    name: \"dump-oat\",\n    required: [\"dump-oat-boot\", \"dump-oat-art\"],\n}\n"
+        let text2: str = et_emit_graph_text(bp2, "/build-dump-oat-2.ninja")?
+        assert text2.contains("build dump-oat-boot: phony")
+        assert text2.contains("build dump-oat-art: phony")
+    }
+}
+
+test "phony module_outputs is non-empty marker" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/gen.txt", "")?
+        let text_bp: str = "genrule {\n    name: \"phony_target_r9e\",\n    out: [\"gen.txt\"],\n    cmd: \"touch gen.txt\",\n}\nphony {\n    name: \"myphony_r9e\",\n    required: [\":phony_target_r9e\"],\n}\n"
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        let mods: Vec<Module> = parse_bp(std.bytes.of_str(text_bp), "Android.bp", "pkg")?
+        let g: Graph = build_graph(move mods, c.clone(), [], true)?
+        let idx: u64 = 0u64
+        let found: bool = false
+        for inst in g.instances.clone() {
+            if inst.base == "myphony_r9e" && !found {
+                found = true
+            } else {
+                idx += 1u64
+            }
+        }
+        assert found
+        // The marker output is what makes the <base> phony alias
+        // exist; an empty phony module_outputs would drop the alias.
+        let outs: Vec<str> = module_outputs(g, idx, c)?
+        assert outs.len() == 1u64
+        assert outs[0].contains("myphony_r9e.phony")
+        assert outs[0].contains("out/slice/gen/")
+    }
+}
+
+// Two same-named java libraries in different packages: graph
+// resolution prefers the consumer's same-package `libfoo`
+// (pkgB, by_key_dir), so the emitted javac classpath must use
+// the graph-resolved dep, not a bare-name global re-resolution
+// (which picks pkgA's). pkgB's libfoo is java_library_host so
+// its jar path differs textually from pkgA's (gen_dir is
+// variant+base only; two common-variant jars would collide).
+test "java classpath uses graph-resolved same-package libfoo jar" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkgA")?
+        std.sys.write_text("/pkgA/A.java", "")?
+        std.sys.Fs.make_dir_all("/pkgB")?
+        std.sys.write_text("/pkgB/B.java", "")?
+        std.sys.write_text("/pkgB/Consumer.java", "")?
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        let bp_a: str = "java_library {\n    name: \"libfoo\",\n    srcs: [\"A.java\"],\n    visibility: [\"//visibility:public\"],\n}\n"
+        let bp_b: str = "java_library_host {\n    name: \"libfoo\",\n    srcs: [\"B.java\"],\n    visibility: [\"//visibility:public\"],\n}\njava_library {\n    name: \"consumer_cp_r9f\",\n    srcs: [\"Consumer.java\"],\n    libs: [\"libfoo\"],\n    visibility: [\"//visibility:public\"],\n}\n"
+        let mods: Vec<Module> = parse_bp(std.bytes.of_str(bp_a), "Android.bp", "pkgA")?
+        for m2 in parse_bp(std.bytes.of_str(bp_b), "Android.bp", "pkgB")? {
+            mods.push(m2.clone())
+        }
+        let g: Graph = build_graph(move mods, c.clone(), [], true)?
+        // Locate the consumer instance.
+        let consumer_idx: u64 = 0u64
+        let found_c: bool = false
+        for inst2 in g.instances.clone() {
+            if inst2.base == "consumer_cp_r9f" && !found_c {
+                found_c = true
+            } else {
+                consumer_idx += 1u64
+            }
+        }
+        assert found_c
+        // Bare-name global resolution picks pkgA (bug shape);
+        // the resolved-dep lookup must pick pkgB (same package).
+        match find_inst(g, g.instances[consumer_idx].variant, "libfoo", c.clone()) {
+            .Some(bi) => assert g.instances[bi].module.dir == "pkgA",
+            .None => assert false,
+        }
+        match find_inst_dep(g, consumer_idx, "libfoo", c.clone()) {
+            .Some(di) => assert g.instances[di].module.dir == "pkgB",
+            .None => assert false,
+        }
+        match find_inst_dep(g, consumer_idx, ":libfoo", c.clone()) {
+            .Some(di2) => assert g.instances[di2].module.dir == "pkgB",
+            .None => assert false,
+        }
+        // Emitted consumer javac edge: -cp (implicit inputs)
+        // carries pkgB's jar, not pkgA's.
+        let lg: Logger = Logger { fd: .None, buf: std.bytes.Bytes.new(), verbose: false }
+        let res: Result<u64, Fault> = try {
+            .Ok(emit_graph(g, c.clone(), "/build-java-cp.ninja", [], mut lg)?.edges)
+        } catch {
+            Fault { msg } => .Err(Fault { msg: msg.clone() }),
+        }
+        let Logger { fd: lg_fd, buf: _lg_buf, .. } = move lg
+        match move lg_fd {
+            .Some(f) => std.sys.Fs.close_quiet(move f),
+            .None => (),
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
+        let text: str = std.sys.Fs.read_text("/build-java-cp.ninja")?
+        let javac_line: str = et_line_containing(text.clone(), "consumer_cp_r9f.classes.stamp:")
+        assert javac_line.len() > 0u64
+        assert javac_line.contains("linux_x86_64/libfoo/libfoo.jar")
+        assert !javac_line.contains("common/libfoo/libfoo.jar")
+        assert text.contains("B.java")
+        assert text.contains("A.java")
+    }
+}

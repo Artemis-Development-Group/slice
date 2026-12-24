@@ -3434,6 +3434,14 @@ priv fn aidl_enabled_backends(m: Module) -> Vec<str> {
     let listed2: Vec<str> = if listed.len() > 0u64 { listed.clone() } else { m.list_prop("backends") }
     let candidates: Vec<str> = []
     let specified: bool = false
+    // Backends named (enabled or not) by a `backend: {}` struct.
+    // Soong defaults omitted java/cpp/ndk backends to enabled
+    // (rust stays disabled): a struct naming only e.g. rust and
+    // java still gets the default cpp/ndk companions, which real
+    // trees depend on (`packagemanager_aidl-cpp`,
+    // `android.hardware.audio.effect-V4-ndk`).
+    let mentioned: Vec<str> = []
+    let struct_seen: bool = false
     if listed2.len() > 0u64 {
         candidates = listed2.clone()
         specified = true
@@ -3442,9 +3450,13 @@ priv fn aidl_enabled_backends(m: Module) -> Vec<str> {
             if p.name == "backend" {
                 match p.value {
                     .Struct(fields) => {
+                        struct_seen = true
                         for f in fields {
                             if known.contains(f.name.clone()) {
                                 specified = true
+                                if !mentioned.contains(f.name.clone()) {
+                                    mentioned.push(f.name.clone())
+                                }
                                 if aidl_backend_enabled(f.value.clone()) && !candidates.contains(f.name.clone()) {
                                     candidates.push(f.name.clone())
                                 }
@@ -3469,6 +3481,13 @@ priv fn aidl_enabled_backends(m: Module) -> Vec<str> {
     }
     if !specified {
         return ["java".clone(), "cpp".clone(), "ndk".clone()]
+    }
+    if struct_seen {
+        for dflt in ["java".clone(), "cpp".clone(), "ndk".clone()] {
+            if !mentioned.contains(dflt.clone()) && !out.contains(dflt.clone()) {
+                out.push(dflt.clone())
+            }
+        }
     }
     out
 }
@@ -3597,6 +3616,198 @@ priv fn sdk_companion_module(parent_module: Module, comp_base: str, scope_name: 
     comp
 }
 
+/// All dot-prefixes of `s` (the part before each `.`), longest
+/// first — for apex-variant demand matching (`<module>.<apex>`).
+priv fn dot_prefixes(s: str) -> Vec<str> {
+    let idxs: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 46u8 {
+            idxs.push(i)
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = []
+    let j: u64 = idxs.len()
+    while j > 0u64 {
+        let cut: u64 = idxs[j - 1u64]
+        if cut > 0u64 {
+            let pfx: str = s[0..cut]
+            out.push(pfx.clone())
+        }
+        j -= 1u64
+    }
+    out
+}
+
+/// True for Soong's generated SDK snapshot module names
+/// `sdk_<kind>_<level>_android[.suffix]` (and the legacy
+/// `sdk_<kind>_<level>_<library>` form), e.g.
+/// `sdk_system_current_android`, `sdk_public_30_android.test.base`.
+priv fn is_sdk_android_dep(s: str) -> bool {
+    if !s.starts_with("sdk_") {
+        return false
+    }
+    let cuts: Vec<u64> = []
+    let i: u64 = 3u64
+    while i < s.len() && cuts.len() < 3u64 {
+        if s.byte(i) == 95u8 {
+            cuts.push(i)
+        }
+        i += 1u64
+    }
+    if cuts.len() < 3u64 {
+        return false
+    }
+    let level: str = s[(cuts[1] + 1u64)..cuts[2]]
+    let rest: str = s[(cuts[2] + 1u64)..s.len()]
+    if rest.len() == 0u64 {
+        return false
+    }
+    if level == "current" {
+        return true
+    }
+    if level.len() == 0u64 {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < level.len() {
+        let c: u8 = level.byte(k)
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+/// Demand-driven companion synthesis for names no single parent
+/// generates by a fixed rule: `sdk_<kind>_<level>_android[...]`
+/// snapshots (cloned from the platform `android` /
+/// `android-non-updatable` sdk_library when present, else the
+/// first java_sdk_library) and apex-variant `<module>.<apex>`
+/// names (cloned from the longest-prefix cc parent carrying
+/// `apex_available`, preferring the consumer's variant). Only
+/// names actually depended on are synthesized.
+priv fn synthesize_demanded(instances: Vec<Instance>, mut known: Map<str, bool>, mut taken: Map<str, bool>) -> Vec<Instance> {
+    let out: Vec<Instance> = []
+    let n: u64 = instances.len()
+    // cc parents by base, for `<module>.<apex>` matching.
+    let apex_parents: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    let pi: u64 = 0u64
+    while pi < n {
+        let pk: str = instances[pi].module.kind.clone()
+        if pk.starts_with("cc_") && instances[pi].module.list_prop("apex_available").len() > 0u64 {
+            std.Map.push_entry(mut apex_parents, instances[pi].base.clone(), pi)
+        }
+        pi += 1u64
+    }
+    // Preferred sdk snapshot parent: `android`, then
+    // `android-non-updatable`, then any java_sdk_library.
+    let sdk_parent: u64 = n
+    let prefs: Vec<str> = ["android".clone(), "android-non-updatable".clone()]
+    for pref in prefs.clone() {
+        if sdk_parent < n {
+            break
+        }
+        let q: u64 = 0u64
+        while q < n {
+            if instances[q].base == pref && (instances[q].module.kind == "java_sdk_library" || instances[q].module.kind == "java_sdk_library_import") {
+                sdk_parent = q
+                break
+            }
+            q += 1u64
+        }
+    }
+    if sdk_parent >= n {
+        let q2: u64 = 0u64
+        while q2 < n {
+            if instances[q2].module.kind == "java_sdk_library" {
+                sdk_parent = q2
+                break
+            }
+            q2 += 1u64
+        }
+    }
+    let sdk_demanded: Vec<str> = []
+    let apex_demanded: Vec<(str, u64)> = []
+    let ci: u64 = 0u64
+    while ci < n {
+        let dep_list: Vec<str> = dep_names(instances[ci].module, known)
+        for dname in move dep_list {
+            let plain: str = if dname.starts_with(":") { dname[1..dname.len()].clone() } else { dname.clone() }
+            if plain.len() == 0u64 || plain.starts_with("//") || taken.contains(plain.clone()) {
+                continue
+            }
+            if is_sdk_android_dep(plain.clone()) {
+                if !sdk_demanded.contains(plain.clone()) {
+                    sdk_demanded.push(plain.clone())
+                }
+                continue
+            }
+            if plain.contains(".") && apex_parents.len() > 0u64 {
+                let recorded: bool = false
+                for ad in apex_demanded.clone() {
+                    if ad.0 == plain {
+                        recorded = true
+                    }
+                }
+                if recorded {
+                    continue
+                }
+                for pfx in dot_prefixes(plain.clone()) {
+                    match apex_parents.lookup(pfx.clone()) {
+                        .Some(idxs) => {
+                            let chosen: u64 = idxs[0]
+                            for cand in idxs.clone() {
+                                if instances[cand].variant.os == instances[ci].variant.os && instances[cand].variant.arch == instances[ci].variant.arch {
+                                    chosen = cand
+                                    break
+                                }
+                            }
+                            apex_demanded.push((plain.clone(), chosen))
+                            break
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        }
+        ci += 1u64
+    }
+    if sdk_parent < n {
+        for dname2 in sdk_demanded.clone() {
+            if taken.contains(dname2.clone()) {
+                continue
+            }
+            taken.insert(dname2.clone(), true)
+            known.insert(dname2.clone(), true)
+            let comp: Module = sdk_companion_module(instances[sdk_parent].module, dname2.clone(), "", false)
+            out.push(Instance {
+                module: comp,
+                variant: instances[sdk_parent].variant.clone(),
+                base: dname2.clone(),
+                ns: instances[sdk_parent].ns.clone(),
+            })
+        }
+    }
+    for (aname, aparent) in apex_demanded.clone() {
+        if taken.contains(aname.clone()) {
+            continue
+        }
+        taken.insert(aname.clone(), true)
+        known.insert(aname.clone(), true)
+        let acomp: Module = sdk_companion_module(instances[aparent].module, aname.clone(), "", false)
+        out.push(Instance {
+            module: acomp,
+            variant: instances[aparent].variant.clone(),
+            base: aname.clone(),
+            ns: instances[aparent].ns.clone(),
+        })
+    }
+    out
+}
+
 /// Synthesizes Soong companion instances (snapshot: companions are
 /// appended after the originals, in parent order, and are not
 /// themselves re-scanned). Each companion clones the parent module
@@ -3665,6 +3876,27 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     ns: instances[idx].ns.clone(),
                 })
             }
+            // Per-backend `-source` companions (Soong aidl_interface
+            // generates `<name>-<backend>-source` for every enabled
+            // backend; cc_library `srcs`/`generated_headers` and
+            // aidl_library deps reference them, e.g. cronet's
+            // `tot_cronet_base_build_info_aidl-ndk-source`).
+            for backend in backends.clone() {
+                let src_base: str = "$parent_base-$backend-source"
+                if taken.contains(src_base.clone()) {
+                    continue
+                }
+                taken.insert(src_base.clone(), true)
+                known.insert(src_base.clone(), true)
+                let src_module: Module = companion_module(instances[idx].module, src_base.clone(), backend.clone(), "", true)
+                src_module.set_prop("_companion_source".clone(), .Bool(true))
+                out.push(Instance {
+                    module: src_module,
+                    variant: instances[idx].variant.clone(),
+                    base: src_base,
+                    ns: instances[idx].ns.clone(),
+                })
+            }
             for ver in aidl_versions_of(instances[idx].module) {
                 let bare_base: str = "$parent_base-V$ver"
                 if !taken.contains(bare_base.clone()) {
@@ -3690,6 +3922,22 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                         module: comp_module2,
                         variant: instances[idx].variant.clone(),
                         base: comp_base2,
+                        ns: instances[idx].ns.clone(),
+                    })
+                }
+                for backend in backends.clone() {
+                    let vsrc_base: str = "$parent_base-V$ver-$backend-source"
+                    if taken.contains(vsrc_base.clone()) {
+                        continue
+                    }
+                    taken.insert(vsrc_base.clone(), true)
+                    known.insert(vsrc_base.clone(), true)
+                    let vsrc_module: Module = companion_module(instances[idx].module, vsrc_base.clone(), backend.clone(), ver.clone(), true)
+                    vsrc_module.set_prop("_companion_source".clone(), .Bool(true))
+                    out.push(Instance {
+                        module: vsrc_module,
+                        variant: instances[idx].variant.clone(),
+                        base: vsrc_base,
                         ns: instances[idx].ns.clone(),
                     })
                 }
@@ -3784,6 +4032,27 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 })
             }
         } else if !already_companion && (parent_kind == "java_sdk_library" || parent_kind == "java_sdk_library_import") && !instances[idx].module.has_prop("_stub_scope") {
+            // Runtime implementation library `<name>.impl`
+            // (sdk_library_internal.go implLibraryModuleName;
+            // generated only by java_sdk_library, not _import).
+            // Dep-stripped clone: the impl library carries the
+            // parent's own deps in Soong, but inheriting them here
+            // would cycle through stubs companions.
+            if parent_kind == "java_sdk_library" {
+                let impl_base: str = "$parent_base.impl"
+                let tkey_impl: str = "${instances[idx].module.dir}\u{1}$impl_base"
+                if !taken.contains(tkey_impl.clone()) {
+                    taken.insert(tkey_impl, true)
+                    known.insert(impl_base.clone(), true)
+                    let impl_module: Module = sdk_companion_module(instances[idx].module, impl_base.clone(), "", false)
+                    out.push(Instance {
+                        module: impl_module,
+                        variant: instances[idx].variant.clone(),
+                        base: impl_base,
+                        ns: instances[idx].ns.clone(),
+                    })
+                }
+            }
             let scope_defs: Vec<(str, str)> = [("public".clone(), "".clone()), ("system".clone(), ".system".clone()), ("test".clone(), ".test".clone()), ("module-lib".clone(), ".module_lib".clone()), ("system-server".clone(), ".system_server".clone())]
             for (scope_name, suffix) in scope_defs.clone() {
                 for exportable in [false, true] {
@@ -3803,9 +4072,43 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     out.push(Instance {
                         module: comp_module5,
                         variant: instances[idx].variant.clone(),
-                        base: comp_base5,
+                        base: comp_base5.clone(),
                         ns: instances[idx].ns.clone(),
                     })
+                    // From-text stubs (`<base>.stubs<suffix>.from-text`,
+                    // sdk_library.go apiLibraryModuleName; non-exportable
+                    // only) and from-source stubs
+                    // (`<base>.stubs[.exportable]<suffix>.from-source`,
+                    // sourceStubsLibraryModuleName /
+                    // exportableSourceStubsLibraryModuleName).
+                    if !exportable {
+                        let ft_base: str = "$comp_base5.from-text"
+                        let tkey_ft: str = "${instances[idx].module.dir}\u{1}$ft_base"
+                        if !taken.contains(tkey_ft.clone()) {
+                            taken.insert(tkey_ft, true)
+                            known.insert(ft_base.clone(), true)
+                            let ft_module: Module = sdk_companion_module(instances[idx].module, ft_base.clone(), scope_name.clone(), false)
+                            out.push(Instance {
+                                module: ft_module,
+                                variant: instances[idx].variant.clone(),
+                                base: ft_base,
+                                ns: instances[idx].ns.clone(),
+                            })
+                        }
+                    }
+                    let fs_base: str = "$comp_base5.from-source"
+                    let tkey_fs: str = "${instances[idx].module.dir}\u{1}$fs_base"
+                    if !taken.contains(tkey_fs.clone()) {
+                        taken.insert(tkey_fs, true)
+                        known.insert(fs_base.clone(), true)
+                        let fs_module: Module = sdk_companion_module(instances[idx].module, fs_base.clone(), scope_name.clone(), exportable)
+                        out.push(Instance {
+                            module: fs_module,
+                            variant: instances[idx].variant.clone(),
+                            base: fs_base,
+                            ns: instances[idx].ns.clone(),
+                        })
+                    }
                 }
             }
             // Prebuilt-SDK snapshot modules Soong generates as
@@ -3830,6 +4133,10 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
             }
         }
         idx += 1u64
+    }
+    let demanded_insts: Vec<Instance> = synthesize_demanded(instances, mut known, mut taken)
+    for dem in move demanded_insts {
+        out.push(dem)
     }
     out
 }

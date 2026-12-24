@@ -550,18 +550,11 @@ priv fn find_base_rank(from: Variant, v: Variant, c: Config) -> u64 {
     8u64
 }
 
-pub fn find_inst(g: Graph, from: Variant, name: str, c: Config) -> Option<u64> {
-    let candidates: Vec<u64> = match g.by_name.get_cloned(name) {
-        .Some(v) => v,
-        .None => [],
-    }
-    // Mirror graph `lookup_priority`: the sanitize/lto axis rank
-    // dominates (same sanitize/lto as the depender first, then
-    // single-axis mismatches, plain/plain, canonical sanitized-only
-    // singletons), then the base-variant rank. Ties keep the
-    // earliest candidate, matching the previous first-wins order
-    // within a tier. The any-variant fallback (base rank 8) is
-    // preserved for candidates no base try matches.
+/// Best candidate among `candidates` for a depender variant:
+/// graph `lookup_priority` ranking (sanitize/lto axis rank
+/// dominates, then base-variant rank; ties keep the earliest
+/// candidate). Shared by `find_inst`/`find_inst_dir`/`find_inst_dep`.
+priv fn find_best_among(g: Graph, from: Variant, candidates: Vec<u64>, c: Config) -> Option<u64> {
     let axes: Vec<(str, bool)> = find_axis_pairs(from.clone())
     let best: Option<u64> = .None
     let best_score: u64 = std.u64.MAX
@@ -583,6 +576,93 @@ pub fn find_inst(g: Graph, from: Variant, name: str, c: Config) -> Option<u64> {
         }
     }
     best
+}
+
+pub fn find_inst(g: Graph, from: Variant, name: str, c: Config) -> Option<u64> {
+    let candidates: Vec<u64> = match g.by_name.get_cloned(name) {
+        .Some(v) => v,
+        .None => [],
+    }
+    // Mirror graph `lookup_priority`: the sanitize/lto axis rank
+    // dominates (same sanitize/lto as the depender first, then
+    // single-axis mismatches, plain/plain, canonical sanitized-only
+    // singletons), then the base-variant rank. Ties keep the
+    // earliest candidate, matching the previous first-wins order
+    // within a tier. The any-variant fallback (base rank 8) is
+    // preserved for candidates no base try matches.
+    find_best_among(g, from, candidates, c)
+}
+
+/// `find_inst` restricted to the graph's RESOLVED dependencies of
+/// instance `depender_idx` (`g.deps[depender_idx]`): graph
+/// resolution prefers same-package candidates (`by_key_dir` in
+/// graph `resolve_dep`), so re-resolving by bare name against the
+/// global `by_name` candidates can silently pick a different
+/// same-named module (e.g. the wrong `libfoo` jar on a javac -cp).
+/// `name` may be bare, `:name`, or `//pkg:name` (package matched
+/// best-effort against the candidate's module dir; a `:file`
+/// suffix is ignored). Ties among resolved deps use the same
+/// axis/base ranking as `find_inst`. Falls back to `find_inst`
+/// (by bare name) when no resolved dep matches (defaults-injected
+/// names, synthesized companions not in deps, etc.).
+pub fn find_inst_dep(g: Graph, depender_idx: u64, name: str, c: Config) -> Option<u64> {
+    if depender_idx >= g.instances.len() {
+        return .None
+    }
+    let from: Variant = g.instances[depender_idx].variant
+    let bare: str = name.clone()
+    let pkg: str = ""
+    let has_pkg: bool = false
+    if bare.starts_with("//") {
+        let after: str = bare[2..bare.len()].clone()
+        let phead: str = before_colon(after.clone())
+        pkg = phead.clone()
+        has_pkg = true
+        bare = if after.len() > phead.len() {
+            before_colon(after[(phead.len() + 1)..after.len()].clone())
+        } else {
+            "".clone()
+        }
+    } else if bare.starts_with(":") {
+        bare = before_colon(bare[1..bare.len()].clone())
+    } else {
+        bare = before_colon(bare.clone())
+    }
+    if depender_idx < g.deps.len() && bare.len() > 0u64 {
+        let cands: Vec<u64> = []
+        for d in g.deps[depender_idx].clone() {
+            if d < g.instances.len() && g.instances[d].base == bare {
+                cands.push(d)
+            }
+        }
+        if has_pkg && pkg.len() > 0u64 {
+            let pkg_cands: Vec<u64> = []
+            let joined: str = join_fs(c.top.clone(), pkg.clone())
+            for d2 in cands.clone() {
+                let dd: str = g.instances[d2].module.dir.clone()
+                if dd == pkg || dd == joined || dd.ends_with("/$pkg") {
+                    pkg_cands.push(d2)
+                }
+            }
+            if pkg_cands.len() > 0 {
+                return find_best_among(g, from.clone(), pkg_cands, c)
+            }
+        }
+        if cands.len() > 0 {
+            return find_best_among(g, from.clone(), cands, c)
+        }
+    }
+    if has_pkg && pkg.len() > 0u64 && bare.len() > 0u64 {
+        match find_inst_dir(g, from.clone(), bare.clone(), pkg.clone(), c.clone()) {
+            .Some(i) => return .Some(i),
+            .None => (),
+        }
+        match find_inst_dir(g, from.clone(), bare.clone(), join_fs(c.top.clone(), pkg.clone()), c.clone()) {
+            .Some(i) => return .Some(i),
+            .None => (),
+        }
+    }
+    find_inst(g, from, bare, c)
 }
 
 /// Plain source files of a module (`srcs` entries that are files,
@@ -664,11 +744,49 @@ pub fn ref_outputs(g: Graph, from: Variant, reference: str, c: Config) -> Vec<st
     ref_outputs_c(g, from, reference, c, mut cache)?
 }
 
+/// `find_inst` restricted to instances whose module dir is `dir`
+/// (for `//pkg:mod` label references, where the package selects
+/// among same-named modules in different packages). Same
+/// sanitize/lto + base-variant scoring as `find_inst`.
+priv fn find_inst_dir(g: Graph, from: Variant, name: str, dir: str, c: Config) -> Option<u64> {
+    let all: Vec<u64> = match g.by_name.get_cloned(name) {
+        .Some(v) => v,
+        .None => [],
+    }
+    let candidates: Vec<u64> = []
+    for i in all {
+        if g.instances[i].module.dir == dir {
+            candidates.push(i)
+        }
+    }
+    find_best_among(g, from, candidates, c)
+}
+
 priv fn ref_outputs_c(g: Graph, from: Variant, reference: str, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
     let name: str = reference.clone()
+    // Absolute package label `//pkg/path:mod[:file]`: the package
+    // pins resolution to the module dir `<top>/<pkg>` (Soong
+    // labels); without it `//other:gen` resolved to nothing and
+    // cross-package generated_headers/srcs refs were dropped.
+    let pkg_dir: str = ""
+    let has_pkg: bool = false
     if name.starts_with(":") {
         let stripped: str = name[1..name.len()].clone()
         name = stripped
+    } else if name.starts_with("//") {
+        let after: str = name[2..name.len()].clone()
+        let phead: str = before_colon(after.clone())
+        pkg_dir = if phead.len() == 0u64 {
+            c.top.clone()
+        } else {
+            join_fs(c.top.clone(), phead.clone())
+        }
+        has_pkg = true
+        name = if after.len() > phead.len() {
+            after[(phead.len() + 1)..after.len()].clone()
+        } else {
+            ""
+        }
     }
     let file_part: str = ""
     let head: str = before_colon(name)
@@ -679,7 +797,15 @@ priv fn ref_outputs_c(g: Graph, from: Variant, reference: str, c: Config, mut ca
     }
     name = head
     file_part = rest
-    match find_inst(g, from, name.clone(), c) {
+    let found: Option<u64> = if has_pkg {
+        match find_inst_dir(g, from, name.clone(), pkg_dir.clone(), c) {
+            .Some(i) => .Some(i),
+            .None => find_inst(g, from, name.clone(), c),
+        }
+    } else {
+        find_inst(g, from, name.clone(), c)
+    }
+    match found {
         .Some(idx) => {
             if file_part.len() > 0 {
                 let inst: Instance = g.instances[idx]
@@ -832,7 +958,13 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
         // .aar for packaging consumers; classes.jar + busybox
         // R.jar are the compile-classpath outputs dependents
         // actually consume (.jar-filtered by emit_java_jar_c).
-        return ["${gen_dir(c, inst)}/${inst.base}.aar", android_classes_jar_path(c, inst), android_r_jar_path(c, inst)]
+        // compile_dex appends the dex jar last (/dex/ paths are
+        // excluded from classpaths by the java emission filters).
+        let aouts: Vec<str> = ["${gen_dir(c, inst)}/${inst.base}.aar", android_classes_jar_path(c, inst), android_r_jar_path(c, inst)]
+        if compile_dex_enabled(m) && java_is_device(c, inst) {
+            aouts.push(java_dex_jar_path(c, inst))
+        }
+        return aouts
     }
     if kind == "android_app" || kind == "android_test" || kind == "android_robolectric_test" {
         let outs: Vec<str> = ["${gen_dir(c, inst)}/${inst.base}.apk"]
@@ -850,8 +982,22 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
     if kind == "java_aconfig_library" {
         return [java_jar_path(c, inst)]
     }
-    if kind == "java_library" || kind == "java_library_host" || kind == "java_library_static" || kind == "java_binary" || kind == "java_binary_host" || kind == "java_test" || kind == "java_test_host" {
-        return [java_jar_path(c, inst)]
+    if kind == "java_binary" || kind == "java_binary_host" {
+        // Device java_binary's output jar is the dex jar (Soong
+        // installable => compileDex); host variants keep the
+        // .class jar. The wrapper script follows the jar.
+        let device: bool = java_is_device(c, inst)
+        if kind == "java_binary" && device {
+            return [java_dex_jar_path(c, inst), java_binary_wrapper_path(c, inst)]
+        }
+        return [java_jar_path(c, inst), java_binary_wrapper_path(c, inst)]
+    }
+    if kind == "java_library" || kind == "java_library_host" || kind == "java_library_static" || kind == "java_test" || kind == "java_test_host" {
+        let jouts: Vec<str> = [java_jar_path(c, inst)]
+        if (kind == "java_library" || kind == "java_library_static") && compile_dex_enabled(m) && java_is_device(c, inst) {
+            jouts.push(java_dex_jar_path(c, inst))
+        }
+        return jouts
     }
     if kind == "java_import" || kind == "java_import_host" {
         let outs: Vec<str> = []
@@ -3998,6 +4144,82 @@ priv fn emit_cc_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: 
     emit_cc_flavour_c(mut w, g, idx, c, mut cache, m, false, false)?
 }
 
+/// Best-effort CC stubs-variant emission (Soong `library.go`
+/// `compileModuleLibApiStubs` / LLNDK / vendor-public-library):
+/// for a device shared library carrying a stubs symbol file,
+/// emit the same output rests Soong produces — `gen/stub.c`,
+/// `gen/stub.map`, `gen/abi_symbol_list.txt` (from
+/// `ParseNativeAbiDefinition`), an `obj/stub.c.o` compile, and a
+/// link. Soong links the stubs variant to the plain `<stem>.so`
+/// name under a version-varying variant dir; Slice has one
+/// variant dir per module, so the link output is
+/// `<stem>.stubs<.<suffix>>` (task spec) instead, keeping the
+/// impl `<stem>.so` edge unique. The stub.c content is the
+/// symbol file itself (no ndkstubgen in Slice), so these edges
+/// are manifest-shaped best-effort, like other placeholder
+/// edges. One stubs set per instance (latest version only);
+/// `versions`-only stubs without any symbol file emit nothing
+/// (Soong's compile also yields no objects there). NOT added to
+/// `module_outputs`: dependents must keep linking the impl .so.
+priv fn emit_cc_stubs_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache, m: Module) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    if inst.variant.os != c.target_os.clone() {
+        return 0u64
+    }
+    if inst.variant.sanitize.len() > 0u64 || inst.variant.lto {
+        return 0u64
+    }
+    let img: str = inst.variant.image.clone()
+    let sym_entry: str = if img.len() == 0u64 {
+        struct_str_field(m.struct_prop("stubs"), "symbol_file")
+    } else if img == "vendor" || img == "product" {
+        let ll: str = struct_str_field(m.struct_prop("llndk"), "symbol_file")
+        if ll.len() > 0u64 {
+            ll
+        } else {
+            struct_str_field(m.struct_prop("vendor_public_library"), "symbol_file")
+        }
+    } else {
+        ""
+    }
+    if sym_entry.len() == 0u64 {
+        return 0u64
+    }
+    let sym_files: Vec<str> = cc_resolve_file_c(g, inst, m, sym_entry.clone(), c, mut cache)?
+    if sym_files.len() == 0u64 {
+        return 0u64
+    }
+    let sym_file: str = sym_files[0].clone()
+    let gd: str = gen_dir(c, inst)
+    let stub_c: str = "$gd/gen/stub.c"
+    let stub_map: str = "$gd/gen/stub.map"
+    let abi_list: str = "$gd/gen/abi_symbol_list.txt"
+    let gen_cmd: str = "mkdir -p $gd/gen && cp $sym_file $stub_c && cp $sym_file $stub_map && cp $sym_file $abi_list"
+    write_edge_imp(mut w, [stub_c.clone(), stub_map.clone(), abi_list.clone()], "slice_genrule", [sym_file.clone()], [], [
+        Prop { name: "cmd", value: .Str(gen_cmd) },
+    ])?
+    let stub_obj: str = "$gd/obj/stub.c.o"
+    let cc_target: str = c.cc_target(inst.variant)
+    write_edge_imp(mut w, [stub_obj.clone()], "slice_cc_c", [stub_c.clone()], [], [
+        Prop { name: "cc_target", value: .Str(cc_target.clone()) },
+        Prop { name: "sysroot_flag", value: .Str(sysroot_flag(c, inst.variant)) },
+        Prop { name: "cc", value: .Str(cc_tool_for(c, inst.variant)) },
+        Prop { name: "cxx", value: .Str(cxx_tool_for(c, inst.variant)) },
+        Prop { name: "cflags", value: .Str("-fno-builtin -fvisibility=default".clone()) },
+    ])?
+    let suffix: str = m.str_prop("suffix", ".so")
+    let stubs_out: str = "$gd/${lib_stem(inst)}.stubs$suffix"
+    write_edge_imp(mut w, [stubs_out], "slice_cc_link_shared", [stub_obj.clone()], [stub_map.clone()], [
+        Prop { name: "cc_target", value: .Str(cc_target.clone()) },
+        Prop { name: "sysroot_flag", value: .Str(sysroot_flag(c, inst.variant)) },
+        Prop { name: "cc", value: .Str(cc_tool_for(c, inst.variant)) },
+        Prop { name: "cxx", value: .Str(cxx_tool_for(c, inst.variant)) },
+        Prop { name: "ldflags", value: .Str("-Wl,--version-script=$stub_map".clone()) },
+        Prop { name: "libs", value: .Str("".clone()) },
+    ])?
+    3u64
+}
+
 priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache, m: Module, is_static_flavour: bool, stanza_paths: bool) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
@@ -4346,6 +4568,8 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             Prop { name: "libs", value: .Str(libs_text.clone()) },
         ])?
         stat.edges += 1u64
+        // Stubs variant (shared flavour only; see emit_cc_stubs_c).
+        stat.edges += emit_cc_stubs_c(mut w, g, idx, c, mut cache, m)?
     }
     if emit_static {
         let static_out: str = cc_static_path(c, inst)
@@ -4989,12 +5213,12 @@ priv fn cert_for_ref_c(g: Graph, from: Instance, c: Config, mut cache: EmitCache
 priv fn java_static_jars_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache, mut out: Vec<str>, mut seen: Map<u64, bool>) needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     for name in inst.module.list_prop("static_libs") {
-        match find_inst(g, inst.variant, name.clone(), c) {
+        match find_inst_dep(g, idx, name.clone(), c) {
             .Some(didx) => {
                 if !seen.contains(didx) {
                     seen.insert(didx, true)
                     for o in module_outputs_c(g, didx, c, mut cache)? {
-                        if o.ends_with(".jar") && !out.contains(o.clone()) {
+                        if o.ends_with(".jar") && !o.contains("/dex/") && !out.contains(o.clone()) {
                             out.push(o.clone())
                         }
                     }
@@ -5182,6 +5406,361 @@ priv fn proto_predicted_java(m_dir: str, f: str, outdir: str) -> str needs { std
     "$outdir/${replace_all(pkg.clone(), ".", "/")}/${cls}.java"
 }
 
+/// Soong `dex/<jarName>` output of a device java/android module
+/// (`dex.go` compileDex: PathForModuleOut "dex"/jarName, jarName =
+/// stem + ".jar"; inst.base is slice's stem equivalent).
+pub fn java_dex_jar_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/dex/${inst.base}.jar"
+}
+
+/// `compile_dex: true` (dex.go DexProperties.Compile_dex): device
+/// java/android libraries then also produce a dex jar alongside
+/// the classes jar.
+priv fn compile_dex_enabled(m: Module) -> bool {
+    m.bool_prop("compile_dex", false)
+}
+
+/// Device (non-host) variant instance. Slice's common variant
+/// (os="") is the device-facing instance for android/java
+/// libraries, so only an explicit host os/arch pair counts as
+/// host here.
+priv fn java_is_device(c: Config, inst: Instance) -> bool {
+    !(inst.variant.os.len() > 0 && inst.variant.os == c.host_os && inst.variant.arch == c.host_arch)
+}
+
+/// java_binary/java_binary_host wrapper script staging path
+/// (Soong installs it as the executable named after the module;
+/// device-generated form is PathForModuleOut <name>.sh, java.go).
+pub fn java_binary_wrapper_path(c: Config, inst: Instance) -> str {
+    "${gen_dir(c, inst)}/${inst.base}.sh"
+}
+
+/// Tokenize Kotlin source for class-output prediction: identifiers
+/// and `{`/`}`/`(`/`)`/`:` become tokens; comments, string/char
+/// literals (incl. triple-quoted) are skipped so braces or the
+/// word `class` inside them never register.
+priv fn kotlin_tokens(text: str) -> Vec<str> {
+    let d: [u8] = text
+    let toks: Vec<str> = []
+    let i: u64 = 0u64
+    while i < d.len() {
+        let ch: u8 = d[i]
+        let v: u64 = ch.to_u64()
+        // Line comment.
+        if ch == '/' && i + 1u64 < d.len() && d[i + 1u64] == '/' {
+            while i < d.len() && d[i] != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        // Block comment (Kotlin nests them).
+        if ch == '/' && i + 1u64 < d.len() && d[i + 1u64] == '*' {
+            let depth: u64 = 1u64
+            i += 2u64
+            while i + 1u64 < d.len() && depth > 0u64 {
+                if d[i] == '/' && d[i + 1u64] == '*' {
+                    depth += 1u64
+                    i += 2u64
+                } else if d[i] == '*' && d[i + 1u64] == '/' {
+                    depth -= 1u64
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        // Triple-quoted string.
+        if ch == '"' && i + 2u64 < d.len() && d[i + 1u64] == '"' && d[i + 2u64] == '"' {
+            i += 3u64
+            while i + 2u64 < d.len() && !(d[i] == '"' && d[i + 1u64] == '"' && d[i + 2u64] == '"') {
+                i += 1u64
+            }
+            if i + 2u64 < d.len() {
+                i += 3u64
+            }
+            continue
+        }
+        // Regular string / char literal.
+        if ch == '"' || ch == '\'' {
+            let quote: u8 = ch
+            i += 1u64
+            while i < d.len() && d[i] != quote {
+                if d[i] == '\\' {
+                    i += 1u64
+                }
+                if i < d.len() {
+                    i += 1u64
+                }
+            }
+            if i < d.len() {
+                i += 1u64
+            }
+            continue
+        }
+        // Backtick identifier.
+        if ch == '`' {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            i += 1u64
+            while i < d.len() && d[i] != '`' {
+                b.push_byte(d[i])
+                i += 1u64
+            }
+            if i < d.len() {
+                i += 1u64
+            }
+            toks.push(bytes_to_str(b))
+            continue
+        }
+        // Structural punctuation we track.
+        if ch == '{' || ch == '}' || ch == '(' || ch == ')' || ch == ':' {
+            let bp: std.bytes.Bytes = std.bytes.Bytes.new()
+            bp.push_byte(ch)
+            toks.push(bytes_to_str(bp))
+            i += 1u64
+            continue
+        }
+        // Identifier / keyword.
+        let is_ident: bool = (v >= 65u64 && v <= 90u64) || (v >= 97u64 && v <= 122u64) || (v >= 48u64 && v <= 57u64) || ch == '_' || ch == '$' || v >= 128u64
+        if is_ident {
+            let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+            while i < d.len() {
+                let cv: u64 = d[i].to_u64()
+                let ok: bool = (cv >= 65u64 && cv <= 90u64) || (cv >= 97u64 && cv <= 122u64) || (cv >= 48u64 && cv <= 57u64) || d[i] == '_' || d[i] == '$' || cv >= 128u64
+                if !ok {
+                    break
+                }
+                b2.push_byte(d[i])
+                i += 1u64
+            }
+            toks.push(bytes_to_str(b2))
+            continue
+        }
+        i += 1u64
+    }
+    toks
+}
+
+/// All predicted .class outputs of one .kt/.kts source (Soong
+/// kotlinc writes the whole classes dir; slice_kotlinc has no
+/// touch, so every named output must be a file kotlinc writes):
+/// every type declaration (top-level and nested, `Outer$Inner`),
+/// plus the file facade `<Base>Kt.class` only when the file has
+/// top-level fun/val/var (a classes-only file produces NO
+/// facade) or is a .kts script; `@file:JvmName("X")` renames the
+/// facade. Local classes inside function bodies are not
+/// predicted (their JVM names carry synthetic numbers). Falls
+/// back to the single historical facade prediction when the
+/// source is unreadable (generated sources) or predicts nothing.
+priv fn kotlin_class_outputs(path: str, classesdir: str) -> Vec<str> needs { std.sys.Fs } {
+    let text: str = read_text_or_empty(path.clone())
+    let pkg: str = scan_decl_value(path.clone(), "package ")
+    let prefix: str = if pkg.len() > 0 {
+        "$classesdir/${replace_all(pkg.clone(), ".", "/")}/"
+    } else {
+        "$classesdir/"
+    }
+    let outs: Vec<str> = []
+    if text.len() == 0 {
+        return [kotlin_class_output(path.clone(), classesdir.clone())]
+    }
+    let toks: Vec<str> = kotlin_tokens(text.clone())
+    // Frame stack: parallel kind ("type"/"block") and type-name
+    // ("" for blocks) vectors, one entry per open brace.
+    let frame_kinds: Vec<str> = []
+    let frame_names: Vec<str> = []
+    let pending_name: str = "".clone()
+    let pending_type: bool = false
+    let pending_reg: bool = false
+    let expect_name: bool = false
+    let expect_object: bool = false
+    let prev: str = "".clone()
+    let parens: u64 = 0u64
+    let facade: bool = path.ends_with(".kts")
+    let ti: u64 = 0u64
+    while ti < toks.len() {
+        let t: str = toks[ti].clone()
+        if expect_name {
+            expect_name = false
+            let is_name: bool = t != "{" && t != "}" && t != "(" && t != ")" && t != ":" && t != "class" && t != "object" && t != "interface"
+            let nm: str = if is_name {
+                t.clone()
+            } else if expect_object && prev == "companion object" {
+                "Companion".clone()
+            } else {
+                "".clone()
+            }
+            // Register only when every enclosing brace is a type
+            // body (no block frames -> not a local class).
+            let reg: bool = nm.len() > 0
+            let cpath: str = nm.clone()
+            let fi: u64 = 0u64
+            while fi < frame_kinds.len() {
+                if frame_kinds[fi] == "block" {
+                    reg = false
+                }
+                fi += 1u64
+            }
+            // Prepend enclosing type names innermost-first.
+            let ri: u64 = 0u64
+            while ri < frame_kinds.len() {
+                let idx2: u64 = frame_kinds.len() - 1u64 - ri
+                if frame_kinds[idx2] != "block" && frame_names[idx2].len() > 0 {
+                    cpath = "${frame_names[idx2]}\u{24}$cpath"
+                }
+                ri += 1u64
+            }
+            if reg {
+                outs.push("$prefix${cpath}.class")
+            }
+            // Frames store the SIMPLE name; the $-joined path is
+            // recomputed from the stack at each declaration.
+            pending_name = if reg { nm.clone() } else { "".clone() }
+            pending_type = true
+            pending_reg = reg
+            prev = t.clone()
+            ti += 1u64
+            // Anonymous-object / no-name: fall through is wrong for
+            // the "{" case, so reprocess "{" below by not advancing
+            // when the name slot was actually the brace.
+            if is_name {
+                continue
+            }
+            // t was "{" (or ":"): process it as punctuation now.
+            if t == "{" {
+                if pending_type && pending_reg {
+                    frame_kinds.push("type".clone())
+                    frame_names.push(pending_name.clone())
+                } else {
+                    frame_kinds.push("block".clone())
+                    frame_names.push("".clone())
+                }
+                pending_type = false
+                pending_name = "".clone()
+                continue
+            }
+            continue
+        }
+        if t == "class" || t == "interface" {
+            // A new declaration kills a body-less pending type.
+            pending_type = false
+            pending_name = "".clone()
+            expect_name = true
+            expect_object = false
+            prev = t.clone()
+            ti += 1u64
+            continue
+        }
+        if t == "object" {
+            pending_type = false
+            pending_name = "".clone()
+            expect_name = true
+            expect_object = prev == "companion"
+            prev = if prev == "companion" { "companion object".clone() } else { t.clone() }
+            ti += 1u64
+            continue
+        }
+        if t == "fun" && frame_kinds.len() == 0 && parens == 0 {
+            facade = true
+        }
+        if (t == "val" || t == "var") && frame_kinds.len() == 0 && parens == 0 {
+            facade = true
+        }
+        if t == "(" {
+            parens += 1u64
+        } else if t == ")" {
+            if parens > 0 {
+                parens -= 1u64
+            }
+        } else if t == "{" {
+            if pending_type {
+                if pending_reg {
+                    frame_kinds.push("type".clone())
+                    frame_names.push(pending_name.clone())
+                } else {
+                    frame_kinds.push("block".clone())
+                    frame_names.push("".clone())
+                }
+                pending_type = false
+                pending_name = "".clone()
+            } else {
+                frame_kinds.push("block".clone())
+                frame_names.push("".clone())
+            }
+        } else if t == "}" {
+            if frame_kinds.len() > 0 {
+                // Pop last frame (no remove-last on Vec; rebuild).
+                let nk: Vec<str> = []
+                let nn: Vec<str> = []
+                let pi: u64 = 0u64
+                while pi + 1u64 < frame_kinds.len() {
+                    nk.push(frame_kinds[pi].clone())
+                    nn.push(frame_names[pi].clone())
+                    pi += 1u64
+                }
+                frame_kinds = nk
+                frame_names = nn
+            }
+            pending_type = false
+            pending_name = "".clone()
+        }
+        prev = t.clone()
+        ti += 1u64
+    }
+    if facade {
+        let base: str = strip_extension(base_part(path.clone()))
+        let fname: str = if path.ends_with(".kts") {
+            cap_first(base.clone())
+        } else {
+            "${cap_first(base.clone())}Kt"
+        }
+        // @file:JvmName("X") renames the facade (single-line scan).
+        for raw in text.split("\n") {
+            let line: str = raw.trim()
+            if line.starts_with("@file:JvmName") {
+                let q: str = decl_quoted(line.clone())
+                if q.len() > 0 {
+                    fname = q.clone()
+                }
+            }
+        }
+        outs.push("$prefix${fname}.class")
+    }
+    if outs.len() == 0 {
+        return [kotlin_class_output(path.clone(), classesdir.clone())]
+    }
+    dedup_strs(outs)
+}
+
+/// One slice_d8 edge producing the Soong-shaped dex jar
+/// (`dex/<base>.jar`, classes.dex merged with the input jar by
+/// d8/merge semantics) from a classes jar plus the transitive
+/// static_libs jars (merged first, like the app path). Returns
+/// the edge count emitted. Used for compile_dex libraries and
+/// device java_binary (installable => dex in Soong).
+priv fn emit_java_dex_edge_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache, classes_jar: str, dest: str) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let inst: Instance = g.instances[idx]
+    let gd: str = gen_dir(c, inst)
+    let mut_edges: u64 = 0u64
+    let static_jars: Vec<str> = []
+    let seen_static: Map<u64, bool> = Map.new<u64, bool>()
+    java_static_jars_c(g, idx, c, mut cache, mut static_jars, mut seen_static)?
+    let dex_ins: Vec<str> = [classes_jar.clone()]
+    if static_jars.len() > 0 {
+        let merged_static: str = "$gd/${inst.base}-static-merged.jar"
+        write_edge(mut w, [merged_static.clone()], "slice_merge_zips", static_jars.clone(), [
+            Prop { name: "mergezipsflags", value: .Str("") },
+        ])?
+        mut_edges += 1u64
+        dex_ins.push(merged_static)
+    }
+    write_edge(mut w, [dest.clone()], "slice_d8", dex_ins, [
+        Prop { name: "d8flags", value: .Str("") },
+    ])?
+    mut_edges += 1u64
+    mut_edges
+}
+
 /// Predicted .class output of a .kt/.kts source under the
 /// shared classes dir (slice_kotlinc produces no stamp: $out
 /// must be a file kotlinc actually writes).
@@ -5211,7 +5790,62 @@ priv fn emit_java_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
         return stat0
     }
     let no_extra: Vec<str> = []
-    let (stat, _jar) = emit_java_jar_c(mut w, g, idx, c, mut cache, java_jar_path(c, inst), no_extra)?
+    let jar_path: str = java_jar_path(c, inst)
+    let (stat, _jar) = emit_java_jar_c(mut w, g, idx, c, mut cache, jar_path.clone(), no_extra)?
+    let gd: str = gen_dir(c, inst)
+    let is_binary: bool = kind == "java_binary" || kind == "java_binary_host"
+    let device: bool = java_is_device(c, inst)
+    // Dex (dex.go compileDex via base.go): device modules with
+    // compile_dex set, and device java_binary (installable), also
+    // produce dex/<base>.jar over the classes jar. Host variants
+    // keep the plain .class jar. The dex jar is appended AFTER
+    // the classes jar in module_outputs (except java_binary,
+    // whose Soong output jar IS the dex jar) and excluded from
+    // compile classpaths by the /dex/ filters above.
+    if device && ((is_binary && kind == "java_binary") || (compile_dex_enabled(m) && (kind == "java_library" || kind == "java_library_static"))) {
+        let n: u64 = emit_java_dex_edge_c(mut w, g, idx, c, mut cache, jar_path.clone(), java_dex_jar_path(c, inst))?
+        stat.edges += n
+    }
+    if is_binary {
+        // Wrapper script (java.go Binary): explicit `wrapper`
+        // prop copies as-is; device + main_class generates the
+        // app_process launcher; host uses the tree's
+        // build/soong/scripts/jar-wrapper.sh. Staged at
+        // <gd>/<base>.sh (Soong installs it under the bare
+        // module name in bin/).
+        let wrapper_out: str = java_binary_wrapper_path(c, inst)
+        let wrapper_prop: str = m.str_prop("wrapper", "")
+        let main_class: str = m.str_prop("main_class", "")
+        if wrapper_prop.len() > 0 {
+            write_edge(mut w, [wrapper_out.clone()], "slice_copy", [join_fs(m.dir, wrapper_prop.clone())], [])?
+            stat.edges += 1u64
+        } else if device && main_class.len() > 0 {
+            let partition: str = if inst.variant.image.len() > 0 { inst.variant.image.clone() } else { "system".clone() }
+            let wcmd: str = "mkdir -p $gd && printf '#!/system/bin/sh\\nexport CLASSPATH=/system/framework/${inst.base}.jar\\nexec app_process /$partition/bin $main_class \"\u{24}@\"\\n' > $wrapper_out"
+            write_edge(mut w, [wrapper_out.clone()], "slice_genrule", [], [
+                Prop { name: "cmd", value: .Str(wcmd) },
+            ])?
+            stat.edges += 1u64
+        } else if device {
+            // Soong errors (main_class required without wrapper);
+            // keep a buildable placeholder and count partial.
+            stat.partial += 1u64
+            write_edge(mut w, [wrapper_out.clone()], "slice_genrule", [], [
+                Prop { name: "cmd", value: .Str("mkdir -p $gd && touch $wrapper_out".clone()) },
+            ])?
+            stat.edges += 1u64
+        } else if c.top.len() > 0 {
+            let host_wrapper: str = join_fs(c.top.clone(), "build/soong/scripts/jar-wrapper.sh")
+            write_edge(mut w, [wrapper_out.clone()], "slice_copy", [host_wrapper], [])?
+            stat.edges += 1u64
+        } else {
+            stat.partial += 1u64
+            write_edge(mut w, [wrapper_out.clone()], "slice_genrule", [], [
+                Prop { name: "cmd", value: .Str("mkdir -p $gd && touch $wrapper_out".clone()) },
+            ])?
+            stat.edges += 1u64
+        }
+    }
     stat
 }
 
@@ -5391,10 +6025,10 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
     let cp_parts: Vec<str> = []
     for key in cp_keys.view_of() {
         for name in m.list_prop(key.clone()) {
-            match find_inst(g, inst.variant, name.clone(), c) {
+            match find_inst_dep(g, idx, name.clone(), c) {
                 .Some(didx) => {
                     for o in module_outputs_c(g, didx, c, mut cache)? {
-                        if o.ends_with(".jar") {
+                        if o.ends_with(".jar") && !o.contains("/dex/") {
                             cp_parts.push(o.clone())
                         }
                     }
@@ -5407,10 +6041,10 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
     // only when those modules exist in this tree.
     if kind == "java_aconfig_library" {
         for name in ["aconfig-annotations-lib", "aconfig_storage_stub"] {
-            match find_inst(g, inst.variant, name.clone(), c) {
+            match find_inst_dep(g, idx, name.clone(), c) {
                 .Some(didx) => {
                     for o in module_outputs_c(g, didx, c, mut cache)? {
-                        if o.ends_with(".jar") {
+                        if o.ends_with(".jar") && !o.contains("/dex/") {
                             cp_parts.push(o.clone())
                         }
                     }
@@ -5433,10 +6067,10 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
             if mut_found {
                 break
             }
-            match find_inst(g, inst.variant, cname.clone(), c) {
+            match find_inst_dep(g, idx, cname.clone(), c) {
                 .Some(sidx) => {
                     for o in module_outputs_c(g, sidx, c, mut cache)? {
-                        if o.ends_with(".jar") {
+                        if o.ends_with(".jar") && !o.contains("/dex/") {
                             boot_parts.push(o.clone())
                             mut_found = true
                         }
@@ -5486,22 +6120,69 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
         for f in plain_javas.view_of() {
             kout.push(f.clone())
         }
+        // Associates (kotlin.go getAssociateJars): friend-path jars
+        // prepended to the kotlinc classpath and added as deps;
+        // bootclasspath joins -cp for kotlinc like javac's.
+        let assoc_parts: Vec<str> = []
+        for name in m.list_prop("associates") {
+            match find_inst_dep(g, idx, name.clone(), c) {
+                .Some(didx) => {
+                    for o in module_outputs_c(g, didx, c, mut cache)? {
+                        if o.ends_with(".jar") && !o.contains("/dex/") {
+                            assoc_parts.push(o.clone())
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        let kcp: Vec<str> = assoc_parts.clone()
+        for o in cp_parts.view_of() {
+            kcp.push(o.clone())
+        }
+        for o in boot_parts.view_of() {
+            kcp.push(o.clone())
+        }
         let kflags: Vec<str> = []
-        if cp_parts.len() > 0 {
+        if kcp.len() > 0 {
             kflags.push("-cp")
-            kflags.push(join_strs(cp_parts.clone(), ":"))
+            kflags.push(join_strs(kcp, ":"))
+        }
+        if assoc_parts.len() > 0 {
+            kflags.push("-Xfriend-paths=${join_strs(assoc_parts.clone(), ",")}")
         }
         if extract_dirs.len() > 0 {
             kflags.push("-sourcepath")
             kflags.push(join_strs(extract_dirs.clone(), ":"))
         }
-        let kcls: str = kotlin_class_output(kts[0].clone(), classesdir.clone())
-        write_edge_imp(mut w, [kcls.clone()], "slice_kotlinc", kout, javac_implicit.clone(), [
+        // Annotation processors on a kotlin module go through
+        // kapt/KSP in Soong (kotlin.go kotlinKapt: stubs srcjar +
+        // generated sources for javac); slice has no kapt rule, so
+        // count partial instead of silently dropping them.
+        if m.list_prop("annotation_processors").len() > 0 {
+            stat.partial += 1u64
+        }
+        // Every predicted .class of every .kt source is a declared
+        // output (the old single-facade-of-first-file prediction
+        // named files kotlinc never writes for classes-only files
+        // and missed all other classes); javac depends on all.
+        let kcls_outs: Vec<str> = []
+        for f in kts.view_of() {
+            for o in kotlin_class_outputs(f.clone(), classesdir.clone()) {
+                push_unique_str(mut kcls_outs, o.clone())
+            }
+        }
+        for o in assoc_parts.view_of() {
+            javac_implicit.push(o.clone())
+        }
+        write_edge_imp(mut w, kcls_outs.clone(), "slice_kotlinc", kout, javac_implicit.clone(), [
             Prop { name: "outdir", value: .Str(classesdir.clone()) },
             Prop { name: "kotlincflags", value: .Str(join_strs(kflags, " ")) },
         ])?
         stat.edges += 1u64
-        javac_implicit.push(kcls)
+        for o in kcls_outs.view_of() {
+            javac_implicit.push(o.clone())
+        }
     }
     write_edge_imp(mut w, [stamp.clone()], "slice_javac", javas, javac_implicit, [
         Prop { name: "javacflags", value: .Str(join_strs(javacflags, " ")) },
@@ -5523,10 +6204,10 @@ priv fn emit_java_jar_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
         let stub_parts: Vec<str> = []
         for key in ["libs".clone(), "static_libs".clone(), "stub_only_libs".clone(), "stub_only_static_libs".clone()] {
             for name in m.list_prop(key.clone()) {
-                match find_inst(g, inst.variant, name.clone(), c) {
+                match find_inst_dep(g, idx, name.clone(), c) {
                     .Some(didx) => {
                         for o in module_outputs_c(g, didx, c, mut cache)? {
-                            if o.ends_with(".jar") {
+                            if o.ends_with(".jar") && !o.contains("/dex/") {
                                 stub_parts.push(o.clone())
                             }
                         }
@@ -5871,7 +6552,7 @@ priv fn emit_android_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
     let dep_manifests: Vec<str> = []
     let dep_res_pkgs: Vec<str> = []
     for sname in m.list_prop("static_libs") {
-        match find_inst(g, inst.variant, sname.clone(), c) {
+        match find_inst_dep(g, idx, sname.clone(), c) {
             .Some(didx) => {
                 let dinst: Instance = g.instances[didx]
                 let dkind: str = dinst.module.kind.clone()
@@ -6028,6 +6709,12 @@ priv fn emit_android_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
     ])?
     stat.edges += 1u64
     if !is_app {
+        // compile_dex (dex.go): device library also produces
+        // dex/<base>.jar over its classes jar (+ static closure).
+        if compile_dex_enabled(m) && java_is_device(c, inst) {
+            let ndex: u64 = emit_java_dex_edge_c(mut w, g, idx, c, mut cache, classes_jar.clone(), java_dex_jar_path(c, inst))?
+            stat.edges += ndex
+        }
         // android_library AAR: fixed manifest + classes.jar +
         // R.txt (+ compiled res zip when present), staged at
         // the gen-dir root so soong_zip stores bare names.
@@ -6080,7 +6767,9 @@ priv fn emit_android_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
         stat.edges += 1u64
         dex_ins.push(merged_static)
     }
-    let dexzip: str = "$gd/${inst.base}-dex.zip"
+    // Soong dex.go: the dex jar is dex/<jarName> (jarName =
+    // stem + ".jar"), not a *-dex.zip staging name.
+    let dexzip: str = "$gd/dex/${inst.base}.jar"
     write_edge(mut w, [dexzip.clone()], "slice_d8", dex_ins, [
         Prop { name: "d8flags", value: .Str("") },
     ])?
@@ -6092,7 +6781,7 @@ priv fn emit_android_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
     // R8 runs over the class jars before d8).
     let dex_out: str = dexzip.clone()
     if r8_enabled(m) {
-        let shrunk: str = "$gd/${inst.base}-r8-dex.zip"
+        let shrunk: str = "$gd/dex/${inst.base}-r8.jar"
         write_edge(mut w, [shrunk.clone()], "slice_r8", [dexzip.clone()], [
             Prop { name: "r8flags", value: .Str(join_strs(r8_flags(m), " ")) },
         ])?
@@ -8325,7 +9014,10 @@ priv fn emit_boot_images_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mu
     write_edge(mut w, [stamp.clone()], "slice_genrule", ins.clone(), [
         Prop { name: "cmd", value: .Str("touch $stamp".clone()) },
     ])?
-    EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    // Touch-stamp only: real dexpreopt boot-image generation is
+    // not modelled, so count partial instead of reporting a
+    // complete emission.
+    EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64, partial: 1u64 }
 }
 
 priv fn emit_apex_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
