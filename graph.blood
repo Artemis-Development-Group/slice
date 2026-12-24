@@ -2565,6 +2565,27 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
     if host_supported.is_none() && m.bool_prop("recovery", false) {
         want_host = false
     }
+    // A test listing only `device-tests` (no host/general-tests
+    // suite) is device-only in Soong's graph (e.g. minadbd_test
+    // has no host variant), unless host_supported is explicit.
+    if host_supported.is_none() && want_host {
+        let suites: Vec<str> = m.list_prop("test_suites")
+        if suites.len() > 0u64 {
+            let has_device: bool = false
+            let has_hostish: bool = false
+            for sname in suites {
+                if sname == "device-tests" {
+                    has_device = true
+                }
+                if sname == "host" || sname == "host-tests" || sname == "general-tests" {
+                    has_hostish = true
+                }
+            }
+            if has_device && !has_hostish {
+                want_host = false
+            }
+        }
+    }
     let want_cross: bool = false
     match host_cross_supported {
         .Some(b) => {
