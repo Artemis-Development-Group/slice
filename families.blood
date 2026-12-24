@@ -135,8 +135,8 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
             8u64
         }
         let capped_conc: u64 = if tw > 0u64 && desired_conc > tw { tw } else { desired_conc }
-        let max_conc: u64 = if capped_conc > 16u64 {
-            16u64
+        let max_conc: u64 = if capped_conc > 8u64 {
+            8u64
         } else if capped_conc == 0u64 {
             1u64
         } else {
@@ -268,8 +268,8 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
             8u64
         }
         let rcapped: u64 = if rtw > 0u64 && rdesired > rtw { rtw } else { rdesired }
-        let rmax_conc: u64 = if rcapped > 16u64 {
-            16u64
+        let rmax_conc: u64 = if rcapped > 8u64 {
+            8u64
         } else if rcapped == 0u64 {
             1u64
         } else {
