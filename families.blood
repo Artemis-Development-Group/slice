@@ -69,11 +69,6 @@ pub struct OutChunk {
     pub idxs: Vec<u64>,
     pub outs: Vec<Vec<str>>,
     pub pattern_hits: Map<str, Vec<str>>,
-    pub link_ins: Map<u64, LinkIns>,
-    pub static_closure: Map<u64, Vec<(u64, str)>>,
-    pub inc_flags: Map<u64, Vec<str>>,
-    pub exp_dirs: Map<u64, Vec<str>>,
-    pub exp_cflags: Map<u64, Vec<str>>,
     pub err: str,
 }
 
@@ -120,9 +115,10 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
     let cache: EmitCache = new_emit_cache()
     // Large chunks: render workers carry private caches (link
     // closures, include flags, glob hits), so small chunks
-    // recompute shared closures per chunk — at 128/chunk on a
-    // 133k-instance tree that dominated emit time. 2048 keeps
-    // ~65 chunks for full parallelism with 16x less recomputation.
+    // recompute shared closures per chunk. 2048 keeps full-tree
+    // parallelism (~65 chunks) with far less recomputation.
+    // (Seeding workers by cloning the shared cache was tried and
+    // reverted: 16 concurrent deep clones OOMed at 20 GiB.)
     let chunk_size: u64 = 2048u64
     let num_chunks: u64 = if kept.len() == 0u64 {
         0u64
@@ -148,7 +144,7 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
         }
         let chunks: Vec<OutChunk> = std.tasks.for_n_bounded(num_chunks, max_conc, { ci => emit_outs_chunk(g, kept, c, ci * chunk_size, if (ci + 1u64) * chunk_size < kept.len() { (ci + 1u64) * chunk_size } else { kept.len() }) })
         for ch in move chunks {
-            let OutChunk { idxs: cidxs, outs: couts, pattern_hits: chits, link_ins: clink, static_closure: cclosure, inc_flags: cinc, exp_dirs: cexpd, exp_cflags: cexpc, err: cerr } = move ch
+            let OutChunk { idxs: cidxs, outs: couts, pattern_hits: chits, err: cerr } = move ch
             if cerr.len() > 0u64 {
                 fail Fault { msg: cerr }
             }
@@ -165,46 +161,6 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
                 match chits.get_cloned(hk.clone()) {
                     .Some(hv) => {
                         cache.pattern_hits.insert(hk.clone(), hv)
-                    },
-                    .None => (),
-                }
-            }
-            for lk in clink.keys_view() {
-                match clink.get_cloned(lk.clone()) {
-                    .Some(lv) => {
-                        cache.link_ins.insert(lk.clone(), lv)
-                    },
-                    .None => (),
-                }
-            }
-            for lk2 in cclosure.keys_view() {
-                match cclosure.get_cloned(lk2.clone()) {
-                    .Some(lv2) => {
-                        cache.static_closure.insert(lk2.clone(), lv2)
-                    },
-                    .None => (),
-                }
-            }
-            for lk3 in cinc.keys_view() {
-                match cinc.get_cloned(lk3.clone()) {
-                    .Some(lv3) => {
-                        cache.inc_flags.insert(lk3.clone(), lv3)
-                    },
-                    .None => (),
-                }
-            }
-            for lk4 in cexpd.keys_view() {
-                match cexpd.get_cloned(lk4.clone()) {
-                    .Some(lv4) => {
-                        cache.exp_dirs.insert(lk4.clone(), lv4)
-                    },
-                    .None => (),
-                }
-            }
-            for lk5 in cexpc.keys_view() {
-                match cexpc.get_cloned(lk5.clone()) {
-                    .Some(lv5) => {
-                        cache.exp_cflags.insert(lk5.clone(), lv5)
                     },
                     .None => (),
                 }
@@ -280,10 +236,29 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
         (render_idxs.len() + chunk_size - 1u64) / chunk_size
     }
     if render_chunks > 0u64 {
-        // Render workers clone the shared prefilled cache (outs +
-        // warmed cc link/include caches) instead of recomputing
-        // closures per chunk; the shared cache itself is kept
-        // intact for the bridge emitters that run afterwards.
+        let chunk_outs: Vec<Map<u64, Vec<str>>> = []
+        let cpos: u64 = 0u64
+        while cpos < render_chunks {
+            let cmap: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
+            let xs: u64 = cpos * chunk_size
+            let xe: u64 = if xs + chunk_size < render_idxs.len() { xs + chunk_size } else { render_idxs.len() }
+            let xp: u64 = xs
+            while xp < xe {
+                let ridx: u64 = render_idxs[xp]
+                // Clone (not remove) so the shared cache keeps every
+                // prefilled output for the bridge emitters that run
+                // after `emit_graph_cached` returns it.
+                match cache.outs.get_cloned(ridx) {
+                    .Some(v) => {
+                        cmap.insert(ridx, v)
+                    },
+                    .None => (),
+                }
+                xp += 1
+            }
+            chunk_outs.push(cmap)
+            cpos += 1
+        }
         let rtw: u64 = std.tasks.Tasks.width()
         let rdesired: u64 = if c.jobs > 0u64 {
             c.jobs
@@ -301,7 +276,7 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
             rcapped
         }
         let base_path: str = w.path.clone()
-        let render_stats: Vec<RenderChunk> = std.tasks.for_n_bounded(render_chunks, rmax_conc, { ci => emit_render_chunk(g, c, "${base_path}.chunk$ci", render_idxs, ci * chunk_size, if (ci + 1u64) * chunk_size < render_idxs.len() { (ci + 1u64) * chunk_size } else { render_idxs.len() }, cache.clone()) })
+        let render_stats: Vec<RenderChunk> = std.tasks.for_n_bounded(render_chunks, rmax_conc, { ci => emit_render_chunk(g, c, "${base_path}.chunk$ci", render_idxs, ci * chunk_size, if (ci + 1u64) * chunk_size < render_idxs.len() { (ci + 1u64) * chunk_size } else { render_idxs.len() }, move chunk_outs[ci].clone()) })
         let rendered_done: u64 = 0u64
         let last_bucket: u64 = 0u64
         let rci: u64 = 0u64
@@ -379,27 +354,9 @@ priv fn emit_outs_chunk(g: Graph, kept: Vec<u64>, c: Config, start: u64, end: u6
         if err.len() > 0u64 {
             break
         }
-        // Warm cc link/include caches so render chunks (which clone
-        // the merged shared cache) don't recompute closures per chunk.
-        if is_cc_kind(g.instances[idx].module.kind.clone()) {
-            let warm: Result<u64, Fault> = try {
-                let _li = cc_link_inputs_c(g, idx, c, mut cache)?
-                let _ifl = include_flags_c(g, idx, c, mut cache)?
-                .Ok(0u64)
-            } catch {
-                Fault { msg } => .Err(Fault { msg: msg.clone() }),
-            }
-            match warm {
-                .Err(f2) => {
-                    err = f2.msg.clone()
-                    break
-                },
-                .Ok(_) => (),
-            }
-        }
         pos += 1
     }
-    OutChunk { idxs: move idxs, outs: move outs, pattern_hits: move cache.pattern_hits, link_ins: move cache.link_ins, static_closure: move cache.static_closure, inc_flags: move cache.inc_flags, exp_dirs: move cache.exp_dirs, exp_cflags: move cache.exp_cflags, err: move err }
+    OutChunk { idxs: move idxs, outs: move outs, pattern_hits: move cache.pattern_hits, err: move err }
 }
 
 pub struct RenderChunk {
@@ -412,13 +369,14 @@ pub struct RenderChunk {
 /// Renders instances `render_idxs[start..end]` into a chunk temp
 /// file with a private cache seeded by that chunk's prefilled
 /// outputs. Faults are smuggled back in `err` (first in range).
-priv fn emit_render_chunk(g: Graph, c: Config, chunk_path: str, render_idxs: Vec<u64>, start: u64, end: u64, shared: EmitCache) -> RenderChunk needs { std.sys.Fs } {
+priv fn emit_render_chunk(g: Graph, c: Config, chunk_path: str, render_idxs: Vec<u64>, start: u64, end: u64, move outs_map: Map<u64, Vec<str>>) -> RenderChunk needs { std.sys.Fs } {
     let w: NinjaWriter = try {
         NinjaWriter.open(chunk_path.clone())?
     } catch {
         Fault { msg } => return RenderChunk { edges: 0u64, unknown: 0u64, partial: 0u64, err: msg.clone() },
     }
-    let cache: EmitCache = shared.clone()
+    let cache: EmitCache = new_emit_cache()
+    cache.outs = move outs_map
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     let res: Result<EmitStat, Fault> = try {
         let pos: u64 = start
