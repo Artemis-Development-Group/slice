@@ -3592,7 +3592,7 @@ priv fn sdk_companion_module(parent_module: Module, comp_base: str, scope_name: 
         kept.push(Prop { name: p2.name.clone(), value: strip_dep_fields(p2.value.clone()) })
     }
     comp.props = kept
-    comp.set_prop("_stub_scope".clone(), .Str(scope_name))
+    comp.set_prop("_stub_scope".clone(), .Str(scope_name.clone()))
     comp.set_prop("_stub_exportable".clone(), .Bool(exportable))
     comp
 }
