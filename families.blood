@@ -5903,7 +5903,7 @@ priv fn emit_java_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
             stat.edges += 1u64
         } else if device && main_class.len() > 0 {
             let partition: str = if inst.variant.image.len() > 0 { inst.variant.image.clone() } else { "system".clone() }
-            let wcmd: str = "mkdir -p $gd && printf '#!/system/bin/sh\\nexport CLASSPATH=/system/framework/${inst.base}.jar\\nexec app_process /$partition/bin $main_class \"\u{24}@\"\\n' > $wrapper_out"
+            let wcmd: str = "mkdir -p $gd && printf '#!/system/bin/sh\\nexport CLASSPATH=/system/framework/${inst.base}.jar\\nexec app_process /$partition/bin $main_class \"\u{24}\u{24}@\"\\n' > $wrapper_out"
             write_edge(mut w, [wrapper_out.clone()], "slice_genrule", [], [
                 Prop { name: "cmd", value: .Str(wcmd) },
             ])?
