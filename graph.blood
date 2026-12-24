@@ -4036,6 +4036,11 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 known.insert(gname10.clone(), true)
                 let comp_module10: Module = sdk_companion_module(instances[idx].module, gname10.clone(), "", false)
                 comp_module10.kind = gkind10.clone()
+                if gkind10 == "genrule" {
+                    comp_module10.set_prop("visibility".clone(), .List([.Str("//visibility:public".clone())]))
+                } else if gkind10 == "java_library" {
+                    comp_module10.set_prop("visibility".clone(), .List([.Str("//frameworks/base".clone())]))
+                }
                 out.push(Instance {
                     module: comp_module10,
                     variant: instances[idx].variant.clone(),
