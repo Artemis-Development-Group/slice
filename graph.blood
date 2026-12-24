@@ -3246,15 +3246,49 @@ priv fn build_package_defs(raw: Vec<Module>) -> Map<str, Vec<str>> {
     defs
 }
 
+/// Best-effort partition of the depender for `any_*_partition`
+/// visibility rules: image-package kinds name it directly,
+/// otherwise the variant image axis (core = system); host
+/// variants have no partition ("").
+priv fn depender_partition(inst: Instance) -> str {
+    let k: str = inst.module.kind.clone()
+    if k.contains("_vendor_image") {
+        return "vendor"
+    }
+    if k.contains("_product_image") {
+        return "product"
+    }
+    if k.contains("_odm_image") {
+        return "odm"
+    }
+    if k.contains("_system_image") || k.contains("_system_ext_image") {
+        return "system"
+    }
+    if inst.variant.os == "linux" {
+        return ""
+    }
+    match inst.variant.image.clone() {
+        "vendor" => "vendor",
+        "product" => "product",
+        "odm" => "odm",
+        "system_ext" => "system_ext",
+        _ => "system",
+    }
+}
+
 /// One visibility entry vs the depender's package dir. Simplified
 /// Soong rules: public/legacy_public allow anyone, private (and
 /// `__pkg__`) only the target's own package, `__subpackages__` the
 /// entry package and below, other `//pkg` entries that package and
-/// below. Partition (vendor/product/...) visibility is not modeled:
-/// any partition may use a visible module (documented simplification).
-priv fn vis_entry_allows(entry: str, target_dir: str, from_dir: str) -> bool {
+/// below. `//visibility:any_<part>_partition` matches the
+/// depender's guessed partition (see depender_partition).
+priv fn vis_entry_allows(entry: str, target_dir: str, from_dir: str, part: str) -> bool {
     if entry == "public" || entry == "//visibility:public" || entry.contains("legacy_public") {
         return true
+    }
+    if entry.starts_with("//visibility:any_") && entry.ends_with("_partition") {
+        let want: str = entry["//visibility:any_".len()..entry.len() - "_partition".len()].clone()
+        return part == want
     }
     if entry == "private" || entry == "//visibility:private" {
         return from_dir == target_dir
@@ -3291,7 +3325,7 @@ priv fn rel_to_top(dir: str, top: str) -> str {
     dir.clone()
 }
 
-priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Vec<str>>, top: str) -> bool {
+priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Vec<str>>, top: str, part: str) -> bool {
     // Same package (exact directory) is always visible in Soong
     // (android/visibility.go: "Targets are always visible to other
     // targets in their own package"), whatever the list says.
@@ -3331,7 +3365,7 @@ priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Ve
         return true
     }
     for e in entries {
-        if vis_entry_allows(e.clone(), rel_base.clone(), rel_from.clone()) {
+        if vis_entry_allows(e.clone(), rel_base.clone(), rel_from.clone(), part.clone()) {
             return true
         }
     }
@@ -4034,7 +4068,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 // enforcement (e.g. SettingsLib -> the mainline
                 // flags java_import exports restricted to //art).
                 let target_prebuilt: bool = instances[dj].module.kind.contains("prebuilt") || instances[dj].module.kind == "java_import" || instances[dj].module.kind == "android_app_certificate"
-                if dj == di || via_tools || via_fragment || target_prebuilt || instances[di].module.kind == "phony" || visibility_allows(instances[dj], instances[di].module.dir.clone(), pkg_defs, c.top.clone()) {
+                if dj == di || via_tools || via_fragment || target_prebuilt || instances[di].module.kind == "phony" || visibility_allows(instances[dj], instances[di].module.dir.clone(), pkg_defs, c.top.clone(), depender_partition(instances[di].clone())) {
                     kept_edges.push(dj.clone())
                 } else if c.lenient {
                     dropped = true
