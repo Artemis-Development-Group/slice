@@ -231,6 +231,34 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std
                 var_files.push(ename)
             }
         }
+        // Fallback: a fresh --out has no Kati/Soong variables yet,
+        // but the tree's existing <top>/out/soong may hold them
+        // from the last real build (they carry product vars like
+        // ANDROID.platform_security_patch_timestamp and BuildFlags
+        // that strict select() evaluation needs). Only consulted
+        // when the out dir itself yielded no variables file.
+        let eff_soong_dir: str = soong_dir.clone()
+        if var_files.len() == 0u64 {
+            let alt_dir: str = join_fs(join_fs(c.top.clone(), "out"), "soong")
+            if alt_dir != soong_dir && exists_f(alt_dir.clone()) {
+                let alt_entries: Vec<std.sys.DirEntry> = try {
+                    list_f(alt_dir.clone())?
+                } catch {
+                    Fault { .. } => []
+                }
+                let alt_files: Vec<str> = []
+                for entry2 in alt_entries {
+                    let ename2: str = entry2.name.clone()
+                    if ename2.starts_with("soong.") && ename2.ends_with(".variables") && !ename2.ends_with(".extra.variables") {
+                        alt_files.push(ename2)
+                    }
+                }
+                if alt_files.len() > 0u64 {
+                    var_files = alt_files
+                    eff_soong_dir = alt_dir
+                }
+            }
+        }
         let chosen_var: str = ""
         if want_product.len() > 0u64 {
             let want_name: str = "soong.$want_product.variables"
@@ -244,12 +272,12 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std
             chosen_var = var_files[0].clone()
         }
         if chosen_var.len() > 0u64 {
-            let chosen_path: str = join_fs(soong_dir.clone(), chosen_var.clone())
+            let chosen_path: str = join_fs(eff_soong_dir.clone(), chosen_var.clone())
             let cfg_bytes4: Vec<u8> = read_bytes_f(chosen_path)?
             let cfg_val4: Value = parse_json(cfg_bytes4, chosen_path)?
             c.apply_json(cfg_val4)
             let extra_name: str = "${chosen_var[0..(chosen_var.len() - 10u64)].clone()}.extra.variables"
-            let extra_path: str = join_fs(soong_dir.clone(), extra_name)
+            let extra_path: str = join_fs(eff_soong_dir.clone(), extra_name)
             if exists_f(extra_path.clone()) {
                 let cfg_bytes5: Vec<u8> = read_bytes_f(extra_path.clone())?
                 let cfg_val5: Value = parse_json(cfg_bytes5, extra_path)?
