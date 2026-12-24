@@ -3998,6 +3998,51 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     ns: instances[idx].ns.clone(),
                 })
             }
+        } else if !already_companion && parent_kind == "combined_apis" {
+            // Load-hook generated modules (frameworks/base/api/api.go
+            // createInternalModules): merged api txt genrules
+            // `<base>[-exportable-][<scope>-][checked-in-]<current|removed>.txt`
+            // plus fixed-name merged stubs/impl libraries and
+            // annotation filegroups. Dependers reference them by
+            // those exact names (all_aconfig_declarations'
+            // api_signature_files, finalization tools, ...).
+            let gens10: Vec<(str, str)> = []
+            for exp10 in [false, true] {
+                for chk10 in [false, true] {
+                    if exp10 && chk10 {
+                        continue
+                    }
+                    let mid10: str = if exp10 { "-exportable-" } else { "-" }
+                    let pre10: str = if chk10 { "checked-in-" } else { "" }
+                    for scope10 in ["".clone(), "system-".clone(), "test-".clone(), "module-lib-".clone(), "system-server-".clone()] {
+                        for file10 in ["current.txt".clone(), "removed.txt".clone()] {
+                            gens10.push(("${parent_base}$mid10$scope10$pre10$file10".clone(), "genrule".clone()))
+                        }
+                    }
+                }
+            }
+            for fixed10 in ["all-modules-public-stubs".clone(), "all-modules-public-stubs-exportable".clone(), "all-modules-system-stubs".clone(), "all-modules-system-stubs-exportable".clone(), "all-updatable-modules-system-stubs".clone(), "all-updatable-modules-system-stubs-exportable".clone(), "all-non-updatable-modules-test-stubs".clone(), "all-non-updatable-modules-test-stubs-exportable".clone(), "updatable-framework-module-impl".clone(), "all-framework-module-impl".clone(), "framework-updatable-stubs-module_libs_api".clone(), "framework-updatable-stubs-module_libs_api-exportable".clone(), "framework-updatable-stubs-system_server_api-exportable".clone(), "all-modules-public-stubs-source-exportable".clone()] {
+                gens10.push((fixed10.clone(), "java_library".clone()))
+            }
+            for fg10 in ["all-modules-public-annotations".clone(), "all-modules-system-annotations".clone(), "all-modules-module-lib-annotations".clone(), "all-modules-system-server-annotations".clone()] {
+                gens10.push((fg10.clone(), "filegroup".clone()))
+            }
+            for (gname10, gkind10) in gens10.clone() {
+                let tkey10: str = "${instances[idx].module.dir}\u{1}$gname10"
+                if taken.contains(tkey10.clone()) {
+                    continue
+                }
+                taken.insert(tkey10, true)
+                known.insert(gname10.clone(), true)
+                let comp_module10: Module = sdk_companion_module(instances[idx].module, gname10.clone(), "", false)
+                comp_module10.kind = gkind10.clone()
+                out.push(Instance {
+                    module: comp_module10,
+                    variant: instances[idx].variant.clone(),
+                    base: gname10.clone(),
+                    ns: instances[idx].ns.clone(),
+                })
+            }
         } else if !already_companion && parent_kind == "sysprop_library" {
             // Generated backend modules (sysprop_library.go):
             // cc `lib<Base>`, java-gen `<Base>_java_gen`, java
