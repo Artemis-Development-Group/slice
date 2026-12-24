@@ -4708,24 +4708,27 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             if dirs[0] != instances[j2].module.dir {
                 dirs.push(instances[j2].module.dir.clone())
             }
-            // Namespace-root forms: `//<nsroot>:name` resolves to
-            // modules in subdirs of the namespace
-            // (//device/generic/goldfish:mk_combined_img lives in
-            // build/tools under the goldfish namespace root).
+            // Ancestor-dir forms: `//<dir>:name` resolves to modules
+            // in subdirs of <dir> (//device/generic/goldfish:
+            // mk_combined_img lives in build/tools under the
+            // goldfish namespace root; //frameworks/base:
+            // supplemental_security_patches_xsd lives in
+            // services/core/xsd). Every ancestor registers; the
+            // exact-dir key is registered first (dirs order) and
+            // first-wins insertion keeps shallower exact modules
+            // preferred over deeper same-name ones.
             let anc: str = instances[j2].module.dir.clone()
             while anc.len() > 0u64 {
                 anc = parent_dir_of(anc.clone())
                 if anc.len() == 0u64 {
                     break
                 }
-                if ns_defs.lookup(anc.clone()) is .Some(_) {
-                    let rel_anc: str = rel_dir_to_top(anc.clone(), c.top)
-                    if !dirs.contains(rel_anc.clone()) {
-                        dirs.push(rel_anc)
-                    }
-                    if !dirs.contains(anc.clone()) {
-                        dirs.push(anc.clone())
-                    }
+                let rel_anc: str = rel_dir_to_top(anc.clone(), c.top)
+                if !dirs.contains(rel_anc.clone()) {
+                    dirs.push(rel_anc)
+                }
+                if !dirs.contains(anc.clone()) {
+                    dirs.push(anc.clone())
                 }
             }
             for dkey_dir in dirs {
