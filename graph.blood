@@ -3697,6 +3697,21 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     taken.insert(tkey5, true)
                     known.insert(comp_base5.clone(), true)
                     let comp_module5: Module = companion_module(instances[idx].module, comp_base5.clone(), "", "", false)
+                    // Stubs companions must not inherit the parent's
+                    // dep props: mutual stub_only_libs between
+                    // sdk_libraries (tethering <-> connectivity)
+                    // would cycle through the clones. Soong's stubs
+                    // library modules carry only their own minimal
+                    // deps; ours just re-emit the parent's outputs.
+                    let drop_names: Vec<str> = []
+                    for p5 in comp_module5.props.view_of() {
+                        if is_dep_prop(p5.name.clone()) {
+                            drop_names.push(p5.name.clone())
+                        }
+                    }
+                    for dn5 in drop_names {
+                        let _gone5: Value = comp_module5.take_prop(dn5)
+                    }
                     comp_module5.set_prop("_stub_scope".clone(), .Str(scope_name.clone()))
                     comp_module5.set_prop("_stub_exportable".clone(), .Bool(exportable))
                     out.push(Instance {
