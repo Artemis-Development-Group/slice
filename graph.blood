@@ -4026,6 +4026,43 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     ns: instances[idx].ns.clone(),
                 })
             }
+            // Versioned-name forms: `pkg@X.Y` parents also generate
+            // `pkg-VX.Y-<backend>` (android.hidl.manager-V1.0-java).
+            {
+                let atpos: u64 = {
+                    let pb: [u8] = parent_base.clone()
+                    let mut_at: u64 = pb.len()
+                    let ai: u64 = 0u64
+                    while ai < pb.len() {
+                        if pb[ai] == '@' {
+                            mut_at = ai
+                            break
+                        }
+                        ai += 1
+                    }
+                    mut_at
+                }
+                if atpos < parent_base.len() {
+                    let vprefix: str = parent_base[0..atpos].clone()
+                    let vver: str = parent_base[atpos + 1u64..parent_base.len()].clone()
+                    for backend in hidl_backends.clone() {
+                        let comp_base4v: str = "$vprefix-V$vver-$backend"
+                        let tkey4v: str = "${instances[idx].module.dir}\u{1}$comp_base4v"
+                        if taken.contains(tkey4v.clone()) {
+                            continue
+                        }
+                        taken.insert(tkey4v, true)
+                        known.insert(comp_base4v.clone(), true)
+                        let comp_module4v: Module = companion_module(instances[idx].module, comp_base4v.clone(), backend.clone(), vver.clone(), false)
+                        out.push(Instance {
+                            module: comp_module4v,
+                            variant: instances[idx].variant.clone(),
+                            base: comp_base4v,
+                            ns: instances[idx].ns.clone(),
+                        })
+                    }
+                }
+            }
         } else if !already_companion && parent_kind == "combined_apis" {
             // Load-hook generated modules (frameworks/base/api/api.go
             // createInternalModules): merged api txt genrules
