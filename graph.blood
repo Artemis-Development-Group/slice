@@ -2871,6 +2871,25 @@ priv fn is_var_leak(s: str, known: Map<str, bool>) -> bool {
     !s.contains(":") && !s.contains("//") && !s.contains(".") && !s.contains("-") && s.contains("_") && known.lookup(s.clone()) is .None
 }
 
+/// True for bare tokens that look like unexpanded bp variable
+/// references (see is_var_leak) or plain file names
+/// (`rear_view_camera.proto` in `required:`) naming no known
+/// module — neither is a module dep.
+priv fn is_file_leak(s: str, known: Map<str, bool>) -> bool {
+    if s.contains(":") || s.contains("//") {
+        return false
+    }
+    if known.lookup(s.clone()) is .Some(_) {
+        return false
+    }
+    for ext in [".proto".clone(), ".xml".clone(), ".txt".clone(), ".json".clone(), ".rc".clone(), ".cfg".clone(), ".so".clone(), ".a".clone(), ".jar".clone(), ".png".clone(), ".bin".clone(), ".dat".clone()] {
+        if s.ends_with(ext.clone()) {
+            return true
+        }
+    }
+    false
+}
+
 /// Walks a (possibly nested struct) property value collecting dep
 /// refs under a field-name context: dep-bearing fields contribute
 /// every string leaf bare, scalar dep fields (`key`/`certificate`/
@@ -2889,7 +2908,7 @@ priv fn collect_nested_dep_refs(v: Value, field: str, kind: str, known: Map<str,
             if field == "visibility" || field == "default_visibility" {
                 return
             }
-            if is_var_leak(s.clone(), known) {
+            if is_var_leak(s.clone(), known) || is_file_leak(s.clone(), known) {
                 return
             }
             if is_dep_prop(field) && field != "vintf_fragments" && field != "optional_uses_libs" {
@@ -3019,7 +3038,7 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
             let ki: u64 = before
             while ki < out.len() {
                 let cand: str = out[ki].clone()
-                let is_var_leak: bool = !cand.contains(":") && !cand.contains("//") && !cand.contains(".") && !cand.contains("-") && known.lookup(cand.clone()) is .None && cand.contains("_")
+                let is_var_leak: bool = (!cand.contains(":") && !cand.contains("//") && !cand.contains(".") && !cand.contains("-") && known.lookup(cand.clone()) is .None && cand.contains("_")) || is_file_leak(cand.clone(), known)
                 if !is_var_leak {
                     merged.push(cand)
                 }
