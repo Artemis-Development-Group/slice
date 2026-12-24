@@ -2617,7 +2617,15 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
         cc_factory(etf_kind.clone())
     } else if etf_kind.starts_with("rust_") || etf_kind == "apex" || etf_kind == "apex_test" || etf_kind == "apex_vndk" || etf_kind == "prebuilt_apex" {
         // Pre-factory heuristic, preserved for non-cc arch kinds.
-        let sup: str = if etf_kind.contains("library") || etf_kind == "cc_test" { "host_and_device" } else { "device" }
+        // rust_proc_macro is HostSupportedNoCross in Soong
+        // (proc_macro.go ProcMacroFactory): host variant only.
+        let sup: str = if etf_kind == "rust_proc_macro" || etf_kind == "rust_prebuilt_proc_macro" {
+            "host".clone()
+        } else if etf_kind.contains("library") || etf_kind == "cc_test" {
+            "host_and_device".clone()
+        } else {
+            "device".clone()
+        }
         (sup, "")
     } else {
         ("device", "both")
