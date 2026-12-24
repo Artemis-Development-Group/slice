@@ -4061,6 +4061,36 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                             ns: instances[idx].ns.clone(),
                         })
                     }
+                    if instances[idx].module.bool_prop("gen_java_constants", false) {
+                        let comp_base4c: str = "$vprefix-V$vver-java-constants"
+                        let tkey4c: str = "${instances[idx].module.dir}\u{1}$comp_base4c"
+                        if !taken.contains(tkey4c.clone()) {
+                            taken.insert(tkey4c, true)
+                            known.insert(comp_base4c.clone(), true)
+                            let comp_module4c: Module = companion_module(instances[idx].module, comp_base4c.clone(), "java-constants".clone(), vver.clone(), false)
+                            out.push(Instance {
+                                module: comp_module4c,
+                                variant: instances[idx].variant.clone(),
+                                base: comp_base4c,
+                                ns: instances[idx].ns.clone(),
+                            })
+                        }
+                    }
+                }
+            }
+            if instances[idx].module.bool_prop("gen_java_constants", false) {
+                let comp_base4p: str = "$parent_base-java-constants"
+                let tkey4p: str = "${instances[idx].module.dir}\u{1}$comp_base4p"
+                if !taken.contains(tkey4p.clone()) {
+                    taken.insert(tkey4p, true)
+                    known.insert(comp_base4p.clone(), true)
+                    let comp_module4p: Module = companion_module(instances[idx].module, comp_base4p.clone(), "java-constants".clone(), "", false)
+                    out.push(Instance {
+                        module: comp_module4p,
+                        variant: instances[idx].variant.clone(),
+                        base: comp_base4p,
+                        ns: instances[idx].ns.clone(),
+                    })
                 }
             }
         } else if !already_companion && parent_kind == "combined_apis" {
