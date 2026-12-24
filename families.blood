@@ -9526,6 +9526,23 @@ priv fn stub_clean_path(p: str, c: Config) -> str {
         .Some(at) => v = v[0..at].clone(),
         .None => (),
     }
+    // `#sanitize=...` gen-dir segments start a make comment and
+    // would truncate the line (losing install pairs, which then
+    // trips Kati's host-module check downstream).
+    match find_str(v.clone(), "#") {
+        .Some(at) => {
+            let rest: str = v[at..v.len()].clone()
+            match find_str(rest.clone(), "/") {
+                .Some(rel) => {
+                    let head: str = v[0..at].clone()
+                    let tail: str = rest[rel..rest.len()].clone()
+                    v = "$head$tail"
+                },
+                .None => v = v[0..at].clone(),
+            }
+        },
+        .None => (),
+    }
     for base in [c.top.clone(), c.out_dir.clone()] {
         if base.len() == 0 {
             continue
@@ -9543,6 +9560,23 @@ priv fn stub_clean_path(p: str, c: Config) -> str {
     v
 }
 
+/// Make's verify-module-name (build/make/core/definitions.mk)
+/// rejects names with characters outside [A-Za-z0-9_.+-,@~] —
+/// Soong simply emits no stub for such modules (toybox's `[`).
+priv fn stub_name_valid(name: str) -> bool {
+    let d: [u8] = name
+    let i: u64 = 0u64
+    while i < d.len() {
+        let ch: u8 = d[i]
+        let ok: bool = (ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || ch == 95u8 || ch == 46u8 || ch == 43u8 || ch == 45u8 || ch == 44u8 || ch == 64u8 || ch == 126u8 || ch == 47u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    name.len() > 0u64
+}
+
 priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: EmitCache) -> u64 needs { std.sys.Fs } fails { Fault } {
     // Soong's Android-<product>.mk starts here: base_rules.mk
     // requires LOCAL_MODULE_MAKEFILE to name this file.
@@ -9555,6 +9589,9 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
             continue
         }
         let inst: Instance = g.instances[idx]
+        if !stub_name_valid(inst.base.clone()) {
+            continue
+        }
         if seen.contains(inst.base) {
             continue
         }

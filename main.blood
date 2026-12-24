@@ -2095,6 +2095,13 @@ priv fn kati_stage_bridges(c: Config, product: str, unsupported: Vec<str>) -> ()
     }
     let list_text: str = module_list_text(c, unsupported)?
     write_text_f(join_fs(join_fs(out_dir.clone(), ".module_paths"), "Android.mk.list"), list_text)?
+    // product_config.mk reads the product registry from
+    // .module_paths/AndroidProducts.mk.list (Soong's finder
+    // writes it); without it only SRC_TARGET_DIR products
+    // (aosp_*) resolve and vendor products fail with
+    // "Cannot locate config makefile for product".
+    let ap_text: str = android_products_list_text(c)
+    write_text_f(join_fs(join_fs(out_dir.clone(), ".module_paths"), "AndroidProducts.mk.list"), ap_text)?
     let rc_dst: str = join_fs(out_dir.clone(), "release-config")
     if !exists_f(rc_dst.clone()) {
         let rc_src: str = ""
@@ -2170,26 +2177,28 @@ priv fn module_list_text(c: Config, dirs: Vec<str>) -> str needs { std.sys.Fs } 
 
 /// The directory to list for a delegated dir: itself, unless
 /// climbing ancestors finds `Android.mk` files that pull
-/// subdirs in via the all-subdir-makefiles helpers — then the
-/// highest such consecutive helper ancestor (e.g.
-/// hardware/invensense over hardware/invensense/6515, whose own
-/// Android.mk only forwards via all-subdir-makefiles). Climbing
-/// stops at the first ancestor whose Android.mk does not use
-/// the helpers (or does not exist): that file decides inclusion
+/// subdirs in via the all-subdir/all-makefiles-under helpers —
+/// then the highest such ancestor (e.g. hardware/invensense
+/// over hardware/invensense/6515, whose own Android.mk only
+/// forwards via all-subdir-makefiles; device/amlogic/yukawa
+/// over hal/gralloc, included via all-makefiles-under guarded
+/// by TARGET_DEVICE). Climbing skips ancestors without an
+/// Android.mk and stops at the first ancestor whose Android.mk
+/// does not use the helpers: that file decides inclusion
 /// itself, so the subdir is listed standalone.
 priv fn delegated_dir(c: Config, rel: str) -> str needs { std.sys.Fs } fails { Fault } {
     let delegated: str = rel.clone()
     let anc: str = dir_part(rel.clone())
     while anc.len() > 0u64 && anc.clone() != "." {
         let anc_mk: str = join_fs(join_fs(c.top.clone(), anc.clone()), "Android.mk")
-        if !exists_f(anc_mk.clone()) {
-            break
+        if exists_f(anc_mk.clone()) {
+            let text: str = read_text_f(anc_mk.clone())?
+            if text.contains("all-named-subdir-makefiles") || text.contains("all-subdir-makefiles") || text.contains("all-makefiles-under") {
+                delegated = anc.clone()
+            } else {
+                break
+            }
         }
-        let text: str = read_text_f(anc_mk.clone())?
-        if !text.contains("all-named-subdir-makefiles") && !text.contains("all-subdir-makefiles") {
-            break
-        }
-        delegated = anc.clone()
         let parent: str = dir_part(anc.clone())
         if parent.clone() == anc.clone() {
             break
@@ -2197,6 +2206,47 @@ priv fn delegated_dir(c: Config, rel: str) -> str needs { std.sys.Fs } fails { F
         anc = parent.clone()
     }
     delegated
+}
+
+/// `.module_paths/AndroidProducts.mk.list` content: every
+/// `AndroidProducts.mk` under `device/` and `vendor/` (depth-
+/// bounded walk, top-relative, sorted). The
+/// `build/make/target/product/AndroidProducts.mk` file is
+/// excluded — product_config.mk adds it itself, and listing it
+/// twice would trip its duplicate-product check.
+priv fn android_products_list_text(c: Config) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    ap_collect(c, "device".clone(), 4u64, mut out)
+    ap_collect(c, "vendor".clone(), 4u64, mut out)
+    out.sort()
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in out.view_of() {
+        b.push_str("$p\n")
+    }
+    bytes_to_str(b)
+}
+
+priv fn ap_collect(c: Config, rel: str, depth: u64, mut out: Vec<str>) -> () needs { std.sys.Fs } {
+    if depth == 0u64 {
+        return
+    }
+    let abs: str = join_fs(c.top.clone(), rel.clone())
+    let entries: Vec<std.sys.DirEntry> = try {
+        list_f(abs.clone())?
+    } catch {
+        Fault { .. } => return,
+    }
+    for e in entries {
+        if e.name.starts_with(".") {
+            continue
+        }
+        let child_rel: str = "$rel/${e.name}"
+        if e.kind is .Dir {
+            ap_collect(c, child_rel.clone(), depth - 1u64, mut out)
+        } else if e.name == "AndroidProducts.mk" {
+            out.push(child_rel.clone())
+        }
+    }
 }
 
 /// Runs Kati for the main build (`kati.go` `runKatiBuild`): the
@@ -2274,6 +2324,11 @@ priv fn run_kati(c: Config, unsupported_dirs: Vec<str>) -> u8 needs { std.sys.En
     std.sys.arg(mut cmd, "KATI_PACKAGE_MK_DIR=$package_mk_dir")
     std.sys.arg(mut cmd, "BUILD_BROKEN_MISSING_REQUIRED_MODULES=true")
     std.sys.arg(mut cmd, "ALLOW_MISSING_DEPENDENCIES=true")
+    // Stub installed paths are nominal (soong/ndk/<name>), so
+    // product artifact-path accounting against the Kati module
+    // registry cannot hold; Slice's own manifest carries the
+    // real install paths. Skip the check entirely.
+    std.sys.arg(mut cmd, "DISABLE_ARTIFACT_PATH_REQUIREMENTS=true")
     cmd.env = .Some(kati_child_env(c))
     cmd.stdout = std.sys.Stream.Inherit
     cmd.stderr = std.sys.Stream.Inherit
