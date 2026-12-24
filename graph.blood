@@ -3971,8 +3971,12 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 // `phony` modules only carry `required` grouping
                 // deps, which Soong does not visibility-enforce
                 // (e.g. art-tools requires ahat despite ahat's
-                // restricted visibility list).
-                if dj == di || instances[di].module.kind == "phony" || visibility_allows(instances[dj], instances[di].module.dir.clone(), pkg_defs, c.top.clone()) {
+                // restricted visibility list). Host-tool deps
+                // (genrule `tools:`/`tool_files:`) are likewise
+                // excluded in Soong (HostToolDepTag), e.g. a
+                // genrule using //build/soong's merge_zips.
+                let via_tools: bool = instances[di].module.list_prop("tools").contains(instances[dj].base.clone()) || instances[di].module.list_prop("tools").contains(":${instances[dj].base}") || instances[di].module.list_prop("tool_files").contains(instances[dj].base.clone()) || instances[di].module.list_prop("tool_files").contains(":${instances[dj].base}")
+                if dj == di || via_tools || instances[di].module.kind == "phony" || visibility_allows(instances[dj], instances[di].module.dir.clone(), pkg_defs, c.top.clone()) {
                     kept_edges.push(dj.clone())
                 } else if c.lenient {
                     dropped = true
