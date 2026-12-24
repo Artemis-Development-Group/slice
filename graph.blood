@@ -467,6 +467,11 @@ priv fn target_key_matches(name: str, v: Variant, c: Config, host_branch: bool) 
             // leak onto glibc instances.
             return true
         }
+        // Composite glibc host keys: `linux_glibc_<arch>` (e.g.
+        // vixl-test-timestamp enabled only there).
+        if v.os == "linux" && name.starts_with("linux_glibc_") && name.ends_with(v.arch) {
+            return true
+        }
         if v.os == "darwin" || v.os == "macos" {
             if name == "darwin" || name == "macos" {
                 return true
