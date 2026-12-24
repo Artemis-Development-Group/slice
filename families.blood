@@ -9583,12 +9583,19 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         w.line("LOCAL_MODULE_CLASS := $mclass")?
         if mclass == "APPS" {
             // app_prebuilt_internal.mk requires a certificate.
-            let cert: str = mmod.str_prop("certificate", "")
-            if cert.len() > 0 {
-                w.line("LOCAL_CERTIFICATE := $cert")?
+            // A `:module` certificate reference would inject a
+            // second `:` into the rule line make parses it on —
+            // the stub's cert is nominal (uninstallable), so
+            // colon-bearing refs fall back to testkey.
+            let cert_raw: str = mmod.str_prop("certificate", "")
+            let cert: str = if cert_raw.contains(":") {
+                "testkey".clone()
+            } else if cert_raw.len() > 0 {
+                cert_raw.clone()
             } else {
-                w.line("LOCAL_CERTIFICATE := testkey")?
+                "testkey".clone()
             }
+            w.line("LOCAL_CERTIFICATE := $cert")?
         }
         w.line("LOCAL_SOONG_MODULE_TYPE := ${mmod.kind}")?
         w.line("LOCAL_PREBUILT_MODULE_FILE := $primary")?

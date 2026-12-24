@@ -1874,8 +1874,11 @@ priv fn kati_suffix(c: Config) -> str needs { std.sys.Env } {
 /// `TARGET_DEVICE_DIR` for the Kati invocation: the product
 /// variable of that name when configured (BoardConfig-derived),
 /// else the first `device/<vendor>/<device>` directory under the
-/// top that exists for the configured device, else the
-/// `device/<device>` fallback spelling.
+/// top that exists for the configured device, else empty —
+/// board_config.mk then searches for the BoardConfig by
+/// TARGET_DEVICE itself. (Guessing `device/<device>` is wrong:
+/// a command-line TARGET_DEVICE_DIR is included verbatim, so a
+/// guessed-but-nonexistent dir fails before the search runs.)
 priv fn kati_target_device_dir(c: Config) -> str needs { std.sys.Fs } {
     let configured: str = config_product_var(c, "target_device_dir")
     if configured.len() > 0u64 {
@@ -1889,7 +1892,7 @@ priv fn kati_target_device_dir(c: Config) -> str needs { std.sys.Fs } {
     let mut_vendors: Vec<std.sys.DirEntry> = try {
         list_f(device_root.clone())?
     } catch {
-        Fault { .. } => return "device/$dev",
+        Fault { .. } => return "",
     }
     mut_vendors.sort_by { a, b => std.text.cmp(a.name, b.name) }
     for vend in mut_vendors {
@@ -1898,7 +1901,7 @@ priv fn kati_target_device_dir(c: Config) -> str needs { std.sys.Fs } {
             return cand
         }
     }
-    "device/$dev"
+    ""
 }
 
 /// String product variable by (lowercased) name, scanning the
@@ -2086,7 +2089,7 @@ priv fn kati_stage_bridges(c: Config, product: str, unsupported: Vec<str>) -> ()
         }
         write_bytes_f(zip_path.clone(), zb.view_of())?
     }
-    let list_text: str = module_list_text(c, unsupported)
+    let list_text: str = module_list_text(c, unsupported)?
     write_text_f(join_fs(join_fs(out_dir.clone(), ".module_paths"), "Android.mk.list"), list_text)?
     let rc_dst: str = join_fs(out_dir.clone(), "release-config")
     if !exists_f(rc_dst.clone()) {
@@ -2127,10 +2130,18 @@ priv fn kati_stage_bridges(c: Config, product: str, unsupported: Vec<str>) -> ()
 }
 
 /// `.module_paths/Android.mk.list` content: one top-relative
-/// `Android.mk` path per delegated directory.
-priv fn module_list_text(c: Config, dirs: Vec<str>) -> str {
+/// `Android.mk` path per delegated directory. A directory whose
+/// nearest ancestor `Android.mk` pulls subdirs in via
+/// `all-named-subdir-makefiles`/`all-subdir-makefiles` is
+/// delegated at the ancestor instead: those subdir files are
+/// device/product-conditional fragments (e.g.
+/// hardware/invensense/6515 sets LOCAL_MODULE only for
+/// dory/guppy) that fail standalone, while the ancestor
+/// includes them exactly when the configuration wants them.
+priv fn module_list_text(c: Config, dirs: Vec<str>) -> str needs { std.sys.Fs } fails { Fault } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     let top_slash: str = "${c.top}/"
+    let seen: Vec<str> = []
     for d in dirs.view_of() {
         let rel: str = if d.clone() == c.top.clone() {
             ".".clone()
@@ -2139,13 +2150,42 @@ priv fn module_list_text(c: Config, dirs: Vec<str>) -> str {
         } else {
             d.clone()
         }
-        if rel.clone() == "." {
-            b.push_str("Android.mk\n")
+        let delegated: str = delegated_dir(c, rel.clone())?
+        let line: str = if delegated.clone() == "." {
+            "Android.mk".clone()
         } else {
-            b.push_str("$rel/Android.mk\n")
+            "$delegated/Android.mk".clone()
+        }
+        if !seen.contains(line.clone()) {
+            seen.push(line.clone())
+            b.push_str("$line\n")
         }
     }
     bytes_to_str(b)
+}
+
+/// The directory to list for a delegated dir: itself, unless the
+/// nearest ancestor directory containing an `Android.mk` pulls
+/// subdirs in via the all-subdir-makefiles helpers, in which
+/// case that ancestor.
+priv fn delegated_dir(c: Config, rel: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let anc: str = dir_part(rel.clone())
+    while anc.len() > 0u64 && anc.clone() != "." {
+        let anc_mk: str = join_fs(join_fs(c.top.clone(), anc.clone()), "Android.mk")
+        if exists_f(anc_mk.clone()) {
+            let text: str = read_text_f(anc_mk.clone())?
+            if text.contains("all-named-subdir-makefiles") || text.contains("all-subdir-makefiles") {
+                return anc.clone()
+            }
+            return rel.clone()
+        }
+        let parent: str = dir_part(anc.clone())
+        if parent.clone() == anc.clone() {
+            return rel.clone()
+        }
+        anc = parent.clone()
+    }
+    rel.clone()
 }
 
 /// Runs Kati for the main build (`kati.go` `runKatiBuild`): the
