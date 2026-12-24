@@ -2789,6 +2789,11 @@ priv fn collect_dep_strings(v: Value, mut out: Vec<str>) {
 priv fn collect_nested_dep_refs(v: Value, field: str, kind: str, known: Map<str, bool>, mut out: Vec<str>) {
     match v {
         .Str(s) => {
+            // Visibility entries (`:__subpackages__`, `//pkg:__pkg__`,
+            // `//visibility:public`, ...) are rules, not module refs.
+            if field == "visibility" || field == "default_visibility" {
+                return
+            }
             if is_dep_prop(field) {
                 push_dep(mut out, s.clone())
             } else if is_scalar_dep_prop(field) && !(field == "certificate" && kind == "android_app_certificate") {
@@ -2824,6 +2829,11 @@ priv fn collect_nested_dep_refs(v: Value, field: str, kind: str, known: Map<str,
 /// part is known, bare names only when `bare_known` and known.
 priv fn dep_consider_ref(mut out: Vec<str>, s: str, bare_known: bool, known: Map<str, bool>) {
     if s.starts_with(":") {
+        // Pseudo-targets (`:__pkg__`, `:__subpackages__`) are
+        // visibility rules, never module refs.
+        if s.starts_with(":__") {
+            return
+        }
         push_dep(mut out, s)
         return
     }
