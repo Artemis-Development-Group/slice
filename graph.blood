@@ -2778,6 +2778,11 @@ priv fn is_dep_prop(name: str) -> bool {
     if name.starts_with("exclude_") {
         return false
     }
+    // Enum-valued, despite the _libs suffix (cc_atomslog_library
+    // `include_default_libs: "none"` is not a module dep).
+    if name == "include_default_libs" {
+        return false
+    }
     if name == "deps" || name == "runtime_deps" || name == "required" || name == "libs" || name == "static_deps" || name == "proc_macro_deps" || name == "implementation_deps" || name == "imports" || name == "licenses" || name == "license_kinds" || name == "applicable_licenses" || name == "default_applicable_licenses" || name == "apexes" || name == "required_modules" || name == "dependencies" || name == "apps" || name == "binaries" || name == "prebuilts" || name == "tests" || name == "rros" || name == "plugins" || name == "kernel_modules" || name == "filesystems" || name == "bootclasspath_fragments" || name == "exported_bootclasspath_fragments" || name == "rustlibs" || name == "rlibs" || name == "stdlibs" || name == "proc_macros" || name == "no_std_rlibs" || name == "aconfig_declarations_groups" || name == "java_aconfig_libraries" || name == "cc_aconfig_libraries" || name == "rust_aconfig_libraries" {
         return true
     }
