@@ -4087,7 +4087,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 // visibility enforcement (hiddenAPIStubsDependencyTag
                 // et al.), e.g. conscrypt's fragment referencing
                 // conscrypt.module.public.api.
-                let via_fragment: bool = instances[di].module.kind == "bootclasspath_fragment" || instances[di].module.kind == "systemserverclasspath_fragment" || instances[di].module.kind == "ndk_translation_package"
+                let via_fragment: bool = instances[di].module.kind.contains("bootclasspath_fragment") || instances[di].module.kind.contains("systemserverclasspath_fragment") || instances[di].module.kind == "ndk_translation_package"
                 // Deps ON prebuilt modules use Soong's
                 // prebuiltDependencyTag, excluded from visibility
                 // enforcement (e.g. SettingsLib -> the mainline
