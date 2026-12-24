@@ -2130,13 +2130,13 @@ priv fn kati_stage_bridges(c: Config, product: str, unsupported: Vec<str>) -> ()
 }
 
 /// `.module_paths/Android.mk.list` content: one top-relative
-/// `Android.mk` path per delegated directory. A directory whose
-/// nearest ancestor `Android.mk` pulls subdirs in via
+/// `Android.mk` path per delegated directory. A directory under
+/// ancestors whose `Android.mk` files pull subdirs in via
 /// `all-named-subdir-makefiles`/`all-subdir-makefiles` is
-/// delegated at the ancestor instead: those subdir files are
-/// device/product-conditional fragments (e.g.
-/// hardware/invensense/6515 sets LOCAL_MODULE only for
-/// dory/guppy) that fail standalone, while the ancestor
+/// delegated at the highest such ancestor instead: those subdir
+/// files are device/product-conditional fragments (e.g.
+/// hardware/invensense/6515/libsensors_iio sets LOCAL_MODULE
+/// only for dory/guppy) that fail standalone, while the ancestor
 /// includes them exactly when the configuration wants them.
 priv fn module_list_text(c: Config, dirs: Vec<str>) -> str needs { std.sys.Fs } fails { Fault } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -2164,28 +2164,35 @@ priv fn module_list_text(c: Config, dirs: Vec<str>) -> str needs { std.sys.Fs } 
     bytes_to_str(b)
 }
 
-/// The directory to list for a delegated dir: itself, unless the
-/// nearest ancestor directory containing an `Android.mk` pulls
-/// subdirs in via the all-subdir-makefiles helpers, in which
-/// case that ancestor.
+/// The directory to list for a delegated dir: itself, unless
+/// climbing ancestors finds `Android.mk` files that pull
+/// subdirs in via the all-subdir-makefiles helpers — then the
+/// highest such consecutive helper ancestor (e.g.
+/// hardware/invensense over hardware/invensense/6515, whose own
+/// Android.mk only forwards via all-subdir-makefiles). Climbing
+/// stops at the first ancestor whose Android.mk does not use
+/// the helpers (or does not exist): that file decides inclusion
+/// itself, so the subdir is listed standalone.
 priv fn delegated_dir(c: Config, rel: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let delegated: str = rel.clone()
     let anc: str = dir_part(rel.clone())
     while anc.len() > 0u64 && anc.clone() != "." {
         let anc_mk: str = join_fs(join_fs(c.top.clone(), anc.clone()), "Android.mk")
-        if exists_f(anc_mk.clone()) {
-            let text: str = read_text_f(anc_mk.clone())?
-            if text.contains("all-named-subdir-makefiles") || text.contains("all-subdir-makefiles") {
-                return anc.clone()
-            }
-            return rel.clone()
+        if !exists_f(anc_mk.clone()) {
+            break
         }
+        let text: str = read_text_f(anc_mk.clone())?
+        if !text.contains("all-named-subdir-makefiles") && !text.contains("all-subdir-makefiles") {
+            break
+        }
+        delegated = anc.clone()
         let parent: str = dir_part(anc.clone())
         if parent.clone() == anc.clone() {
-            return rel.clone()
+            break
         }
         anc = parent.clone()
     }
-    rel.clone()
+    delegated
 }
 
 /// Runs Kati for the main build (`kati.go` `runKatiBuild`): the
