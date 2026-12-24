@@ -5382,6 +5382,16 @@ priv fn resolve_dep(by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_key_dir:
         let stripped: str = name[0..name.len() - 6u64].clone()
         return resolve_dep_exact(by_key, by_key_ns, by_key_dir, by_fullname, from, from_dir, search_ns, stripped, hostv, devv, ns_defs, top)
     }
+    // Image-variant refs (`libadbd_auth.recovery`): exact `.recovery`
+    // modules were tried above; fall back to the base module's
+    // recovery-image variant (Soong image mutator naming).
+    for img_suffix in [".recovery".clone(), ".vendor_ramdisk".clone(), ".ramdisk".clone(), ".vendor".clone(), ".product".clone()] {
+        if name.ends_with(img_suffix.clone()) && name.len() > img_suffix.len() {
+            let stripped2: str = name[0..name.len() - img_suffix.len()].clone()
+            let from2: Variant = Variant { os: from.os.clone(), arch: from.arch.clone(), image: img_suffix[1..img_suffix.len()].clone(), sdk: from.sdk, sanitize: from.sanitize.clone(), lto: from.lto }
+            return resolve_dep_exact(by_key, by_key_ns, by_key_dir, by_fullname, from2, from_dir, search_ns, stripped2, hostv, devv, ns_defs, top)
+        }
+    }
     .None
 }
 

@@ -623,7 +623,16 @@ pub fn find_inst(g: Graph, from: Variant, name: str, c: Config) -> Option<u64> {
             if name.ends_with("_nostd") && name.len() > 6u64 {
                 find_inst(g, from, name[0..name.len() - 6u64].clone(), c)
             } else {
-                .None
+                // Image-variant refs (`libadbd_auth.recovery`):
+                // retry base name with depender image set to suffix.
+                let img_hit: Option<u64> = .None
+                for img_suffix in [".recovery".clone(), ".vendor_ramdisk".clone(), ".ramdisk".clone(), ".vendor".clone(), ".product".clone()] {
+                    if img_hit.is_none() && name.ends_with(img_suffix.clone()) && name.len() > img_suffix.len() {
+                        let from2: Variant = Variant { os: from.os.clone(), arch: from.arch.clone(), image: img_suffix[1..img_suffix.len()].clone(), sdk: from.sdk, sanitize: from.sanitize.clone(), lto: from.lto }
+                        img_hit = find_inst(g, from2, name[0..name.len() - img_suffix.len()].clone(), c)
+                    }
+                }
+                img_hit
             }
         },
     }
