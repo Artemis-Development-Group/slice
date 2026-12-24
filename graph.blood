@@ -4954,7 +4954,7 @@ priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name:
         // android_x86 (libclang_rt.builtins-exported) must reach it.
         for da in ["arm64".clone(), "arm".clone(), "x86_64".clone(), "x86".clone(), "riscv64".clone()] {
             bases.push(Variant { os: devv.os.clone(), arch: da.clone(), image: "", sdk: from.sdk })
-            bases.push(Variant { os: devv.os.clone(), arch: da, image: "", sdk: false })
+            bases.push(Variant { os: devv.os.clone(), arch: da.clone(), image: "", sdk: false })
         }
     }
     // Sanitize/lto axis pairs in fallback order: same/same first,
