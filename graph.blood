@@ -2850,12 +2850,12 @@ priv fn collect_nested_dep_refs(v: Value, field: str, kind: str, known: Map<str,
             if is_var_leak(s.clone(), known) {
                 return
             }
-            if is_dep_prop(field) && field != "vintf_fragments" {
+            if is_dep_prop(field) && field != "vintf_fragments" && field != "optional_uses_libs" {
                 push_dep(mut out, s.clone())
             } else if is_scalar_dep_prop(field) && !(field == "certificate" && kind == "android_app_certificate") {
                 dep_consider_ref(mut out, s.clone(), true, known)
             } else {
-                let bare_known: bool = field == "generated_headers" || field == "generated_sources" || field == "tools" || field == "vintf_fragments"
+                let bare_known: bool = field == "generated_headers" || field == "generated_sources" || field == "tools" || field == "vintf_fragments" || field == "optional_uses_libs"
                 dep_consider_ref(mut out, s.clone(), bare_known, known)
             }
             if s.contains("\u{24}(location") {
@@ -2959,7 +2959,7 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
         // vintf_fragments entries are file paths unless they name
         // a known module (generated HAL manifest modules do);
         // the nested walk below handles them known-only.
-        if is_dep_prop(p.name) && p.name != "vintf_fragments" {
+        if is_dep_prop(p.name) && p.name != "vintf_fragments" && p.name != "optional_uses_libs" {
             let before: u64 = out.len()
             collect_dep_strings(p.value.clone(), mut out)
             // Drop bare tokens that are unexpanded bp variable
