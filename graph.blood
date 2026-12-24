@@ -4831,6 +4831,14 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
                             extern_seen.insert(dname.clone(), true)
                             out_externs.push(dname.clone())
                         }
+                    } else if instances[k].variant.os == c.host_os && instances[k].variant.arch != c.host_arch && known.lookup(dname.clone()) is .Some(_) {
+                        // Host-secondary variant (e.g. linux_x86) of a
+                        // module whose dep target has no such variant:
+                        // Soong creates variants lazily and never
+                        // materializes this depender variant for the
+                        // dep (libc linux_x86 -> builtins-exported only
+                        // exists as android_arm/x86). Skip silently.
+                        ()
                     } else if c.lenient {
                         let msg: str = "module ${instances[k].base} depends on unknown module `$dname` (skipped)"
                         if !warning_seen.contains(msg) {
@@ -4941,6 +4949,13 @@ priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name:
     if from.os.len() > 0u64 && from.os != devv.os {
         bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: "", sdk: from.sdk })
         bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: "", sdk: false })
+        // Cross-arch too: a host x86 variant collecting an
+        // arch.x86-stanza dep whose target exists only as
+        // android_x86 (libclang_rt.builtins-exported) must reach it.
+        for da in ["arm64".clone(), "arm".clone(), "x86_64".clone(), "x86".clone(), "riscv64".clone()] {
+            bases.push(Variant { os: devv.os.clone(), arch: da.clone(), image: "", sdk: from.sdk })
+            bases.push(Variant { os: devv.os.clone(), arch: da, image: "", sdk: false })
+        }
     }
     // Sanitize/lto axis pairs in fallback order: same/same first,
     // then single-axis mismatches, then plain/plain, then canonical
