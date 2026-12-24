@@ -4940,6 +4940,13 @@ priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name:
     if from.os.len() == 0u64 && from.arch.len() == 0u64 {
         bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: "", sdk: from.sdk })
         bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: "", sdk: false })
+        // Image variants of the primary device variant: arch-less
+        // referrers (phony recovery_deps) dep on recovery-image
+        // instances (mkfs.erofs.recovery is #recovery only).
+        for img in ["recovery".clone(), "ramdisk".clone(), "vendor_ramdisk".clone(), "vendor".clone(), "product".clone()] {
+            bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: img.clone(), sdk: from.sdk })
+            bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: img.clone(), sdk: false })
+        }
     }
     // Host referrers (genrules/tools consuming device-only deps
     // like apex_test via srcs) fall back to the primary device
@@ -4956,6 +4963,10 @@ priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name:
         for da in ["arm64".clone(), "arm".clone(), "x86_64".clone(), "x86".clone(), "riscv64".clone()] {
             bases.push(Variant { os: devv.os.clone(), arch: da.clone(), image: "", sdk: from.sdk })
             bases.push(Variant { os: devv.os.clone(), arch: da.clone(), image: "", sdk: false })
+        }
+        for img2 in ["recovery".clone(), "ramdisk".clone(), "vendor_ramdisk".clone(), "vendor".clone(), "product".clone()] {
+            bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: img2.clone(), sdk: from.sdk })
+            bases.push(Variant { os: devv.os.clone(), arch: devv.arch.clone(), image: img2.clone(), sdk: false })
         }
     }
     // Sanitize/lto axis pairs in fallback order: same/same first,
