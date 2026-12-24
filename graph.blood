@@ -4033,7 +4033,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 // prebuiltDependencyTag, excluded from visibility
                 // enforcement (e.g. SettingsLib -> the mainline
                 // flags java_import exports restricted to //art).
-                let target_prebuilt: bool = instances[dj].module.kind.contains("prebuilt") || instances[dj].module.kind == "java_import"
+                let target_prebuilt: bool = instances[dj].module.kind.contains("prebuilt") || instances[dj].module.kind == "java_import" || instances[dj].module.kind == "android_app_certificate"
                 if dj == di || via_tools || via_fragment || target_prebuilt || instances[di].module.kind == "phony" || visibility_allows(instances[dj], instances[di].module.dir.clone(), pkg_defs, c.top.clone()) {
                     kept_edges.push(dj.clone())
                 } else if c.lenient {
