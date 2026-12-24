@@ -3087,6 +3087,23 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
         // that exclusion at every nesting level.
         collect_nested_dep_refs(p.value.clone(), p.name.clone(), m.kind.clone(), known, mut out)
     }
+    // STL is a real dependency in Soong (cc/stl.go): absent stl on
+    // a linking cc module means shared libc++; without the edge,
+    // targeted pruning drops libc++ while the emitter still links
+    // it. Prebuilt/headers/genrule/object kinds don't link an STL.
+    if is_cc_kind(m.kind.clone()) && !m.kind.clone().contains("prebuilt") && !m.kind.clone().contains("headers") && m.kind.clone() != "cc_genrule" && m.kind.clone() != "cc_object" {
+        let stl: str = m.str_prop("stl", "")
+        let dep: str = if stl == "libc++_static" || stl == "c++_static" || stl == "ndk_libc++_static" {
+            "libc++_static".clone()
+        } else if stl == "libc++" || stl == "c++_shared" || stl == "ndk_libc++_shared" || stl == "ndk_libc++" || stl.len() == 0u64 {
+            "libc++".clone()
+        } else {
+            "".clone()
+        }
+        if dep.len() > 0u64 && dep.clone() != m.name.clone() && !out.contains(dep.clone()) && known.lookup(dep.clone()) is .Some(_) {
+            out.push(dep)
+        }
+    }
     out
 }
 
