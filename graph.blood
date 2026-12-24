@@ -3307,7 +3307,7 @@ priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Ve
     if target.module.kind == "rust_bindgen" {
         let with_hook: Vec<str> = [":__subpackages__".clone()]
         for e0 in entries.clone() {
-            with_hook.push(e0)
+            with_hook.push(e0.clone())
         }
         entries = with_hook
     }
