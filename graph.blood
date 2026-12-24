@@ -4116,6 +4116,24 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     }
                 }
             }
+            // Generated C++ header/source modules
+            // `<name>_genc++_headers` / `<name>_genc++_sources`
+            // (referenced by libhidlbase header_libs etc.).
+            for gen_suffix in ["_genc++_headers".clone(), "_genc++_sources".clone()] {
+                let comp_base4g: str = "$parent_base$gen_suffix"
+                let tkey4g: str = "${instances[idx].module.dir}\u{1}$comp_base4g"
+                if !taken.contains(tkey4g.clone()) {
+                    taken.insert(tkey4g, true)
+                    known.insert(comp_base4g.clone(), true)
+                    let comp_module4g: Module = companion_module(instances[idx].module, comp_base4g.clone(), "cpp".clone(), "", false)
+                    out.push(Instance {
+                        module: comp_module4g,
+                        variant: instances[idx].variant.clone(),
+                        base: comp_base4g,
+                        ns: instances[idx].ns.clone(),
+                    })
+                }
+            }
             // HAL manifest fragment modules `<name>.xml` and
             // `<name>-impl.xml` (referenced via vintf_fragments),
             // generated per hidl_interface.
