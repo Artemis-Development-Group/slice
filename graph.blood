@@ -5383,6 +5383,12 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
                             extern_seen.insert(dname.clone(), true)
                             out_externs.push(dname.clone())
                         }
+                    } else if instances[k].module.from_mk {
+                        // Make modules: unknown LOCAL_*_LIBRARIES names
+                        // fall back to linker -l flags in make (NDK-style
+                        // short names like `websockets`, `z`); Soong's
+                        // graph never sees them. Skip silently in strict.
+                        ()
                     } else if instances[k].module.kind == "cvd_host_package" {
                         // Soong's cvd-host-package.go filters every dep
                         // through OtherModuleExists (dangling refs like
