@@ -5502,6 +5502,43 @@ priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name:
             }
         }
     }
+    // Arch-less referrers (apex common variant) dep on sanitized
+    // binaries whose variant sanitize string is a JOIN of several
+    // canonical keys (radio-minradio defaults:
+    // sanitize{address,all_undefined,fuzzer,integer_overflow} ->
+    // "address+fuzzer"); singleton axes never match. Append all
+    // subset joins (canonical order) for arch-less referrers only.
+    if from.os.len() == 0u64 && from.arch.len() == 0u64 {
+        let skeys: Vec<str> = sanitize_keys()
+        let total: u64 = 1u64
+        let shift_left: u64 = 1u64
+        while shift_left < skeys.len() {
+            total *= 2u64
+            shift_left += 1u64
+        }
+        let mask: u64 = 1u64
+        while mask < total {
+            let joined: str = ""
+            let bi: u64 = 0u64
+            while bi < skeys.len() {
+                if mask & (1u64 << bi) != 0u64 {
+                    if joined.len() > 0u64 {
+                        joined = "$joined+${skeys[bi]}"
+                    } else {
+                        joined = skeys[bi].clone()
+                    }
+                }
+                bi += 1
+            }
+            if joined.len() > 0u64 {
+                axes.push((joined.clone(), from.lto))
+                if from.lto {
+                    axes.push((joined, false))
+                }
+            }
+            mask += 1u64
+        }
+    }
     let seen: Map<str, bool> = Map.new<str, bool>()
     for axis in axes {
         let (san, lto) = axis
