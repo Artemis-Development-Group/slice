@@ -5511,7 +5511,7 @@ priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name:
     if from.os.len() == 0u64 && from.arch.len() == 0u64 {
         let skeys: Vec<str> = sanitize_keys()
         let total: u64 = 1u64
-        let shift_left: u64 = 1u64
+        let shift_left: u64 = 0u64
         while shift_left < skeys.len() {
             total *= 2u64
             shift_left += 1u64
