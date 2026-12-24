@@ -2558,6 +2558,13 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
             want_device = factory.0 != "host"
         },
     }
+    // `recovery: true` binaries (minadbd, updater) are device-only
+    // in Soong's graph (no host variant in its manifest) unless
+    // host_supported is explicitly set; without this their host
+    // variant wrongly inherits target.host_linux stanzas.
+    if host_supported.is_none() && m.bool_prop("recovery", false) {
+        want_host = false
+    }
     let want_cross: bool = false
     match host_cross_supported {
         .Some(b) => {
