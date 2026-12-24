@@ -2804,7 +2804,7 @@ priv fn collect_nested_dep_refs(v: Value, field: str, kind: str, known: Map<str,
             if field == "visibility" || field == "default_visibility" {
                 return
             }
-            if is_dep_prop(field) {
+            if is_dep_prop(field) && field != "vintf_fragments" {
                 push_dep(mut out, s.clone())
             } else if is_scalar_dep_prop(field) && !(field == "certificate" && kind == "android_app_certificate") {
                 dep_consider_ref(mut out, s.clone(), true, known)
