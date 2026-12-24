@@ -4593,6 +4593,26 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             if dirs[0] != instances[j2].module.dir {
                 dirs.push(instances[j2].module.dir.clone())
             }
+            // Namespace-root forms: `//<nsroot>:name` resolves to
+            // modules in subdirs of the namespace
+            // (//device/generic/goldfish:mk_combined_img lives in
+            // build/tools under the goldfish namespace root).
+            let anc: str = instances[j2].module.dir.clone()
+            while anc.len() > 0u64 {
+                anc = parent_dir_of(anc.clone())
+                if anc.len() == 0u64 {
+                    break
+                }
+                if ns_defs.lookup(anc.clone()) is .Some(_) {
+                    let rel_anc: str = rel_dir_to_top(anc.clone(), c.top)
+                    if !dirs.contains(rel_anc.clone()) {
+                        dirs.push(rel_anc)
+                    }
+                    if !dirs.contains(anc.clone()) {
+                        dirs.push(anc.clone())
+                    }
+                }
+            }
             for dkey_dir in dirs {
                 let fname: str = "//$dkey_dir:${instances[j2].base}"
                 let fkey: str = instance_key(instances[j2].variant, fname)
