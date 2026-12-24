@@ -400,7 +400,7 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     // (before the fingerprint, so a failed run never looks fresh).
     if kati_will_run {
         warn(mut lg, "slice: ${unsupported_lines(unsupported.clone())} Android.mk construct(s) outside the native subset; delegating to Kati")
-        let _kati_status: u8 = run_kati(c)?
+        let _kati_status: u8 = run_kati(c, unsupported_dirs.clone())?
     } else if strict_unsupported {
         let first: str = unsupported[0].clone()
         lg.flush_quiet()
@@ -1931,14 +1931,20 @@ priv fn kati_broken_dup_rules(c: Config) -> bool {
 /// `unknown` — `kati.go` `runKati`), `BUILD_HOSTNAME`,
 /// `BUILD_NUMBER` and `SOONG_USE_PARTIAL_COMPILE` unset, and
 /// `HAS_BUILD_NUMBER` recording whether `BUILD_NUMBER` had been
-/// set. Blood's `Command.env` (`Option<Vec<str>>`, exact
-/// environment when `.Some`) carries `KEY=value` entries, which is
-/// what `std.os.environ_bytes` yields; no CLI-assignment fallback
-/// is needed.
-priv fn kati_child_env() -> Vec<str> needs { std.sys.Env } {
+/// set. `OUT_DIR`, `TMPDIR` and `BUILD_DATETIME_FILE` are forced
+/// to Slice's configuration — `build/make/core/config.mk` marks
+/// them `.KATI_READONLY` before defining any of them itself, so
+/// Kati fails with "unknown variable: OUT_DIR" unless they arrive
+/// via the environment (Soong normally gets them from envsetup /
+/// soong_ui's environment setup). Blood's `Command.env`
+/// (`Option<Vec<str>>`, exact environment when `.Some`) carries
+/// `KEY=value` entries, which is what `std.os.environ_bytes`
+/// yields; no CLI-assignment fallback is needed.
+priv fn kati_child_env(c: Config) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     let had_build_number: bool = false
     let username: str = ""
+    let tmpdir_inh: str = ""
     for raw in std.os.environ_bytes() {
         let entry: str = std.text.from_utf8_lossy(raw.view_of())
         let key: str = match find_str(entry.clone(), "=") {
@@ -1953,7 +1959,11 @@ priv fn kati_child_env() -> Vec<str> needs { std.sys.Env } {
             username = entry[(key.len() + 1u64)..entry.len()].clone()
             continue
         }
-        if key == "BUILD_HOSTNAME" || key == "SOONG_USE_PARTIAL_COMPILE" || key == "HAS_BUILD_NUMBER" {
+        if key == "TMPDIR" {
+            tmpdir_inh = entry[(key.len() + 1u64)..entry.len()].clone()
+            continue
+        }
+        if key == "BUILD_HOSTNAME" || key == "SOONG_USE_PARTIAL_COMPILE" || key == "HAS_BUILD_NUMBER" || key == "OUT_DIR" || key == "BUILD_DATETIME_FILE" {
             continue
         }
         out.push(entry)
@@ -1966,20 +1976,197 @@ priv fn kati_child_env() -> Vec<str> needs { std.sys.Env } {
     }
     out.push("BUILD_USERNAME=$username")
     out.push(if had_build_number { "HAS_BUILD_NUMBER=true" } else { "HAS_BUILD_NUMBER=false" })
+    out.push("OUT_DIR=${c.out_dir}")
+    out.push("BUILD_DATETIME_FILE=${c.out_dir}/build_date.txt")
+    if tmpdir_inh.len() > 0 {
+        out.push("TMPDIR=$tmpdir_inh")
+    } else {
+        out.push("TMPDIR=${c.out_dir}/.tmp")
+    }
     out
+}
+
+/// `TARGET_RELEASE` for the Kati invocation: environment, else
+/// the `target_release` product variable, else lunch's two-part
+/// default `trunk_staging` (release_config.mk $(error)s without
+/// one).
+priv fn kati_target_release(c: Config) -> str needs { std.sys.Env } {
+    let from_env: str = match std.sys.Env.var("TARGET_RELEASE") {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    if from_env.len() > 0 {
+        return from_env
+    }
+    let pv: str = config_product_var(c, "target_release")
+    if pv.len() > 0 {
+        pv
+    } else {
+        "trunk_staging".clone()
+    }
+}
+
+/// `TARGET_BUILD_VARIANT` for the Kati invocation: environment,
+/// else the `target_build_variant` product variable, else
+/// `userdebug`.
+priv fn kati_target_variant(c: Config) -> str needs { std.sys.Env } {
+    let from_env: str = match std.sys.Env.var("TARGET_BUILD_VARIANT") {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    if from_env.len() > 0 {
+        return from_env
+    }
+    let pv: str = config_product_var(c, "target_build_variant")
+    if pv.len() > 0 {
+        pv
+    } else {
+        "userdebug".clone()
+    }
+}
+
+/// Stages the files Kati's `main.mk` expects under
+/// `<out>/soong/` (Soong writes its bridges there; Slice's
+/// canonical copies live under `<out>/slice/`): the make_vars /
+/// Android-<product> bridges, empty installs/late files, the
+/// `.module_paths/Android.mk.list` naming the delegated (native-
+/// unsupported) mk files — the only mk files Kati must evaluate
+/// itself — `build_number`/`build_hostname` texts, `build_date`
+/// for `BUILD_DATETIME_FILE`, an empty `soong_api/<product>`
+/// zip (main.mk merges make-module metadata into it), and the
+/// `release-config` binary (a Soong-built tool staged at
+/// `<out>/release-config` by soong_ui; searched for in the
+/// tree's own out dir / host bin dir / prebuilts).
+priv fn kati_stage_bridges(c: Config, product: str, unsupported: Vec<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let out_dir: str = c.out_dir.clone()
+    let soong_dir: str = join_fs(out_dir.clone(), "soong")
+    make_dir_all_f(soong_dir.clone())?
+    make_dir_all_f(join_fs(out_dir.clone(), ".module_paths"))?
+    make_dir_all_f(join_fs(join_fs(soong_dir.clone(), "soong_api"), product.clone()))?
+    make_dir_all_f(join_fs(out_dir.clone(), ".tmp"))?
+    let slice_dir: str = c.slice_dir()
+    let makevars_mk: str = join_fs(slice_dir.clone(), makevars_name(c))
+    let android_mk: str = join_fs(slice_dir.clone(), stub_name(c))
+    let makevars_soong: str = join_fs(soong_dir.clone(), "make_vars-$product.mk")
+    let android_soong: str = join_fs(soong_dir.clone(), "Android-$product.mk")
+    write_text_f(makevars_soong.clone(), read_text_f(makevars_mk.clone())?)?
+    write_text_f(android_soong.clone(), read_text_f(android_mk.clone())?)?
+    for rel in [
+        "soong/installs-$product.mk",
+        "soong/late-$product.mk",
+        "Android.mk",
+        "CleanSpec.mk",
+        "ninja_build",
+        ".out-dir",
+        "soong/build_number.txt",
+        "soong/build_hostname.txt",
+    ] {
+        let p: str = join_fs(out_dir.clone(), rel.clone())
+        if !exists_f(p.clone()) {
+            write_text_f(p, "")?
+        }
+    }
+    let date_path: str = join_fs(out_dir.clone(), "build_date.txt")
+    if !exists_f(date_path.clone()) {
+        let bd: str = match std.sys.Env.var("BUILD_DATETIME") {
+            .Some(v) => if v.len() > 0 { v.clone() } else { "0".clone() },
+            .None => "0".clone(),
+        }
+        write_text_f(date_path, bd)?
+    }
+    let zip_path: str = join_fs(join_fs(join_fs(soong_dir.clone(), "soong_api"), product.clone()), "soong_api.zip")
+    if !exists_f(zip_path.clone()) {
+        let zb: std.bytes.Bytes = std.bytes.Bytes.new()
+        zb.push_byte('P')
+        zb.push_byte('K')
+        zb.push_byte(5u8)
+        zb.push_byte(6u8)
+        for _i in 0..18u64 {
+            zb.push_byte(0u8)
+        }
+        write_bytes_f(zip_path.clone(), zb.view_of())?
+    }
+    let list_text: str = module_list_text(c, unsupported)
+    write_text_f(join_fs(join_fs(out_dir.clone(), ".module_paths"), "Android.mk.list"), list_text)?
+    let rc_dst: str = join_fs(out_dir.clone(), "release-config")
+    if !exists_f(rc_dst.clone()) {
+        let rc_src: str = ""
+        for cand in [
+            "${c.top}/out/release-config",
+            "${c.top}/out/host/linux-x86/bin/release-config",
+            "${c.out_dir}/host/linux-x86/bin/release-config",
+            "${c.top}/prebuilts/build-tools/linux-x86/bin/release-config",
+        ] {
+            if rc_src.len() == 0 && exists_f(cand.clone()) {
+                rc_src = cand.clone()
+            }
+        }
+        if rc_src.len() == 0 {
+            fail Fault { msg: "kati: release-config binary not found under <top>/out, the host bin dir, or prebuilts/build-tools (it is built by Soong; run a Soong build once, or use --kati off)" }
+        }
+        let cp_cmd: std.sys.Command = std.sys.command("cp")
+        std.sys.arg(mut cp_cmd, "-p")
+        std.sys.arg(mut cp_cmd, rc_src.clone())
+        std.sys.arg(mut cp_cmd, rc_dst.clone())
+        cp_cmd.stdout = std.sys.Stream.Inherit
+        cp_cmd.stderr = std.sys.Stream.Inherit
+        let cp_out: std.sys.Output = try {
+            std.sys.Process.run_status(cp_cmd)?
+        } catch {
+            _ => fail Fault { msg: "failed to stage release-config (cp)" },
+        }
+        match cp_out.status {
+            .Code { code } => {
+                if code != 0u8 {
+                    fail Fault { msg: "failed to stage release-config (cp exited $code)" }
+                }
+            },
+            _ => fail Fault { msg: "cp did not exit normally while staging release-config" },
+        }
+    }
+}
+
+/// `.module_paths/Android.mk.list` content: one top-relative
+/// `Android.mk` path per delegated directory.
+priv fn module_list_text(c: Config, dirs: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let top_slash: str = "${c.top}/"
+    for d in dirs.view_of() {
+        let rel: str = if d.clone() == c.top.clone() {
+            ".".clone()
+        } else if d.clone().starts_with(top_slash.clone()) {
+            d.clone()[(c.top.len() + 1u64)..d.len()].clone()
+        } else {
+            d.clone()
+        }
+        if rel.clone() == "." {
+            b.push_str("Android.mk\n")
+        } else {
+            b.push_str("$rel/Android.mk\n")
+        }
+    }
+    bytes_to_str(b)
 }
 
 /// Runs Kati for the main build (`kati.go` `runKatiBuild`): the
 /// common argument list plus `--writable`/`--werror_implicit_rules`,
 /// `--werror_overriding_commands` unless `BUILD_BROKEN_DUP_RULES`,
 /// entry point `build/make/core/main.mk`, and the Soong bridge
-/// assignments. The bridge files are Slice's canonical outputs
-/// under `<out>/slice/` (the same filenames Soong writes under
-/// `<out>/soong/`), which is why this runs only after
+/// assignments. The bridge files are staged under `<out>/soong/`
+/// by `kati_stage_bridges` (canonical copies stay under
+/// `<out>/slice/`), which is why this runs only after
 /// `emit_mk_stubs`/`emit_make_vars`. `--werror_phony_looks_real`
 /// is part of `runKati`'s common list in `kati.go` (between
 /// `--top_level_phony` and `--werror_writable`) and is included.
-priv fn run_kati(c: Config) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+/// Deliberate deviations, needed because Slice's make stubs are
+/// approximations of Soong's (class-correct but uninstallable,
+/// nominal installed paths): `--werror_real_to_phony` and
+/// `--werror_writable` are dropped, and
+/// `BUILD_BROKEN_MISSING_REQUIRED_MODULES=true` +
+/// `ALLOW_MISSING_DEPENDENCIES=true` are passed — the name-based
+/// stub registry cannot satisfy make's variant-exact existence
+/// checks, while Slice's own graph validates deps exactly.
+priv fn run_kati(c: Config, unsupported_dirs: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
     let prog: str = match std.sys.which("ckati", std.sys.WhichMode.AllowScripts) {
         .Some(p) => p,
         .None => match std.sys.which("kati", std.sys.WhichMode.AllowScripts) {
@@ -1989,11 +2176,13 @@ priv fn run_kati(c: Config) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     }
     let out_dir: str = c.out_dir.clone()
     let suffix: str = kati_suffix(c)
-    let slice_dir: str = c.slice_dir()
-    let makevars_mk: str = join_fs(slice_dir.clone(), makevars_name(c))
-    let android_mk: str = join_fs(slice_dir.clone(), stub_name(c))
-    let package_mk_dir: str = join_fs(join_fs(out_dir.clone(), "soong"), "kati_packaging$suffix")
+    let product: str = if c.product.len() > 0 { c.product.clone() } else { "aosp_arm64".clone() }
+    let soong_dir: str = join_fs(out_dir.clone(), "soong")
+    let makevars_soong: str = join_fs(soong_dir.clone(), "make_vars-$product.mk")
+    let android_soong: str = join_fs(soong_dir.clone(), "Android-$product.mk")
+    let package_mk_dir: str = join_fs(soong_dir.clone(), "kati_packaging$suffix")
     make_dir_all_f(package_mk_dir.clone())?
+    kati_stage_bridges(c, product.clone(), unsupported_dirs.clone())?
     let cmd: std.sys.Command = std.sys.command(prog.clone())
     let common_args: Vec<str> = [
         "--ninja",
@@ -2010,10 +2199,8 @@ priv fn run_kati(c: Config) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proce
         "--werror_find_emulator",
         "--no_builtin_rules",
         "--werror_suffix_rules",
-        "--werror_real_to_phony",
         "--top_level_phony",
         "--werror_phony_looks_real",
-        "--werror_writable",
         "--kati_stats",
         "--writable",
         "$out_dir/",
@@ -2027,11 +2214,16 @@ priv fn run_kati(c: Config) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     }
     std.sys.arg(mut cmd, "-f")
     std.sys.arg(mut cmd, "build/make/core/main.mk")
-    std.sys.arg(mut cmd, "SOONG_MAKEVARS_MK=$makevars_mk")
-    std.sys.arg(mut cmd, "SOONG_ANDROID_MK=$android_mk")
+    std.sys.arg(mut cmd, "SOONG_MAKEVARS_MK=$makevars_soong")
+    std.sys.arg(mut cmd, "SOONG_ANDROID_MK=$android_soong")
+    std.sys.arg(mut cmd, "TARGET_PRODUCT=$product")
+    std.sys.arg(mut cmd, "TARGET_RELEASE=${kati_target_release(c)}")
+    std.sys.arg(mut cmd, "TARGET_BUILD_VARIANT=${kati_target_variant(c)}")
     std.sys.arg(mut cmd, "TARGET_DEVICE_DIR=${kati_target_device_dir(c)}")
     std.sys.arg(mut cmd, "KATI_PACKAGE_MK_DIR=$package_mk_dir")
-    cmd.env = .Some(kati_child_env())
+    std.sys.arg(mut cmd, "BUILD_BROKEN_MISSING_REQUIRED_MODULES=true")
+    std.sys.arg(mut cmd, "ALLOW_MISSING_DEPENDENCIES=true")
+    cmd.env = .Some(kati_child_env(c))
     cmd.stdout = std.sys.Stream.Inherit
     cmd.stderr = std.sys.Stream.Inherit
     std.sys.in_dir(mut cmd, c.top.clone())
