@@ -2967,6 +2967,12 @@ priv fn push_dep(mut out: Vec<str>, raw: str) {
         }
         return
     }
+    // Path-like entries (prebuilt_build_tool `deps` file globs like
+    // `common/bison/**/*`) are files, not module refs: bare names
+    // never contain `/` without a ref colon.
+    if raw.contains("/") && !raw.contains(":") {
+        return
+    }
     let start: u64 = if raw.starts_with(":") { 1u64 } else { 0u64 }
     let end: u64 = raw.len()
     let i: u64 = start
