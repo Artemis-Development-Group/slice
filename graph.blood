@@ -2924,9 +2924,12 @@ priv fn push_dep(mut out: Vec<str>, raw: str) {
         let fend: u64 = raw.len()
         let i: u64 = if ci < raw.len() { ci + 1u64 } else { 2u64 }
         while i < raw.len() {
-            // `//pkg:name:file` and `//pkg:name{tag}` both end the
-            // module ref at the second colon / the brace.
-            if raw.byte(i) == '{' || raw.byte(i) == ':' {
+            // `//pkg:name:file`, `//pkg:name{tag}` and
+            // `//pkg:name#impl` all end the module ref at the
+            // second colon / the brace / the # (stub/impl variant
+            // suffixes resolve to the base module in Slice, which
+            // has no stub/impl variant axis).
+            if raw.byte(i) == '{' || raw.byte(i) == ':' || raw.byte(i) == '#' {
                 fend = i
                 break
             }
@@ -2943,7 +2946,7 @@ priv fn push_dep(mut out: Vec<str>, raw: str) {
     let i: u64 = start
     while i < raw.len() {
         let c: u8 = raw.byte(i)
-        if c == ':' || c == '{' {
+        if c == ':' || c == '{' || c == '#' {
             end = i
             break
         }
