@@ -2621,6 +2621,11 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
         // (proc_macro.go ProcMacroFactory): host variant only.
         let sup: str = if etf_kind == "rust_proc_macro" || etf_kind == "rust_prebuilt_proc_macro" {
             "host".clone()
+        } else if etf_kind == "rust_bindgen" {
+            // RustBindgenFactory is HostAndDeviceSupported; as a
+            // device-only kind here, an arch.x86_64-enabled bindgen
+            // (libcros_libva_bindgen) vanished under arm configs.
+            "host_and_device".clone()
         } else if etf_kind.contains("library") || etf_kind == "cc_test" {
             "host_and_device".clone()
         } else {
