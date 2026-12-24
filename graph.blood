@@ -3301,6 +3301,16 @@ priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Ve
     let rel_from: str = rel_to_top(from_dir, top)
     let rel_target: str = rel_to_top(target.module.dir.clone(), top)
     let entries: Vec<str> = target.module.list_prop("visibility")
+    // Soong's NewRustBindgen prepends :__subpackages__ to every
+    // rust_bindgen's visibility (load hook), so same-tree rust
+    // consumers (e.g. libinput_rust) are always allowed.
+    if target.module.kind == "rust_bindgen" {
+        let with_hook: Vec<str> = [":__subpackages__".clone()]
+        for e0 in entries.clone() {
+            with_hook.push(e0)
+        }
+        entries = with_hook
+    }
     // Relative entries (`:`, `:__subpackages__`) resolve against
     // the package that DEFINES the list: the target's own dir for
     // its `visibility` prop, or the ancestor package whose
