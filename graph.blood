@@ -3439,8 +3439,9 @@ priv fn aidl_backend_enabled(v: Value) -> bool {
 /// present, else enabled entries of a `backend: {}` struct or flat
 /// `cpp:`/`java:`/`ndk:`/`rust:` props (same shapes families'
 /// `aidl_backends` recognises). When nothing is specified, Soong's
-/// stable-AIDL defaults apply — java, cpp and ndk enabled, rust
-/// disabled — mirroring families' bare-instance fallback.
+/// stable-AIDL defaults apply — java, cpp, ndk AND rust enabled
+/// (shouldGenerate*Backend all BoolDefault true) — mirroring
+/// families' bare-instance fallback.
 priv fn aidl_enabled_backends(m: Module) -> Vec<str> {
     let known: Vec<str> = ["java".clone(), "cpp".clone(), "ndk".clone(), "rust".clone()]
     let listed: Vec<str> = m.list_prop("enabled_backends")
@@ -3448,11 +3449,13 @@ priv fn aidl_enabled_backends(m: Module) -> Vec<str> {
     let candidates: Vec<str> = []
     let specified: bool = false
     // Backends named (enabled or not) by a `backend: {}` struct.
-    // Soong defaults omitted java/cpp/ndk backends to enabled
-    // (rust stays disabled): a struct naming only e.g. rust and
-    // java still gets the default cpp/ndk companions, which real
-    // trees depend on (`packagemanager_aidl-cpp`,
-    // `android.hardware.audio.effect-V4-ndk`).
+    // Soong defaults every omitted backend to enabled
+    // (shouldGenerate*Backend = BoolDefault(Enabled, true) for
+    // java/cpp/ndk/rust alike): a struct naming only e.g. rust and
+    // java still gets cpp/ndk companions, which real trees depend
+    // on (`packagemanager_aidl-cpp`,
+    // `android.hardware.audio.effect-V4-ndk`,
+    // `android.hardware.boot-V1-rust`).
     let mentioned: Vec<str> = []
     let struct_seen: bool = false
     if listed2.len() > 0u64 {
@@ -3480,6 +3483,9 @@ priv fn aidl_enabled_backends(m: Module) -> Vec<str> {
                 }
             } else if known.contains(p.name.clone()) {
                 specified = true
+                if !mentioned.contains(p.name.clone()) {
+                    mentioned.push(p.name.clone())
+                }
                 if aidl_backend_enabled(p.value.clone()) && !candidates.contains(p.name.clone()) {
                     candidates.push(p.name.clone())
                 }
@@ -3493,10 +3499,10 @@ priv fn aidl_enabled_backends(m: Module) -> Vec<str> {
         }
     }
     if !specified {
-        return ["java".clone(), "cpp".clone(), "ndk".clone()]
+        return ["java".clone(), "cpp".clone(), "ndk".clone(), "rust".clone()]
     }
-    if struct_seen {
-        for dflt in ["java".clone(), "cpp".clone(), "ndk".clone()] {
+    if struct_seen || listed2.len() == 0u64 {
+        for dflt in ["java".clone(), "cpp".clone(), "ndk".clone(), "rust".clone()] {
             if !mentioned.contains(dflt.clone()) && !out.contains(dflt.clone()) {
                 out.push(dflt.clone())
             }

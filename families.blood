@@ -1305,12 +1305,16 @@ priv fn aidl_backends(m: Module) -> (Vec<str>, bool) {
     }
     let out: Vec<str> = []
     let specified: bool = false
+    let mentioned: Vec<str> = []
     for p in m.props.view_of() {
         if p.name == "backend" {
             match p.value {
                 .Struct(fields) => {
                     for f in fields.view_of() {
                         specified = true
+                        if !mentioned.contains(f.name.clone()) {
+                            mentioned.push(f.name.clone())
+                        }
                         if value_enabled(f.value.clone()) && !out.contains(f.name.clone()) {
                             out.push(f.name.clone())
                         }
@@ -1320,8 +1324,21 @@ priv fn aidl_backends(m: Module) -> (Vec<str>, bool) {
             }
         } else if p.name == "cpp" || p.name == "java" || p.name == "ndk" || p.name == "rust" {
             specified = true
+            if !mentioned.contains(p.name.clone()) {
+                mentioned.push(p.name.clone())
+            }
             if value_enabled(p.value.clone()) && !out.contains(p.name.clone()) {
                 out.push(p.name.clone())
+            }
+        }
+    }
+    // Soong BoolDefault(Enabled, true) per backend: omitted
+    // backends default to enabled (struct/flat specification
+    // does not make the set exhaustive; explicit lists do).
+    if specified {
+        for dflt in ["java".clone(), "cpp".clone(), "ndk".clone(), "rust".clone()] {
+            if !mentioned.contains(dflt.clone()) && !out.contains(dflt.clone()) {
+                out.push(dflt.clone())
             }
         }
     }
@@ -1404,7 +1421,7 @@ priv fn aidl_version_dir(gd: str, ver: str) -> str {
 /// Android 15"). Used only for the fully-unspecified bare
 /// instance; explicit lists/structs keep their stated set.
 priv fn aidl_default_backends() -> Vec<str> {
-    ["java".clone(), "cpp".clone(), "ndk".clone()]
+    ["java".clone(), "cpp".clone(), "ndk".clone(), "rust".clone()]
 }
 
 priv fn aidl_interface_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
