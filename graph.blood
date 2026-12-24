@@ -2713,6 +2713,13 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
         }
     }
     let mode: str = compile_multilib_for(m, "android")
+    // An explicit compile_multilib:"first" is a single-variant
+    // module in Soong (e.g. microdroid_kernel_hashes_rs exists
+    // only as the device-primary variant): no host variant is
+    // created, so arch-stanza deps must not pull host instances
+    // into existence either. Factory-default "first" (cc_binary)
+    // keeps its host variant.
+    let explicit_first: bool = mode == "first"
     if mode.len() == 0u64 {
         mode = factory.1.clone()
     }
@@ -2750,7 +2757,7 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
             }
         }
     }
-    if want_host {
+    if want_host && !explicit_first {
         let saw_hostv: bool = false
         for hv in all_variants {
             if hv.os == c.target_os {
