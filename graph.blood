@@ -4000,8 +4000,13 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
             // `<Base>`, rust `lib<crate>_rust`, plus public-stub
             // variants for Platform-owned system-installed props.
             // Parent was renamed to `<Base>_sysprop_library` by caller.
+            let true_base: str = if parent_base.ends_with("_sysprop_library") {
+                parent_base[0..parent_base.len() - "_sysprop_library".len()].clone()
+            } else {
+                parent_base.clone()
+            }
             let crate_name: str = {
-                let b: [u8] = parent_base.clone()
+                let b: [u8] = true_base.clone()
                 let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
                 let ci: u64 = 0u64
                 while ci < b.len() {
@@ -4019,13 +4024,13 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
             }
             let is_platform: bool = instances[idx].module.str_prop("property_owner", "") == "Platform" && !instances[idx].module.bool_prop("soc_specific", false) && !instances[idx].module.bool_prop("device_specific", false) && !instances[idx].module.bool_prop("product_specific", false)
             let gens: Vec<(str, str)> = []
-            gens.push(("lib$parent_base".clone(), "cc_library".clone()))
-            gens.push(("${parent_base}_java_gen".clone(), "sysprop_java_gen".clone()))
-            gens.push(("$parent_base".clone(), "java_library".clone()))
+            gens.push(("lib$true_base".clone(), "cc_library".clone()))
+            gens.push(("${true_base}_java_gen".clone(), "sysprop_java_gen".clone()))
+            gens.push(("$true_base".clone(), "java_library".clone()))
             gens.push(("lib${crate_name}_rust".clone(), "rust_library".clone()))
             if is_platform {
-                gens.push(("${parent_base}_java_gen_public".clone(), "sysprop_java_gen".clone()))
-                gens.push(("${parent_base}_public".clone(), "java_library".clone()))
+                gens.push(("${true_base}_java_gen_public".clone(), "sysprop_java_gen".clone()))
+                gens.push(("${true_base}_public".clone(), "java_library".clone()))
             }
             for (gname, gkind) in gens.clone() {
                 let tkey9: str = "${instances[idx].module.dir}\u{1}$gname"
@@ -4037,7 +4042,7 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 let comp_module9: Module = sdk_companion_module(instances[idx].module, gname.clone(), "", false)
                 comp_module9.kind = gkind.clone()
                 if gkind == "java_library" {
-                    comp_module9.set_prop("srcs".clone(), .List([.Str(":${parent_base}_java_gen".clone())]))
+                    comp_module9.set_prop("srcs".clone(), .List([.Str(":${true_base}_java_gen".clone())]))
                 }
                 if gkind == "rust_library" {
                     comp_module9.set_prop("sysprop_srcs".clone(), prop_value(instances[idx].module.clone(), "srcs"))
