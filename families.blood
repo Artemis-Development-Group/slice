@@ -4822,6 +4822,12 @@ priv fn android_r_extract(gd: str, base: str) -> (str, str) {
 /// with `enabled` unset or true; bare `public` when no scope
 /// struct is present (Soong's legacy default set).
 priv fn sdk_enabled_scopes(m: Module) -> Vec<str> {
+    // Graph-synthesized stubs companion (`<base>.stubs[.exportable]<suffix>`):
+    // emit/outputs scoped to exactly that one scope.
+    let stub_scope: str = m.str_prop("_stub_scope", "")
+    if stub_scope.len() > 0 {
+        return [stub_scope]
+    }
     let out: Vec<str> = []
     for p in m.props.view_of() {
         let scope: str = if p.name == "module_lib" {

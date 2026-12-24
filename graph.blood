@@ -3566,6 +3566,13 @@ priv fn companion_module(parent_module: Module, comp_base: str, backend: str, ve
 /// - `hidl_interface`: `<name>-java` always, and `<name>-cpp` when
 ///   `gen_cpp` is not explicitly false, with `_companion_backend` =
 ///   java|cpp.
+/// - `java_sdk_library`: per-scope stubs library modules
+///   `<name>.stubs[<suffix>]` and exportable variants
+///   `<name>.stubs.exportable[<suffix>]` for suffixes "", ".system",
+///   ".test", ".module_lib", ".system_server" (Soong
+///   stubsLibraryModuleName), kind kept with `_stub_scope` (dash
+///   name) + `_stub_exportable` props; families scopes emission
+///   and outputs to that one scope.
 priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool>) -> Vec<Instance> {
     let out: Vec<Instance> = []
     let taken: Map<str, bool> = Map.new<str, bool>()
@@ -3671,6 +3678,28 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     base: comp_base4,
                     ns: instances[idx].ns.clone(),
                 })
+            }
+        } else if !already_companion && parent_kind == "java_sdk_library" && !instances[idx].module.has_prop("_stub_scope") {
+            let scope_defs: Vec<(str, str)> = [("public".clone(), "".clone()), ("system".clone(), ".system".clone()), ("test".clone(), ".test".clone()), ("module-lib".clone(), ".module_lib".clone()), ("system-server".clone(), ".system_server".clone())]
+            for (scope_name, suffix) in scope_defs.clone() {
+                for exportable in [false, true] {
+                    let mid: str = if exportable { ".stubs.exportable" } else { ".stubs" }
+                    let comp_base5: str = "$parent_base$mid$suffix"
+                    if taken.contains(comp_base5.clone()) {
+                        continue
+                    }
+                    taken.insert(comp_base5.clone(), true)
+                    known.insert(comp_base5.clone(), true)
+                    let comp_module5: Module = companion_module(instances[idx].module, comp_base5.clone(), "", "", false)
+                    comp_module5.set_prop("_stub_scope".clone(), .Str(scope_name.clone()))
+                    comp_module5.set_prop("_stub_exportable".clone(), .Bool(exportable))
+                    out.push(Instance {
+                        module: comp_module5,
+                        variant: instances[idx].variant.clone(),
+                        base: comp_base5,
+                        ns: instances[idx].ns.clone(),
+                    })
+                }
             }
         }
         idx += 1u64
