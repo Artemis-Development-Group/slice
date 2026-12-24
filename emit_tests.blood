@@ -1699,3 +1699,24 @@ test "java classpath uses graph-resolved same-package libfoo jar" {
         assert text.contains("A.java")
     }
 }
+
+test "large emit uses sequential render path and emits every module" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/in.txt", "x")?
+        // >=4096 instances takes the sequential render branch
+        // (shared cache + single writer); assert the last module
+        // still renders (no chunk-boundary drops).
+        let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 4200u64 {
+            lb.push_str("genrule {\n    name: \"seqmod$i\",\n    srcs: [\"in.txt\"],\n    out: [\"o$i.txt\"],\n    cmd: \"cp $(in) $(out)\",\n}\n")
+            i += 1
+        }
+        let text_bp: str = bytes_to_str(lb)
+        let text: str = et_emit_graph_text(text_bp, "/build-seq.ninja")?
+        assert text.contains("seqmod0/o0.txt")
+        assert text.contains("seqmod4199/o4199.txt")
+        assert text.contains("seqmod2100/o2100.txt")
+    }
+}
