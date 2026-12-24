@@ -12,14 +12,16 @@ The goal is feature parity with Soong while being faster and fitting in
 ## Status
 
 Slice is at **v0.1** and is developed against Blood **0.0.21**
-(`blood check` clean, **254+ `blood test` cases; 254 passing at
-round 8**, round-9 strict-mode work in progress). It generates
-a complete build graph for a full Android tree (15,643 `Android.bp`
-files, ~67k modules → ~70k instances, ~500k Ninja edges) in lenient
-mode at ~7.7 GiB peak RSS — well inside the 16 GiB goal — and the
+(`blood check` clean, **281 `blood test` cases passing**). It
+generates a complete build graph for a full Android tree (15,643
+`Android.bp` files, ~67k modules → ~123k instances incl. synthesized
+companions, ~1.02M Ninja edges in the latest lenient run) at
+~8 GiB peak RSS — well inside the 16 GiB goal — and writes the
 Soong-compat outputs (`build-<product>.ninja`, `soong/build.ninja`,
 `combined<suffix>.ninja`, `Android-<product>.mk`, `make_vars`,
-`module-info.json`) that `m`, Kati, and atest expect.
+`module-info.json`) that `m`, Kati, and atest expect. Strict
+(non-lenient) full-tree generation is being driven to completion
+blocker-by-blocker (39 fixes so far); lenient generation works today.
 
 Implemented: the Blueprint parser (vars, `select()`, additive
 expressions), defaults/conditionals/`soong_config` resolution,
@@ -40,9 +42,10 @@ Android arm64 `libz.so` against the NDK sysroot.
 
 Not yet complete — tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md):
 lenient full-tree generation works, while strict-mode (non-lenient)
-generation is progressing blocker-by-blocker (round 9; current
-frontier: `apex_test` resolution from a `cc_genrule`); dexpreopt,
-R8, and aapt2 splits/overlays exist only in minimal form (round 8);
+generation is progressing blocker-by-blocker (rounds 9–10, ~39
+fixes; target-directed strict generation passes for tested targets,
+emit-all still surfacing blockers); dexpreopt, R8, and aapt2
+splits/overlays exist only in minimal form (round 8);
 compile-at-scale and full compilation of a complete Android image
 are not yet done; plus assorted long-tail family details.
 The design is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).

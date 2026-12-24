@@ -7,23 +7,21 @@ v0.0.21; also builds on 0.0.19). It parses `Android.bp` (+ a native
 Ninja manifest. Goals: 100% Soong parity, faster than Soong,
 <16 GiB RAM.
 
-## Status (2026-12-23, round 9 strict-mode work in progress)
+## Status (2026-12-23, rounds 9–10 strict-mode work in progress)
 
-Round 9 landed a series of ~27 strict-mode blocker fixes
-(`869d24d..494723f`; HEAD moves fast — see `git log`, do not pin a
-hash here). Strict full-tree generation is still in progress,
-driven blocker-by-blocker; current known frontier: `apex_test`
-resolution from a `cc_genrule`, then unknown remaining blockers.
-Lenient full-tree generation already works (numbers below).
+Rounds 9–10 landed ~39 strict-mode blocker fixes (see `git log`;
+HEAD moves fast — do not pin a hash here). Strict full-tree
+generation is still in progress, driven blocker-by-blocker (probe
+loop below); latest frontier cleared: HIDL `<name>.xml` manifest
+companions. Lenient full-tree generation works (numbers below).
 
-- `blood check` passes; **254 tests pass** (native, at round 8;
-  round-9 work is probe-driven — re-run `blood test` when quiet).
+- `blood check` passes; **281 tests pass** (native).
 - Full-tree generation over artemisOS (15,643 `Android.bp`, 64
-  `Android.mk`, ~66,837 modules): 70,212 instances, 499,835 edges,
-  **7.7 GiB peak RSS** (lenient). An earlier uncontended run took
-  33.1s @ 216% CPU (381k edges, pre-round-7); do not trust timings
-  taken while a real Soong/siso build is running — the machine
-  swaps and freezes (see below).
+  `Android.mk`, ~66,837 modules): latest lenient run 122,995
+  instances (incl. synthesized companions), 1,019,284 edges,
+  ~8–9 GiB peak RSS. Earlier uncontended run: 33.1s @ 216% CPU
+  (381k edges, pre-round-7); do not trust timings taken while a
+  real Soong/siso build is running — the machine swaps/freezes.
 - End-to-end compiled: `examples/mini*` fixtures and real-tree leaf
   targets (`mkbootfs`, `fastboot`, `zlib_bench`, `mkbootimg`, arm64
   `libz.so` vs NDK sysroot). Full-image compilation is NOT yet done.
@@ -90,7 +88,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 | `mk.blood` | `Android.mk` evaluator (`define`/`eval`/`foreach`, restricted `$(shell)` emulator, `inherit-product`, `$(origin)`, `$(file)`) |
 | `emit.blood` | streaming Ninja writer, rules (incl. `slice_hidl`/`slice_cc_as`/`slice_strip`), DP glob matcher, escaping |
 | `families.blood` | per-family emitters (cc incl. stanzas/STL, java/android aapt2→javac→d8→signapk, apex, aidl/hidl, aconfig, rust, python, sh, prebuilt, genrule) + bridge outputs (`EmitCache` threaded through) |
-| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 17), parse cache |
+| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 18), parse cache |
 | `fsx.blood` | fault-converting fs wrappers |
 | `main.blood` logging | `-v` stage banners, `--log FILE` (buffered `Logger`; live tail is stderr/time.log) |
 | `docs/ARCHITECTURE.md` | design + incremental guarantees |
@@ -136,8 +134,8 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 Encounter-driven from here — run strict generation + real compiles,
 fix the top blocker, repeat:
 1. **Finish strict-mode (non-lenient) full-tree generation** —
-   in progress in round 9 (~27 blocker fixes landed; frontier:
-   `apex_test` resolution from a `cc_genrule`, then unknown). Keep
+   in progress in rounds 9–10 (~39 blocker fixes landed; latest
+   cleared: HIDL `<name>.xml` companions). Keep
    fix-one-blocker-at-a-time (probe loop below); config completeness,
    differing-duplicate errors, and Kati-only constructs surface here.
 2. Compile at scale with the real sysroot/tools (thousands of edges);
@@ -196,10 +194,33 @@ Conventions learned the hard way:
   `*.bp`: fragments like crosvm's cargo2android_arch.bp are not
   standalone and must be skipped).
 - Synthesized modules (never declared in-tree): versioned-AIDL
-  companions (round 8); `java_sdk_library` stub-scope companions,
-  `sdk_<kind>_current_<base>` snapshots, and `dump-oat-<image>`
-  phonies (round 9). Keep synthesized clones free of inherited dep
-  props that would create self-cycles.
+  companions incl. nextVersion (last frozen + 1, unless
+  `unstable:true`) and `-source` forms (rounds 8–10);
+  `java_sdk_library` stub-scope companions (`.stubs[.exportable]<suffix>`,
+  `.from-text/.from-source`, `.impl`), `sdk_<kind>_current_<base>`
+  and demand-driven `sdk_<kind>_<level>_android[...]` snapshots,
+  `dump-oat-<image>` phonies, HIDL `-V<ver>-<backend>` /
+  `-java-constants` (when `gen_java_constants`) / `<name>.xml`
+  companions, apex-variant `<module>.<apex>` clones, rust
+  `prebuilt_<name>` toolchain companions, `sysprop_library`
+  backend modules (cc `lib<Base>`, java-gen/java, rust; parent
+  renamed `<Base>_sysprop_library`), and `combined_apis`
+  generated modules (merged-txt formula + fixed-name stubs/impl).
+  Keep synthesized clones free of inherited dep props (incl.
+  nested struct fields and scalar `:mod` refs like jarjar_rules)
+  that would create self-cycles.
+- Dep resolution fallbacks (rounds 9–10): arch-less referrers try
+  primary-device + image variants; non-device referrers fall back
+  to primary device (all arches, then images); host-secondary /
+  cross-host referrers with a known-but-variantless target are
+  skipped silently (Soong lazy variants). `apex`/`apex_test` take
+  the arch-less common variant (Soong `android_common`);
+  `prebuilt_apex` stays per-arch. `recovery:true` and
+  device-tests-only modules get no host variant. Fullname
+  `//dir:name` refs search every ancestor dir of the module.
+- Emitter must use graph-resolved deps (`find_inst_dep` over
+  `g.deps[depender]`), not bare-name re-resolution — the round-10
+  Java classpath bug came from re-resolving by name globally.
 - Identical duplicate module definitions dedupe even in strict mode;
   differing duplicates still error. `--lenient` additionally
   downgrades unknown deps / unsupported `.mk` / per-file `.bp`
