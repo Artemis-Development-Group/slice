@@ -3579,6 +3579,7 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
     let ti: u64 = 0u64
     while ti < instances.len() {
         taken.insert(instances[ti].base.clone(), true)
+        taken.insert("${instances[ti].module.dir}\u{1}${instances[ti].base}", true)
         ti += 1u64
     }
     let n: u64 = instances.len()
@@ -3685,10 +3686,15 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 for exportable in [false, true] {
                     let mid: str = if exportable { ".stubs.exportable" } else { ".stubs" }
                     let comp_base5: str = "$parent_base$mid$suffix"
-                    if taken.contains(comp_base5.clone()) {
+                    // Dir-scoped collision key: source and prebuilt
+                    // copies of the same sdk_library (e.g. art.module
+                    // in art/ vs prebuilts/module_sdk) each get their
+                    // own stubs companions for same-package resolution.
+                    let tkey5: str = "${instances[idx].module.dir}\u{1}$comp_base5"
+                    if taken.contains(tkey5.clone()) {
                         continue
                     }
-                    taken.insert(comp_base5.clone(), true)
+                    taken.insert(tkey5, true)
                     known.insert(comp_base5.clone(), true)
                     let comp_module5: Module = companion_module(instances[idx].module, comp_base5.clone(), "", "", false)
                     comp_module5.set_prop("_stub_scope".clone(), .Str(scope_name.clone()))
