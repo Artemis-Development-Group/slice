@@ -4559,6 +4559,28 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         }
         oi += 1
     }
+    // Defaults-kind modules referenced as deps (e.g.
+    // car.audio.configuration.xsd.default in shared_libs) produce
+    // no instances above but Soong resolves deps on them (their
+    // merged props contribute generated sources/headers). Append
+    // phony clones for referenced defaults modules so deps land.
+    {
+        let referenced: Map<str, bool> = Map.new<str, bool>()
+        for rm in raw.clone() {
+            for dn in dep_names(rm, known.clone()) {
+                referenced.insert(dn.clone(), true)
+            }
+        }
+        let extra_defaults: Vec<Module> = []
+        for dm in raw.clone() {
+            if is_defaults_kind(dm.kind.clone()) && dm.name.len() > 0u64 && referenced.lookup(dm.name.clone()) is .Some(_) {
+                extra_defaults.push(Module { kind: "phony".clone(), name: dm.name.clone(), dir: dm.dir.clone(), props: [], from_mk: dm.from_mk })
+            }
+        }
+        for em in move extra_defaults {
+            raw.push(em)
+        }
+    }
     let defaults_cache: Map<u64, DefaultTemplate> = Map.new<u64, DefaultTemplate>()
     let all_variants: Vec<Variant> = c.variants()
     let hostv: Variant = Variant { os: c.host_os.clone(), arch: c.host_arch.clone() }
