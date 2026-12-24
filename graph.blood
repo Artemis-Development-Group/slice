@@ -4618,14 +4618,17 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     // merged props contribute generated sources/headers). Append
     // phony clones for referenced defaults modules so deps land.
     {
+        // Single pass over raw (borrowed known map — cloning it per
+        // module is O(n^2) on full trees): collect referenced names,
+        // then append phony clones for referenced defaults modules.
         let referenced: Map<str, bool> = Map.new<str, bool>()
-        for rm in raw.clone() {
-            for dn in dep_names(rm, known.clone()) {
+        for rm in raw.view_of() {
+            for dn in dep_names(rm.clone(), known) {
                 referenced.insert(dn.clone(), true)
             }
         }
         let extra_defaults: Vec<Module> = []
-        for dm in raw.clone() {
+        for dm in raw.view_of() {
             if is_defaults_kind(dm.kind.clone()) && dm.name.len() > 0u64 && referenced.lookup(dm.name.clone()) is .Some(_) {
                 extra_defaults.push(Module { kind: "phony".clone(), name: dm.name.clone(), dir: dm.dir.clone(), props: [], from_mk: dm.from_mk })
             }
