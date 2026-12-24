@@ -1177,6 +1177,85 @@ pub fn Config.apply_board_config_text(mut c: Config, text: str) {
     }
 }
 
+/// First quoted string at or after byte offset `from` in a
+/// textproto file, or "" when there is none.
+priv fn textproto_quoted_from(text: str, from: u64) -> str {
+    let d: [u8] = text
+    let n: u64 = d.len()
+    let i: u64 = from
+    while i < n && d[i] != '"' {
+        i += 1
+    }
+    if i >= n {
+        return ""
+    }
+    let j: u64 = i + 1u64
+    while j < n && d[j] != '"' {
+        if d[j] == '\\' && j + 1u64 < n {
+            j += 1
+        }
+        j += 1
+    }
+    if j > n {
+        return ""
+    }
+    text[i + 1u64..j].clone()
+}
+
+/// Seeds one release-flag default from a
+/// `build/release/flag_declarations/*.textproto` file (Soong loads
+/// these as build-flag defaults; `soong.variables` BuildFlags win
+/// over declarations, so existing values are never overwritten).
+/// Without this, `release_flag(...)` selects on tree-declared flags
+/// see an undefined flag and fail strict generation.
+pub fn Config.apply_release_flag_declaration(mut c: Config, text: str) {
+    let name: str = match find_str_from(text, "name:", 0u64) {
+        .Some(at) => textproto_quoted_from(text, at),
+        .None => "",
+    }
+    if name.len() == 0 {
+        return
+    }
+    if c.build_flags.contains(name.clone()) {
+        return
+    }
+    let ftype: str = ""
+    let fval: str = ""
+    match find_str_from(text, "bool_value:", 0u64) {
+        .Some(at) => {
+            ftype = "bool"
+            let rest: str = text[at + 11u64..].trim()
+            fval = if rest.starts_with("true") { "true" } else { "false" }
+        },
+        .None => match find_str_from(text, "string_value:", 0u64) {
+            .Some(at2) => {
+                ftype = "string"
+                fval = textproto_quoted_from(text, at2)
+            },
+            .None => match find_str_from(text, "int_value:", 0u64) {
+                .Some(at3) => {
+                    ftype = "int"
+                    let d: [u8] = text
+                    let mut_i: u64 = at3 + 10u64
+                    while mut_i < d.len() && d[mut_i] == ' ' {
+                        mut_i += 1
+                    }
+                    let start: u64 = mut_i
+                    while mut_i < d.len() && ((d[mut_i] >= '0' && d[mut_i] <= '9') || d[mut_i] == '-') {
+                        mut_i += 1
+                    }
+                    fval = text[start..mut_i].clone()
+                },
+                .None => (),
+            },
+        },
+    }
+    if ftype.len() > 0 {
+        c.build_flag_types.insert(name.clone(), ftype)
+        c.build_flags.insert(name, fval)
+    }
+}
+
 priv fn product_var_str(c: Config, name: str) -> Option<str> {
     for p in c.product_variables {
         if p.name == name {

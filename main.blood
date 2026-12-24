@@ -260,6 +260,7 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std
     apply_opts(mut c, opts)
     apply_env(mut c)?
     apply_board_config(mut c, opts.board_config.clone())?
+    apply_release_flag_defaults(mut c)
     absolutize_out(mut c)
     let lg: Logger = Logger.open(c.log_path, c.verbose)?
     let res: Result<u8, Fault> = try {
@@ -683,6 +684,41 @@ priv fn apply_board_config(mut c: Config, board_path: str) needs { std.sys.Fs, s
                     .Err(_) => continue,
                 }
             }
+        }
+    }
+}
+
+/// Seeds release-flag defaults from
+/// `<top>/build/release/flag_declarations/*.textproto` (453 files
+/// on a full tree; absent directory is a no-op for small trees and
+/// unit tests). `soong.variables` BuildFlags already applied win.
+priv fn apply_release_flag_defaults(mut c: Config) needs { std.sys.Fs } {
+    let dir: str = join_fs(c.top, "build/release/flag_declarations")
+    if !exists_f(dir.clone()) {
+        return
+    }
+    let names: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = try {
+        list_f(dir.clone())?
+    } catch {
+        Fault { .. } => return,
+    }
+    for e in entries {
+        if e.name.ends_with(".textproto") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for n in names {
+        let path: str = "$dir/$n"
+        let read_res: Result<str, Fault> = try {
+            .Ok(read_text_f(path)?)
+        } catch {
+            Fault { msg } => .Err(Fault { msg: msg.clone() }),
+        }
+        match read_res {
+            .Ok(text) => c.apply_release_flag_declaration(text),
+            .Err(_) => (),
         }
     }
 }
