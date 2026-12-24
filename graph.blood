@@ -459,7 +459,12 @@ priv fn target_key_matches(name: str, v: Variant, c: Config, host_branch: bool) 
         if name == "host" || (name.len() == 5u64 + v.os.len() && name.starts_with("host_") && name.ends_with(v.os)) {
             return true
         }
-        if v.os == "linux" && (name == "linux" || name == "linux_glibc" || name == "linux_musl" || name == "glibc" || name == "musl") {
+        if v.os == "linux" && (name == "linux" || name == "linux_glibc" || name == "glibc") {
+            // NB: `musl`/`linux_musl` deliberately excluded: Slice's
+            // linux host variant is glibc; Soong's musl host variant
+            // does not exist here, so musl stanzas (e.g. libjemalloc5
+            // target.musl system_shared_libs: [libc_musl]) must not
+            // leak onto glibc instances.
             return true
         }
         if v.os == "darwin" || v.os == "macos" {
