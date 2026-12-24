@@ -4078,6 +4078,23 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     }
                 }
             }
+            // HAL manifest fragment module `<name>.xml` (referenced
+            // via vintf_fragments), generated per hidl_interface.
+            {
+                let comp_base4x: str = "$parent_base.xml"
+                let tkey4x: str = "${instances[idx].module.dir}\u{1}$comp_base4x"
+                if !taken.contains(tkey4x.clone()) {
+                    taken.insert(tkey4x, true)
+                    known.insert(comp_base4x.clone(), true)
+                    let comp_module4x: Module = companion_module(instances[idx].module, comp_base4x.clone(), "xml".clone(), "", false)
+                    out.push(Instance {
+                        module: comp_module4x,
+                        variant: instances[idx].variant.clone(),
+                        base: comp_base4x,
+                        ns: instances[idx].ns.clone(),
+                    })
+                }
+            }
             if instances[idx].module.bool_prop("gen_java_constants", false) {
                 let comp_base4p: str = "$parent_base-java-constants"
                 let tkey4p: str = "${instances[idx].module.dir}\u{1}$comp_base4p"
