@@ -898,16 +898,94 @@ priv fn canonical_or_self(p: str) -> str needs { std.sys.Fs } {
     }
 }
 
+/// File names in a top-level `build = [ "X.bp", ... ]` list in an
+/// Android.bp: Blueprint parses those sibling files as part of the
+/// same package (e.g. libcore/NativeCode.bp defines libopenjdk).
+/// Simple lexical scan: `build` keyword, `=`, `[`, quoted `.bp`
+/// names (same directory only) up to the closing `]`.
+priv fn build_list_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let d: [u8] = text
+    let n: u64 = d.len()
+    let mut_i: u64 = 0
+    while mut_i < n {
+        match find_str_from(text, "build", mut_i) {
+            .Some(at) => {
+                let j: u64 = at + 5u64
+                // must be a standalone word, then =, then [
+                if j < n && ((d[j] >= 'A' && d[j] <= 'Z') || (d[j] >= 'a' && d[j] <= 'z') || (d[j] >= '0' && d[j] <= '9') || d[j] == '_') {
+                    mut_i = at + 5u64
+                    continue
+                }
+                while j < n && (d[j] == ' ' || d[j] == '\t') {
+                    j += 1
+                }
+                if j >= n || d[j] != '=' {
+                    mut_i = at + 5u64
+                    continue
+                }
+                j += 1u64
+                while j < n && (d[j] == ' ' || d[j] == '\t' || d[j] == '\n') {
+                    j += 1
+                }
+                if j >= n || d[j] != '[' {
+                    mut_i = at + 5u64
+                    continue
+                }
+                j += 1u64
+                while j < n && d[j] != ']' {
+                    if d[j] == '"' {
+                        let s0: u64 = j + 1u64
+                        let j2: u64 = s0
+                        while j2 < n && d[j2] != '"' {
+                            if d[j2] == '\\' && j2 + 1u64 < n {
+                                j2 += 1
+                            }
+                            j2 += 1
+                        }
+                        let cand: str = text[s0..j2].clone()
+                        if cand.ends_with(".bp") && !cand.contains("/") && !out.contains(cand.clone()) {
+                            out.push(cand)
+                        }
+                        j = j2
+                    }
+                    j += 1u64
+                }
+                return out
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
 priv fn process_walk_file(move p: str, name: str, mut bp: Vec<FileHash>, mut mk: Vec<FileHash>, mut files: Vec<str>) needs { std.sys.Fs } fails { Fault } {
     files.push(p.clone())
-    // Blueprint loads every *.bp file in a directory, not just
-    // Android.bp (e.g. libcore/NativeCode.bp, JavaLibrary.bp
-    // define real modules Soong sees).
-    if name.ends_with(".bp") {
+    if name == "Android.bp" {
         let data: Vec<u8> = read_bytes_f(p)?
         let h: u64 = hash_bytes(data.view_of())
         let sz: u64 = data.len()
-        bp.push(FileHash { path: p, hash: h, size: sz })
+        bp.push(FileHash { path: p.clone(), hash: h, size: sz })
+        // `build = [ "Extra.bp", ... ]` sibling files are part of
+        // this package in Blueprint; add them to the parse set
+        // (and thus the fingerprint) when present.
+        let text: str = std.text.from_utf8_lossy(data.view_of())
+        let dirp: str = dir_part(p.clone())
+        for extra in build_list_names(text) {
+            let xpath: str = if dirp.len() > 0 {
+                "$dirp/$extra"
+            } else {
+                extra.clone()
+            }
+            let xdata: Vec<u8> = try {
+                read_bytes_f(xpath.clone())?
+            } catch {
+                Fault { .. } => continue,
+            }
+            let xh: u64 = hash_bytes(xdata.view_of())
+            let xsz: u64 = xdata.len()
+            bp.push(FileHash { path: xpath, hash: xh, size: xsz })
+        }
     } else if name == "Android.mk" {
         let data2: Vec<u8> = read_bytes_f(p)?
         let h2: u64 = hash_bytes(data2.view_of())
