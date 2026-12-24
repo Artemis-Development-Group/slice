@@ -531,7 +531,7 @@ priv fn find_axis_pairs(from: Variant) -> Vec<(str, bool)> {
         axes.push(("".clone(), false))
     }
     // Canonical singleton sanitizers (graph `sanitize_keys` order).
-    for key in ["address", "hwaddress", "thread", "cfi", "fuzzer"] {
+    for key in ["address", "hwaddress", "thread", "cfi", "fuzzer", "memtag_heap", "memtag_heap_async", "memtag_heap_sync", "memtag_stack"] {
         if key != from.sanitize {
             axes.push((key.clone(), from.lto))
             if from.lto {

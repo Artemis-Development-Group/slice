@@ -2360,7 +2360,7 @@ priv fn can_use_sdk(v: Variant) -> bool {
 /// Canonical sanitizer keys, in the order they are `+`-joined into
 /// `Variant.sanitize`.
 priv fn sanitize_keys() -> Vec<str> {
-    ["address".clone(), "hwaddress".clone(), "thread".clone(), "cfi".clone(), "fuzzer".clone()]
+    ["address".clone(), "hwaddress".clone(), "thread".clone(), "cfi".clone(), "fuzzer".clone(), "memtag_heap".clone(), "memtag_heap_async".clone(), "memtag_heap_sync".clone(), "memtag_stack".clone()]
 }
 
 /// True when a `sanitize` struct value enables its key.
