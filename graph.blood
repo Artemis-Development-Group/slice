@@ -2937,7 +2937,30 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
         // a known module (generated HAL manifest modules do);
         // the nested walk below handles them known-only.
         if is_dep_prop(p.name) && p.name != "vintf_fragments" {
+            let before: u64 = out.len()
             collect_dep_strings(p.value.clone(), mut out)
+            // Drop bare tokens that are unexpanded bp variable
+            // references leaking through the forgiving parser
+            // (e.g. `libs: non_updatable_api_deps_on_modules` where
+            // the var lives in an ancestor scope): unknown to the
+            // module set, underscore-only identifiers are vars, not
+            // module refs. Colon refs and known names are kept.
+            let merged: Vec<str> = []
+            let hi: u64 = 0u64
+            while hi < before {
+                merged.push(out[hi].clone())
+                hi += 1
+            }
+            let ki: u64 = before
+            while ki < out.len() {
+                let cand: str = out[ki].clone()
+                let is_var_leak: bool = !cand.contains(":") && !cand.contains("//") && !cand.contains(".") && !cand.contains("-") && known.lookup(cand.clone()) is .None && cand.contains("_")
+                if !is_var_leak {
+                    merged.push(cand)
+                }
+                ki += 1
+            }
+            out = merged
         }
     }
     for p in m.props {
@@ -2983,6 +3006,7 @@ priv fn push_dep(mut out: Vec<str>, raw: str) {
     if raw.contains("/") && !raw.contains(":") {
         return
     }
+    // (Variable-reference leakage is filtered in dep_names.)
     let start: u64 = if raw.starts_with(":") { 1u64 } else { 0u64 }
     let end: u64 = raw.len()
     let i: u64 = start
