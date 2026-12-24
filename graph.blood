@@ -3907,7 +3907,35 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     ns: instances[idx].ns.clone(),
                 })
             }
-            for ver in aidl_versions_of(instances[idx].module) {
+            // Frozen versions plus the next (unfrozen) version:
+            // Soong generates backend libs for nextVersion too
+            // (last frozen + 1), unless `unstable: true`
+            // (aidl_interface.go nextVersion/addLibrary loop).
+            let eff_versions: Vec<str> = aidl_versions_of(instances[idx].module)
+            if !instances[idx].module.bool_prop("unstable", false) && eff_versions.len() > 0u64 {
+                let lastv: str = eff_versions[eff_versions.len() - 1u64].clone()
+                let lb: [u8] = lastv.clone()
+                let mut_ok: bool = lb.len() > 0u64
+                let nval: i64 = 0i64
+                let ni: u64 = 0u64
+                while ni < lb.len() {
+                    if lb[ni] < '0' || lb[ni] > '9' {
+                        mut_ok = false
+                    } else {
+                        nval = nval * 10i64 + (lb[ni] - '0').to_i64()
+                    }
+                    ni += 1
+                }
+                if mut_ok {
+                    let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+                    nb.push_i64(nval + 1i64)
+                    let nextv: str = bytes_to_str(nb)
+                    if !eff_versions.contains(nextv.clone()) {
+                        eff_versions.push(nextv)
+                    }
+                }
+            }
+            for ver in eff_versions {
                 let bare_base: str = "$parent_base-V$ver"
                 if !taken.contains(bare_base.clone()) {
                     taken.insert(bare_base.clone(), true)
