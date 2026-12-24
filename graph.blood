@@ -2577,26 +2577,28 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
     // and drops. Detect any arch sub-struct enabling itself.
     let arch_enabled_somewhere: bool = {
         let mut_found: bool = false
-        match prop_value(m.clone(), "arch") {
-            .Struct(afields) => {
-                for af in afields {
-                    if af.value is .Struct(subs) {
-                        for sf in subs {
-                            if sf.name == "enabled" {
-                                match sf.value.clone() {
-                                    .Bool(b) => {
-                                        if b {
-                                            mut_found = true
-                                        }
-                                    },
-                                    _ => (),
+        for cond_key in ["arch".clone(), "target".clone()] {
+            match prop_value(m.clone(), cond_key.clone()) {
+                .Struct(afields) => {
+                    for af in afields {
+                        if af.value is .Struct(subs) {
+                            for sf in subs {
+                                if sf.name == "enabled" {
+                                    match sf.value.clone() {
+                                        .Bool(b) => {
+                                            if b {
+                                                mut_found = true
+                                            }
+                                        },
+                                        _ => (),
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            },
-            _ => (),
+                },
+                _ => (),
+            }
         }
         mut_found
     }
