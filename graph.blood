@@ -2520,7 +2520,13 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
         out.push(hostv.clone())
         return out
     }
-    if !is_cc && !etf_kind.starts_with("rust_") && etf_kind != "apex" && etf_kind != "apex_test" && etf_kind != "apex_vndk" && etf_kind != "prebuilt_apex" {
+    // `apex`/`apex_test` take the arch-less common variant like
+    // Soong (single android_common variant; arch multiplication
+    // happens inside apex packaging over deps). Per-arch apex
+    // instances made cross-arch depender variants fail to resolve
+    // (cc_genrule arm64 variant -> apex_test only built for the
+    // configured arches). prebuilt_apex stays per-arch (arch srcs).
+    if !is_cc && !etf_kind.starts_with("rust_") && etf_kind != "apex_vndk" && etf_kind != "prebuilt_apex" {
         out.push(Variant { os: "", arch: "" })
         return out
     }

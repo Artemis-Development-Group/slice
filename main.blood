@@ -959,6 +959,52 @@ priv fn build_list_names(text: str) -> Vec<str> {
     out
 }
 
+/// Minimal `*`/`?` glob match of `pat` against the basename of
+/// `path` (for `build = [...]` glob entries).
+priv fn glob_match_simple(pat: str, path: str) -> bool {
+    let base: str = match find_str(path, "/") {
+        .Some(_) => {
+            let d: [u8] = path
+            let li: u64 = 0u64
+            let i: u64 = 0u64
+            while i < d.len() {
+                if d[i] == '/' {
+                    li = i + 1u64
+                }
+                i += 1
+            }
+            path[li..path.len()].clone()
+        },
+        .None => path.clone(),
+    }
+    let p: [u8] = pat
+    let s: [u8] = base
+    let pi: u64 = 0u64
+    let si: u64 = 0u64
+    let star: i64 = -1i64
+    let mark: u64 = 0u64
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1
+            si += 1
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi.to_i64()
+            mark = si
+            pi += 1
+        } else if star >= 0i64 {
+            pi = star.to_u64() + 1u64
+            mark += 1u64
+            si = mark
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1
+    }
+    pi == p.len()
+}
+
 priv fn process_walk_file(move p: str, name: str, mut bp: Vec<FileHash>, mut mk: Vec<FileHash>, mut files: Vec<str>) needs { std.sys.Fs } fails { Fault } {
     files.push(p.clone())
     if name == "Android.bp" {
@@ -984,7 +1030,7 @@ priv fn process_walk_file(move p: str, name: str, mut bp: Vec<FileHash>, mut mk:
             }
             let xh: u64 = hash_bytes(xdata.view_of())
             let xsz: u64 = xdata.len()
-            bp.push(FileHash { path: xpath, hash: xh, size: xsz })
+            bp.push(FileHash { path: xpath.clone(), hash: xh, size: xsz })
         }
     } else if name == "Android.mk" {
         let data2: Vec<u8> = read_bytes_f(p)?
@@ -1089,6 +1135,49 @@ priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.s
         }
         for f in move cfiles {
             files.push(f)
+        }
+    }
+    // Transitive build-list expansion: files pulled in via
+    // `build = [...]` can declare their own build lists (libcore:
+    // Android.bp -> JavaLibrary.bp -> openjdk_java_files.bp).
+    // Scan loaded bp files to a fixpoint, adding missing siblings
+    // (glob entries matched against the walked file list).
+    let scanned: u64 = 0u64
+    while scanned < bp.len() {
+        let cur_path: str = bp[scanned].path.clone()
+        scanned += 1
+        let cur_text: str = try {
+            read_text_f(cur_path.clone())?
+        } catch {
+            Fault { .. } => continue,
+        }
+        let cur_dir: str = dir_part(cur_path.clone())
+        for extra in build_list_names(cur_text) {
+            let candidates: Vec<str> = []
+            if extra.contains("*") {
+                for cand in files.view_of() {
+                    if dir_part(cand.clone()) == cur_dir && glob_match_simple(extra.clone(), cand.clone()) {
+                        candidates.push(cand.clone())
+                    }
+                }
+            } else {
+                candidates.push(if cur_dir.len() > 0 { "$cur_dir/$extra" } else { extra.clone() })
+            }
+            for xpath in candidates {
+                let key: str = canonical_or_self(xpath.clone())
+                if seen_bp.contains(key.clone()) {
+                    continue
+                }
+                let xdata: Vec<u8> = try {
+                    read_bytes_f(xpath.clone())?
+                } catch {
+                    Fault { .. } => continue,
+                }
+                seen_bp.insert(key, true)
+                let xh: u64 = hash_bytes(xdata.view_of())
+                let xsz: u64 = xdata.len()
+                bp.push(FileHash { path: xpath.clone(), hash: xh, size: xsz })
+            }
         }
     }
     sort_file_hashes(mut bp)
