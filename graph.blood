@@ -3878,6 +3878,30 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
         let parent_base: str = instances[idx].base.clone()
         let parent_kind: str = instances[idx].module.kind.clone()
         let already_companion: bool = instances[idx].module.has_prop("_companion_backend") || instances[idx].module.has_prop("_companion_version")
+        // Symlink aliases: `symlinks: ["x"]` registers x as a
+        // dependent-resolvable alias of this module (cc_binary
+        // cvd_internal_host_bugreport -> cvd_host_bugreport).
+        if !already_companion {
+            for sym in instances[idx].module.list_prop("symlinks") {
+                let sym_name: str = sym.trim()
+                if sym_name.len() == 0u64 {
+                    continue
+                }
+                let tkey_sym: str = "${instances[idx].module.dir}\u{1}$sym_name"
+                if taken.contains(tkey_sym.clone()) {
+                    continue
+                }
+                taken.insert(tkey_sym, true)
+                known.insert(sym_name.clone(), true)
+                let sym_module: Module = sdk_companion_module(instances[idx].module, sym_name.clone(), "", false)
+                out.push(Instance {
+                    module: sym_module,
+                    variant: instances[idx].variant.clone(),
+                    base: sym_name,
+                    ns: instances[idx].ns.clone(),
+                })
+            }
+        }
         if !already_companion && parent_kind == "aidl_interface" {
             let backends: Vec<str> = aidl_enabled_backends(instances[idx].module)
             for backend in backends.clone() {
