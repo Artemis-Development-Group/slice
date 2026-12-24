@@ -3921,7 +3921,12 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
             // (last frozen + 1), unless `unstable: true`
             // (aidl_interface.go nextVersion/addLibrary loop).
             let eff_versions: Vec<str> = aidl_versions_of(instances[idx].module)
-            if !instances[idx].module.bool_prop("unstable", false) && eff_versions.len() > 0u64 {
+            if !instances[idx].module.bool_prop("unstable", false) && eff_versions.len() == 0u64 {
+                // No frozen versions: nextVersion() is "1", and
+                // Soong still generates `-V1-<backend>` libs
+                // (device.google.atv.mdns_offload_manager-aidl-V1-java).
+                eff_versions.push("1".clone())
+            } else if !instances[idx].module.bool_prop("unstable", false) && eff_versions.len() > 0u64 {
                 let lastv: str = eff_versions[eff_versions.len() - 1u64].clone()
                 let lb: [u8] = lastv.clone()
                 let mut_ok: bool = lb.len() > 0u64
