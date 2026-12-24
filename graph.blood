@@ -2558,7 +2558,36 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
     // instances made cross-arch depender variants fail to resolve
     // (cc_genrule arm64 variant -> apex_test only built for the
     // configured arches). prebuilt_apex stays per-arch (arch srcs).
-    if !is_cc && !etf_kind.starts_with("rust_") && etf_kind != "apex_vndk" && etf_kind != "prebuilt_apex" {
+    // Arch-enabled stanzas on non-cc kinds (avb_add_hash_footer:
+    // `enabled: false` + `arch: {arm64: {enabled: true}}`) need
+    // per-arch variants or the arch-less instance stays disabled
+    // and drops. Detect any arch sub-struct enabling itself.
+    let arch_enabled_somewhere: bool = {
+        let mut_found: bool = false
+        match prop_value(m.clone(), "arch") {
+            .Struct(afields) => {
+                for af in afields {
+                    if af.value is .Struct(subs) {
+                        for sf in subs {
+                            if sf.name == "enabled" {
+                                match sf.value.clone() {
+                                    .Bool(b) => {
+                                        if b {
+                                            mut_found = true
+                                        }
+                                    },
+                                    _ => (),
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+        mut_found
+    }
+    if !is_cc && !arch_enabled_somewhere && !etf_kind.starts_with("rust_") && etf_kind != "apex_vndk" && etf_kind != "prebuilt_apex" {
         out.push(Variant { os: "", arch: "" })
         return out
     }
