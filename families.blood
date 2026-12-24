@@ -614,7 +614,19 @@ pub fn find_inst(g: Graph, from: Variant, name: str, c: Config) -> Option<u64> {
     // earliest candidate, matching the previous first-wins order
     // within a tier. The any-variant fallback (base rank 8) is
     // preserved for candidates no base try matches.
-    find_best_among(g, from, candidates, c)
+    match find_best_among(g, from, candidates, c) {
+        .Some(hit) => .Some(hit),
+        .None => {
+            // Rust no_std variant dep (`libuuid_nostd`): resolve to
+            // the base library (Slice has no stdlinkage axis; mirrors
+            // graph resolve_dep's suffix-strip fallback).
+            if name.ends_with("_nostd") && name.len() > 6u64 {
+                find_inst(g, from, name[0..name.len() - 6u64].clone(), c)
+            } else {
+                .None
+            }
+        },
+    }
 }
 
 /// `find_inst` restricted to the graph's RESOLVED dependencies of
@@ -653,9 +665,14 @@ pub fn find_inst_dep(g: Graph, depender_idx: u64, name: str, c: Config) -> Optio
         bare = before_colon(bare.clone())
     }
     if depender_idx < g.deps.len() && bare.len() > 0u64 {
+        let bare_nostd: str = if bare.ends_with("_nostd") && bare.len() > 6u64 {
+            bare[0..bare.len() - 6u64].clone()
+        } else {
+            bare.clone()
+        }
         let cands: Vec<u64> = []
         for d in g.deps[depender_idx].clone() {
-            if d < g.instances.len() && g.instances[d].base == bare {
+            if d < g.instances.len() && (g.instances[d].base == bare || g.instances[d].base == bare_nostd) {
                 cands.push(d)
             }
         }

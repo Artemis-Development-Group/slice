@@ -5180,6 +5180,22 @@ priv fn primary_device_variant(c: Config) -> Variant {
 }
 
 priv fn resolve_dep(by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_key_dir: Map<str, u64>, by_fullname: Map<str, u64>, from: Variant, from_dir: str, search_ns: Vec<str>, name: str, hostv: Variant, devv: Variant) -> Option<u64> {
+    match resolve_dep_exact(by_key, by_key_ns, by_key_dir, by_fullname, from, from_dir, search_ns.clone(), name.clone(), hostv, devv) {
+        .Some(hit) => return .Some(hit),
+        .None => (),
+    }
+    // Rust no_std variant deps (`libuuid_nostd`): Soong resolves
+    // the no_std variant of the base library, falling back to
+    // stripping `_nostd` (rust.go addNoStdDep/addVariantDep).
+    // Slice has no stdlinkage axis, so resolve to the base module.
+    if name.ends_with("_nostd") && name.len() > 6u64 {
+        let stripped: str = name[0..name.len() - 6u64].clone()
+        return resolve_dep_exact(by_key, by_key_ns, by_key_dir, by_fullname, from, from_dir, search_ns, stripped, hostv, devv)
+    }
+    .None
+}
+
+priv fn resolve_dep_exact(by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_key_dir: Map<str, u64>, by_fullname: Map<str, u64>, from: Variant, from_dir: str, search_ns: Vec<str>, name: str, hostv: Variant, devv: Variant) -> Option<u64> {
     if name.starts_with("//") {
         return lookup_priority(by_fullname, "", from, name, hostv, devv)
     }
