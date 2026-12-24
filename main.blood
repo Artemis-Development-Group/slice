@@ -406,7 +406,7 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
         lg.flush_quiet()
         fail Fault { msg: "$first (install kati, or use --kati on, for full Android.mk support)" }
     }
-    write_soong_wrappers(c)?
+    write_soong_wrappers(c, kati_suffix(c))?
     write_text_atomic_f(fp_path, fp)?
 
     if stat.dup_skipped > 0u64 {
@@ -815,8 +815,11 @@ priv fn compat_ninja_name(c: Config) -> str {
 /// Kati's own output. Ninja resolves `subninja` paths against the
 /// invocation cwd/builddir, so paths are spelled top-relative
 /// (or absolute when the out dir is) — invoke from the top.
-priv fn write_soong_wrappers(c: Config) -> () needs { std.sys.Fs } fails { Fault } {
-    let suffix: str = if c.product.len() > 0 { "-${c.product}" } else { "" }
+priv fn write_soong_wrappers(c: Config, kati_suf: str) -> () needs { std.sys.Fs } fails { Fault } {
+    // Kati's own suffix (`-unknown` with no product, matching
+    // run_kati's --ninja_suffix), not the combined-name suffix.
+    // Passed in because kati_suffix reads the environment.
+    let suffix: str = kati_suf.clone()
     let combined_path: str = join_fs(c.out_dir, combined_ninja_name(c))
     let compat_path: str = join_fs(c.out_dir, compat_ninja_name(c))
     let kati_path: str = join_fs(c.out_dir, "build${suffix}.ninja")
@@ -1321,39 +1324,40 @@ test "soong wrappers written and pre-existing kati file preserved" {
     provide { std.sys.MemFs } {
     let c: Config = Config.defaults(".", "linux", "x86_64")
     c.out_dir = "out"
-    // No product: kati output is `build.ninja`, compat wrapper is
+    // No product: kati output is `build-unknown.ninja` (the
+    // kati_suffix with the `unknown` product), compat wrapper is
     // `build-default.ninja`, combined is `combined.ninja`. The
     // original kati file must be subninja-ed in place (no snapshot
     // copy, no stripping) and left byte-identical.
     let setup_ok: bool = try {
         std.sys.Fs.make_dir_all("out")?
-        std.sys.write_text("out/build.ninja", "build kati.txt: gen\n")?
+        std.sys.write_text("out/build-unknown.ninja", "build kati.txt: gen\n")?
         true
     } catch {
         std.sys.IoError { .. } => false,
     }
     assert setup_ok
-    write_soong_wrappers(c)?
+    write_soong_wrappers(c, "-unknown")?
     let combined: str = read_text_f("out/combined.ninja")?
     assert combined.contains("builddir = out")
     assert combined.contains("pool local_pool")
     assert combined.contains("pool highmem_pool")
-    assert combined.contains("subninja out/build.ninja")
+    assert combined.contains("subninja out/build-unknown.ninja")
     assert combined.contains("subninja out/slice/build.ninja")
-    let kati_orig: str = read_text_f("out/build.ninja")?
+    let kati_orig: str = read_text_f("out/build-unknown.ninja")?
     assert kati_orig.contains("build kati.txt: gen")
     assert !exists_f("out/build-default.kati.ninja")
     let compat: str = read_text_f("out/build-default.ninja")?
-    assert compat.contains("subninja out/build.ninja")
+    assert compat.contains("subninja out/build-unknown.ninja")
     assert compat.contains("subninja out/slice/build.ninja")
     let soong_wrap: str = read_text_f("out/soong/build.ninja")?
     assert soong_wrap.contains("subninja out/slice/build.ninja")
     // Second call: combined/compat are now ours; the kati original
     // must still be referenced in place and never overwritten.
-    write_soong_wrappers(c)?
+    write_soong_wrappers(c, "-unknown")?
     let combined2: str = read_text_f("out/combined.ninja")?
-    assert combined2.contains("subninja out/build.ninja")
-    let kati_orig2: str = read_text_f("out/build.ninja")?
+    assert combined2.contains("subninja out/build-unknown.ninja")
+    let kati_orig2: str = read_text_f("out/build-unknown.ninja")?
     assert kati_orig2.contains("build kati.txt: gen")
     }
 }
