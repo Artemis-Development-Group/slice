@@ -3994,6 +3994,62 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     ns: instances[idx].ns.clone(),
                 })
             }
+        } else if !already_companion && parent_kind == "sysprop_library" {
+            // Generated backend modules (sysprop_library.go):
+            // cc `lib<Base>`, java-gen `<Base>_java_gen`, java
+            // `<Base>`, rust `lib<crate>_rust`, plus public-stub
+            // variants for Platform-owned system-installed props.
+            // Parent was renamed to `<Base>_sysprop_library` by caller.
+            let crate_name: str = {
+                let b: [u8] = parent_base.clone()
+                let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+                let ci: u64 = 0u64
+                while ci < b.len() {
+                    let ch: u8 = b[ci]
+                    if ch == '-' || ch == '.' {
+                        cb.push_byte('_')
+                    } else if ch >= 'A' && ch <= 'Z' {
+                        cb.push_byte(ch + 32u8)
+                    } else {
+                        cb.push_byte(ch)
+                    }
+                    ci += 1
+                }
+                bytes_to_str(cb)
+            }
+            let is_platform: bool = instances[idx].module.str_prop("property_owner", "") == "Platform" && !instances[idx].module.bool_prop("soc_specific", false) && !instances[idx].module.bool_prop("device_specific", false) && !instances[idx].module.bool_prop("product_specific", false)
+            let gens: Vec<(str, str)> = []
+            gens.push(("lib$parent_base".clone(), "cc_library".clone()))
+            gens.push(("${parent_base}_java_gen".clone(), "sysprop_java_gen".clone()))
+            gens.push(("$parent_base".clone(), "java_library".clone()))
+            gens.push(("lib${crate_name}_rust".clone(), "rust_library".clone()))
+            if is_platform {
+                gens.push(("${parent_base}_java_gen_public".clone(), "sysprop_java_gen".clone()))
+                gens.push(("${parent_base}_public".clone(), "java_library".clone()))
+            }
+            for (gname, gkind) in gens.clone() {
+                let tkey9: str = "${instances[idx].module.dir}\u{1}$gname"
+                if taken.contains(tkey9.clone()) {
+                    continue
+                }
+                taken.insert(tkey9, true)
+                known.insert(gname.clone(), true)
+                let comp_module9: Module = sdk_companion_module(instances[idx].module, gname.clone(), "", false)
+                comp_module9.kind = gkind.clone()
+                if gkind == "java_library" {
+                    comp_module9.set_prop("srcs".clone(), .List([.Str(":${parent_base}_java_gen".clone())]))
+                }
+                if gkind == "rust_library" {
+                    comp_module9.set_prop("sysprop_srcs".clone(), prop_value(instances[idx].module.clone(), "srcs"))
+                    comp_module9.set_prop("crate_name".clone(), .Str(crate_name.clone()))
+                }
+                out.push(Instance {
+                    module: comp_module9,
+                    variant: instances[idx].variant.clone(),
+                    base: gname.clone(),
+                    ns: instances[idx].ns.clone(),
+                })
+            }
         } else if !already_companion && (parent_kind == "rust_toolchain_library" || parent_kind == "rust_toolchain_library_rlib" || parent_kind == "rust_toolchain_library_dylib" || parent_kind == "rust_stdlib_prebuilt_host") {
             // Host prebuilt stdlib deps reference `prebuilt_<name>`
             // (rust compiler.go prepends it for host stdlibs;
@@ -4410,6 +4466,23 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     // before the by_key/by_name registration below, so they register
     // through the normal path exactly like real modules). Bare
     // parent instances remain.
+    // sysprop_library parents are registered by Soong under
+    // `<Base>_sysprop_library` (its generated java impl takes the
+    // bare base name); rename parents before synthesis so bare
+    // deps land on the generated java_library companion.
+    {
+        let si: u64 = 0u64
+        while si < instances.len() {
+            if instances[si].module.kind == "sysprop_library" {
+                let nb: str = "${instances[si].base}_sysprop_library"
+                instances[si].base = nb.clone()
+                instances[si].module.name = nb.clone()
+                instances[si].module.set_prop("name".clone(), .Str(nb.clone()))
+                known.insert(nb, true)
+            }
+            si += 1
+        }
+    }
     let companions: Vec<Instance> = synthesize_companions(instances, mut known)
     for comp in move companions {
         instances.push(comp)
