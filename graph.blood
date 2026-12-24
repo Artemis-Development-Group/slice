@@ -3364,7 +3364,22 @@ priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Ve
     if entries.len() == 0u64 {
         return true
     }
-    for e in entries {
+    // `//visibility:override` discards all preceding rules in the
+    // flattened (defaults-prepended) list and creates no rule
+    // itself (Soong parseRules); a list left empty by overrides
+    // alone behaves as unspecified (public here).
+    let effective: Vec<str> = []
+    for e in entries.clone() {
+        if e == "//visibility:override" {
+            effective = []
+        } else {
+            effective.push(e.clone())
+        }
+    }
+    if effective.len() == 0u64 {
+        return true
+    }
+    for e in effective {
         if vis_entry_allows(e.clone(), rel_base.clone(), rel_from.clone(), part.clone()) {
             return true
         }
