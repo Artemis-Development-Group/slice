@@ -5092,6 +5092,11 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
                             extern_seen.insert(dname.clone(), true)
                             out_externs.push(dname.clone())
                         }
+                    } else if instances[k].module.kind == "cvd_host_package" {
+                        // Soong's cvd-host-package.go filters every dep
+                        // through OtherModuleExists (dangling refs like
+                        // cvdremote are silently skipped there).
+                        ()
                     } else if instances[k].variant.os.len() > 0u64 && instances[k].variant.os != c.target_os && !(instances[k].variant.os == c.host_os && instances[k].variant.arch == c.host_arch) && known.lookup(dname.clone()) is .Some(_) {
                         // Host-secondary/cross variant (linux_x86,
                         // windows_*) of a module whose dep target has
