@@ -3623,6 +3623,9 @@ priv fn sdk_companion_module(parent_module: Module, comp_base: str, scope_name: 
 /// - `hidl_interface`: `<name>-java` always, and `<name>-cpp` when
 ///   `gen_cpp` is not explicitly false, with `_companion_backend` =
 ///   java|cpp.
+/// - `dex_bootjars`/`art_boot_images`: `dump-oat-<image>` phony
+///   modules (Soong creates them as ninja phony targets from each
+///   boot image config; phony_rule deps reference them by name).
 /// - `java_sdk_library`: per-scope stubs library modules
 ///   `<name>.stubs[<suffix>]` and exportable variants
 ///   `<name>.stubs.exportable[<suffix>]` for suffixes "", ".system",
@@ -3734,6 +3737,49 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     module: comp_module4,
                     variant: instances[idx].variant.clone(),
                     base: comp_base4,
+                    ns: instances[idx].ns.clone(),
+                })
+            }
+        } else if !already_companion && (parent_kind == "dex_bootjars" || parent_kind == "art_boot_images") {
+            let images: Vec<str> = []
+            match prop_value(instances[idx].module, "images") {
+                .List(items) => {
+                    for it in items {
+                        if it is .Struct(fields) {
+                            for f in fields {
+                                if f.name == "name" {
+                                    let nm: str = match f.value.clone() {
+                                        .Str(sv) => sv.clone(),
+                                        .Var(sv) => sv.clone(),
+                                        _ => "",
+                                    }
+                                    if nm.len() > 0u64 {
+                                        images.push(nm)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+            if images.len() == 0u64 {
+                images.push("boot".clone())
+            }
+            for img in images.clone() {
+                let comp_base7: str = "dump-oat-$img"
+                let tkey7: str = "${instances[idx].module.dir}\u{1}$comp_base7"
+                if taken.contains(tkey7.clone()) {
+                    continue
+                }
+                taken.insert(tkey7, true)
+                known.insert(comp_base7.clone(), true)
+                let comp_module7: Module = sdk_companion_module(instances[idx].module, comp_base7.clone(), "", false)
+                comp_module7.kind = "phony".clone()
+                out.push(Instance {
+                    module: comp_module7,
+                    variant: instances[idx].variant.clone(),
+                    base: comp_base7,
                     ns: instances[idx].ns.clone(),
                 })
             }
