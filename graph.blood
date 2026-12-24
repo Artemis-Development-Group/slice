@@ -3565,6 +3565,38 @@ priv fn strip_dep_fields(v: Value) -> Value {
     }
 }
 
+/// Clone of an sdk_library parent for a synthesized stubs/sdk
+/// companion: dep-bearing props (top-level and nested) and scalar
+/// `:module` refs (jarjar_rules etc.) are stripped — mutual
+/// stub_only_libs between sdk_libraries (tethering <-> connectivity)
+/// and jarjar-rules chains would otherwise cycle through the clones.
+/// Soong's generated stubs modules carry only minimal deps; ours
+/// just re-emit the parent's outputs in their own gen dir.
+priv fn sdk_companion_module(parent_module: Module, comp_base: str, scope_name: str, exportable: bool) -> Module {
+    let comp: Module = companion_module(parent_module, comp_base, "", "", false)
+    let drop_names: Vec<str> = []
+    for p in comp.props.view_of() {
+        let scalar_ref: bool = match p.value.clone() {
+            .Str(sv) => sv.starts_with(":"),
+            _ => false,
+        }
+        if is_dep_prop(p.name.clone()) || p.name.starts_with("jarjar_rules") || scalar_ref {
+            drop_names.push(p.name.clone())
+        }
+    }
+    for dn in drop_names {
+        let _gone: Value = comp.take_prop(dn)
+    }
+    let kept: Vec<Prop> = []
+    for p2 in comp.props.view_of() {
+        kept.push(Prop { name: p2.name.clone(), value: strip_dep_fields(p2.value.clone()) })
+    }
+    comp.props = kept
+    comp.set_prop("_stub_scope".clone(), .Str(scope_name))
+    comp.set_prop("_stub_exportable".clone(), .Bool(exportable))
+    comp
+}
+
 /// Synthesizes Soong companion instances (snapshot: companions are
 /// appended after the originals, in parent order, and are not
 /// themselves re-scanned). Each companion clones the parent module
@@ -3721,30 +3753,7 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     }
                     taken.insert(tkey5, true)
                     known.insert(comp_base5.clone(), true)
-                    let comp_module5: Module = companion_module(instances[idx].module, comp_base5.clone(), "", "", false)
-                    // Stubs companions must not inherit the parent's
-                    // dep props: mutual stub_only_libs between
-                    // sdk_libraries (tethering <-> connectivity)
-                    // would cycle through the clones. Soong's stubs
-                    // library modules carry only their own minimal
-                    // deps; ours just re-emit the parent's outputs.
-                    let drop_names: Vec<str> = []
-                    for p5 in comp_module5.props.view_of() {
-                        if is_dep_prop(p5.name.clone()) {
-                            drop_names.push(p5.name.clone())
-                        }
-                    }
-                    for dn5 in drop_names {
-                        let _gone5: Value = comp_module5.take_prop(dn5)
-                    }
-                    // Nested dep fields (api.stub_libs etc.) go too.
-                    let kept_props: Vec<Prop> = []
-                    for p6 in comp_module5.props.view_of() {
-                        kept_props.push(Prop { name: p6.name.clone(), value: strip_dep_fields(p6.value.clone()) })
-                    }
-                    comp_module5.props = kept_props
-                    comp_module5.set_prop("_stub_scope".clone(), .Str(scope_name.clone()))
-                    comp_module5.set_prop("_stub_exportable".clone(), .Bool(exportable))
+                    let comp_module5: Module = sdk_companion_module(instances[idx].module, comp_base5.clone(), scope_name.clone(), exportable)
                     out.push(Instance {
                         module: comp_module5,
                         variant: instances[idx].variant.clone(),
@@ -3752,6 +3761,26 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                         ns: instances[idx].ns.clone(),
                     })
                 }
+            }
+            // Prebuilt-SDK snapshot modules Soong generates as
+            // `sdk_<kind>_current_<base>` (no in-tree definition;
+            // e.g. sdk_module-lib_current_framework-configinfrastructure
+            // consumed via service-art defaults).
+            for (scope_name2, _suffix2) in scope_defs.clone() {
+                let comp_base6: str = "sdk_${scope_name2}_current_$parent_base"
+                let tkey6: str = "${instances[idx].module.dir}\u{1}$comp_base6"
+                if taken.contains(tkey6.clone()) {
+                    continue
+                }
+                taken.insert(tkey6, true)
+                known.insert(comp_base6.clone(), true)
+                let comp_module6: Module = sdk_companion_module(instances[idx].module, comp_base6.clone(), scope_name2.clone(), false)
+                out.push(Instance {
+                    module: comp_module6,
+                    variant: instances[idx].variant.clone(),
+                    base: comp_base6,
+                    ns: instances[idx].ns.clone(),
+                })
             }
         }
         idx += 1u64
@@ -4508,23 +4537,37 @@ priv fn topo_order(instances: Vec<Instance>, deps: Vec<Vec<u64>>) -> Vec<u64> fa
     let state: Vec<u64> = Vec.filled(instances.len(), 0u64)
     let order: Vec<u64> = Vec.with_capacity(instances.len())
     let s: u64 = 0
+    let stack: Vec<u64> = []
     while s < instances.len() {
-        visit(s, instances, deps, mut state, mut order)?
+        visit(s, instances, deps, mut state, mut order, mut stack)?
         s += 1
     }
     order
 }
 
-priv fn visit(u: u64, instances: Vec<Instance>, deps: Vec<Vec<u64>>, mut state: Vec<u64>, mut order: Vec<u64>) fails { Fault } {
+priv fn visit(u: u64, instances: Vec<Instance>, deps: Vec<Vec<u64>>, mut state: Vec<u64>, mut order: Vec<u64>, mut stack: Vec<u64>) fails { Fault } {
     if state[u] == 2u64 {
         return
     }
     if state[u] == 1u64 {
-        fail Fault { msg: "dependency cycle involving module ${instances[u].base}" }
+        let path: str = ""
+        for si in stack.view_of() {
+            if path.len() > 0 {
+                path = "$path -> "
+            }
+            path = "$path${instances[si].base}"
+        }
+        fail Fault { msg: "dependency cycle involving module ${instances[u].base}: $path -> ${instances[u].base}" }
     }
     u64_replace_at(mut state, u, 1u64)
+    stack.push(u)
     for d in deps[u] {
-        visit(d, instances, deps, mut state, mut order)?
+        visit(d, instances, deps, mut state, mut order, mut stack)?
+    }
+    let _popped: u64 = try {
+        stack.pop()?
+    } catch {
+        std.NotFound { .. } => 0u64,
     }
     u64_replace_at(mut state, u, 2u64)
     order.push(u)
