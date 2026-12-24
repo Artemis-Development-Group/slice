@@ -2314,7 +2314,7 @@ priv fn aconfig_group_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCa
 }
 
 pub fn is_prebuilt_kind(kind: str) -> bool {
-    kind.starts_with("prebuilt_") || kind == "prebuilt" || kind == "prebuilt_host" || kind.starts_with("cc_prebuilt")
+    kind.starts_with("prebuilt_") || kind == "prebuilt" || kind == "prebuilt_host" || kind.starts_with("cc_prebuilt") || kind.starts_with("llvm_prebuilt")
 }
 
 /// All src files of a genrule/gensrcs: plain `srcs` plus the
@@ -2428,10 +2428,10 @@ pub fn prebuilt_dest(c: Config, inst: Instance) -> str {
     let m: Module = inst.module
     let kind: str = m.kind.clone()
     let fname_prop: str = m.str_prop("filename", "")
-    if kind == "cc_prebuilt_library_shared" || kind == "cc_library_host_shared" {
+    if kind == "cc_prebuilt_library_shared" || kind == "cc_library_host_shared" || kind == "llvm_prebuilt_library_shared" {
         return cc_shared_path(c, inst)
     }
-    if kind == "cc_prebuilt_library_static" || kind == "cc_library_host_static" {
+    if kind == "cc_prebuilt_library_static" || kind == "cc_library_host_static" || kind == "llvm_prebuilt_library_static" {
         return cc_static_path(c, inst)
     }
     if kind == "cc_prebuilt_library" {
@@ -7493,6 +7493,106 @@ priv fn prebuilt_eff_dest(c: Config, inst: Instance, fields: Vec<Prop>, src: str
     "${gen_dir(c, inst)}/$base_name"
 }
 
+/// Clang prebuilt root (`<top>/prebuilts/clang/host/<tag>/clang-<ver>`):
+/// derived from the configured cc path when it lives under a
+/// bin/ dir, else by scanning the host clang dir for a clang-*
+/// subtree carrying android_libc++.
+priv fn clang_prebuilt_root(c: Config) -> str needs { std.sys.Fs } {
+    let cc: str = c.cc.clone()
+    if cc.ends_with("/bin/clang") || cc.ends_with("/bin/clang++") {
+        let root: str = dir_part(dir_part(cc.clone()).clone())
+        if root.len() > 0u64 {
+            if root.starts_with("/") {
+                return root.clone()
+            }
+            return join_fs(c.top.clone(), root.clone())
+        }
+    }
+    let host_dir: str = join_fs(join_fs(join_fs(c.top.clone(), "prebuilts"), "clang/host"), "${c.host_os}-${c.host_arch}")
+    let entries: Vec<std.sys.DirEntry> = try {
+        list_f(host_dir.clone())?
+    } catch {
+        Fault { .. } => return "",
+    }
+    for e in entries {
+        if e.kind is .Dir && e.name.starts_with("clang-") {
+            let cand: str = join_fs(host_dir.clone(), e.name.clone())
+            if exists_f(join_fs(cand.clone(), "android_libc++")) {
+                return cand.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn llvm_arch_dir(arch: str) -> str {
+    if arch == "arm64" {
+        "aarch64".clone()
+    } else if arch == "x86" {
+        "i386".clone()
+    } else {
+        arch.clone()
+    }
+}
+
+priv fn llvm_host_triple(c: Config, arch: str) -> str {
+    if c.host_os == "windows" {
+        if arch == "x86" {
+            "i686-w64-windows-gnu".clone()
+        } else {
+            "x86_64-w64-windows-gnu".clone()
+        }
+    } else if arch == "x86_64" {
+        "x86_64-unknown-linux-gnu".clone()
+    } else if arch == "x86" {
+        "i386-unknown-linux-gnu".clone()
+    } else if arch == "aarch64" || arch == "arm64" {
+        "aarch64-unknown-linux-gnu".clone()
+    } else {
+        arch.clone()
+    }
+}
+
+/// Source file for an llvm_prebuilt_library instance, by the
+/// clang prebuilt layout convention (Soong's llvm prebuilt
+/// factories inject these srcs): device variants from
+/// `android_libc++/platform/<arch>/lib/`, host variants from
+/// `lib/<triple>/`. Returns "" when no candidate exists.
+priv fn llvm_prebuilt_src_file(c: Config, inst: Instance, shared: bool) -> str needs { std.sys.Fs } {
+    let root: str = clang_prebuilt_root(c)
+    if root.len() == 0u64 {
+        return ""
+    }
+    let fname_so: str = "${inst.base}.so"
+    let fname_a: str = "${inst.base}.a"
+    let cands: Vec<str> = []
+    if inst.variant.os == "android" {
+        let dir: str = join_fs(join_fs(join_fs(join_fs(root.clone(), "android_libc++"), "platform"), llvm_arch_dir(inst.variant.arch.clone())), "lib")
+        if shared {
+            cands.push(join_fs(dir.clone(), fname_so.clone()))
+            cands.push(join_fs(dir.clone(), fname_a.clone()))
+        } else {
+            cands.push(join_fs(dir.clone(), fname_a.clone()))
+            cands.push(join_fs(dir.clone(), fname_so.clone()))
+        }
+    } else {
+        let dir: str = join_fs(join_fs(root.clone(), "lib"), llvm_host_triple(c, inst.variant.arch.clone()))
+        if shared {
+            cands.push(join_fs(dir.clone(), fname_so.clone()))
+            cands.push(join_fs(dir.clone(), fname_a.clone()))
+        } else {
+            cands.push(join_fs(dir.clone(), fname_a.clone()))
+            cands.push(join_fs(dir.clone(), fname_so.clone()))
+        }
+    }
+    for cand in cands.view_of() {
+        if exists_f(cand.clone()) {
+            return cand.clone()
+        }
+    }
+    ""
+}
+
 /// (source, dest) pairs a prebuilt module copies: the single
 /// `src` (dest = `prebuilt_dest`) or every expanded `srcs`
 /// glob/ref file (dest = gen dir + sanitised module-relative
@@ -7504,6 +7604,21 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
     let gd: str = gen_dir(c, inst)
     let pairs: Vec<(str, str)> = []
     let seen_dest: Map<str, bool> = Map.new<str, bool>()
+    // llvm_prebuilt_library*: srcs are factory-injected by
+    // convention from the clang prebuilt layout (no bp srcs).
+    if m.kind.clone() == "llvm_prebuilt_library_shared" || m.kind.clone() == "llvm_prebuilt_library_static" {
+        let shared: bool = m.kind.clone() == "llvm_prebuilt_library_shared"
+        let f: str = llvm_prebuilt_src_file(c, inst, shared)
+        if f.len() > 0 {
+            let d: str = if shared {
+                cc_shared_path(c, inst)
+            } else {
+                cc_static_path(c, inst)
+            }
+            pairs.push((f.clone(), d.clone()))
+            return pairs
+        }
+    }
     // Effective single/multi src under arch/target variant props
     // (`arch.<arch>.src|srcs`, the normal prebuilt_apex /
     // cc_prebuilt form; riscv64 falls back to arm64). Top-level

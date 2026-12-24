@@ -91,7 +91,7 @@ pub fn is_cc_kind(kind: str) -> bool {
     // in bionic) are still cc modules in Soong: per-arch variants
     // with target.<os>_<arch> conditionals (enabled:false +
     // target.android_arm.enabled:true would otherwise drop).
-    kind.starts_with("cc_") || kind.contains("_prebuilt_library_") || kind.contains("_prebuilt_binary")
+    kind.starts_with("cc_") || kind.contains("_prebuilt_library_") || kind.contains("_prebuilt_binary") || kind.starts_with("llvm_prebuilt_library")
 }
 
 /// The well-known system libraries that need no module in the tree.
@@ -2295,6 +2295,9 @@ priv fn cc_factory(kind: str) -> (str, str) {
     }
     if kind == "cc_binary" || kind == "cc_prebuilt_binary" {
         return ("host_and_device", "first")
+    }
+    if kind.starts_with("llvm_prebuilt_library") {
+        return ("host_and_device", "both")
     }
     if kind == "cc_test" || kind == "cc_test_library" || kind == "cc_benchmark" || kind == "cc_object" || kind == "cc_genrule" {
         return ("host_and_device", "both")
