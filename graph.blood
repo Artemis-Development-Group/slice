@@ -389,7 +389,11 @@ priv fn apply_conditional(mut m: Module, key: str, move fields: Vec<Prop>, v: Va
         return
     }
     if key == "target" {
-        let host_branch: bool = v.os == c.host_os
+        // Host branch covers every non-device OS variant (primary
+        // host and cross hosts alike): target.host.enabled:false
+        // must disable windows/darwin cross variants too, with
+        // only specific stanzas (linux_glibc_<arch>) re-enabling.
+        let host_branch: bool = v.os.len() > 0u64 && v.os != c.target_os
         for f in move fields {
             let fname: str = f.name.clone()
             let fval: Value = move f.value
