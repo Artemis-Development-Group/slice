@@ -4244,7 +4244,37 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                             ns: instances[idx].ns.clone(),
                         })
                     }
+                    // Java backend companions: shallow shared lib,
+                    // generated-sources module, lint + inheritance
+                    // hierarchy modules (hidl_interface.go load hook).
+                    for (vname, vbackend) in [("${vprefix}-V${vver}-java-shallow".clone(), "java".clone()), ("${vprefix}-V${vver}-java_gen_java".clone(), "java".clone()), ("$parent_base-hidl-lint".clone(), "".clone()), ("$parent_base-inheritance-hierarchy".clone(), "".clone())] {
+                        let tkey4j: str = "${instances[idx].module.dir}\u{1}$vname"
+                        if !taken.contains(tkey4j.clone()) {
+                            taken.insert(tkey4j, true)
+                            known.insert(vname.clone(), true)
+                            let comp_module4j: Module = companion_module(instances[idx].module, vname.clone(), vbackend.clone(), vver.clone(), false)
+                            out.push(Instance {
+                                module: comp_module4j,
+                                variant: instances[idx].variant.clone(),
+                                base: vname.clone(),
+                                ns: instances[idx].ns.clone(),
+                            })
+                        }
+                    }
                     if instances[idx].module.bool_prop("gen_java_constants", false) {
+                        let comp_base4cs: str = "$vprefix-V$vver-java-constants_gen_java"
+                        let tkey4cs: str = "${instances[idx].module.dir}\u{1}$comp_base4cs"
+                        if !taken.contains(tkey4cs.clone()) {
+                            taken.insert(tkey4cs, true)
+                            known.insert(comp_base4cs.clone(), true)
+                            let comp_module4cs: Module = companion_module(instances[idx].module, comp_base4cs.clone(), "java-constants".clone(), vver.clone(), false)
+                            out.push(Instance {
+                                module: comp_module4cs,
+                                variant: instances[idx].variant.clone(),
+                                base: comp_base4cs,
+                                ns: instances[idx].ns.clone(),
+                            })
+                        }
                         let comp_base4c: str = "$vprefix-V$vver-java-constants"
                         let tkey4c: str = "${instances[idx].module.dir}\u{1}$comp_base4c"
                         if !taken.contains(tkey4c.clone()) {
@@ -4264,7 +4294,7 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
             // Generated C++ header/source modules
             // `<name>_genc++_headers` / `<name>_genc++_sources`
             // (referenced by libhidlbase header_libs etc.).
-            for gen_suffix in ["_genc++_headers".clone(), "_genc++_sources".clone()] {
+            for gen_suffix in ["_genc++_headers".clone(), "_genc++_sources".clone(), "_genc++".clone(), "_hal".clone()] {
                 let comp_base4g: str = "$parent_base$gen_suffix"
                 let tkey4g: str = "${instances[idx].module.dir}\u{1}$comp_base4g"
                 if !taken.contains(tkey4g.clone()) {
