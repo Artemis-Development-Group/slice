@@ -11,7 +11,7 @@ The goal is feature parity with Soong while being faster and fitting in
 
 ## Status
 
-Slice is at **v0.1** and is developed against Blood **0.0.21**
+Slice is at **v0.1** and is developed against Blood **0.0.22**
 (`blood check` clean, **281 `blood test` cases passing**). It
 generates a complete build graph for a full Android tree (15,643
 `Android.bp` files, ~67k modules → ~123k instances incl. synthesized
@@ -55,7 +55,7 @@ Blood gotchas, full-tree test procedure).
 ## Building Slice
 
 Slice needs the Blood compiler (developed and verified against
-v0.0.21) plus Clang 16+:
+v0.0.22) plus Clang 16+:
 
 ```sh
 blood test          # run the test suite
@@ -64,7 +64,7 @@ blood build slice.main -o slice
 ```
 
 > Blood is pre-alpha and changes quickly. Slice is verified against
-> the Blood 0.0.21 API (it also builds with 0.0.19).
+> the Blood 0.0.22 API (verified: 282/282 tests pass; also builds with 0.0.21).
 
 ## Using Slice
 
