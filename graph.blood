@@ -4831,13 +4831,14 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
                             extern_seen.insert(dname.clone(), true)
                             out_externs.push(dname.clone())
                         }
-                    } else if instances[k].variant.os == c.host_os && instances[k].variant.arch != c.host_arch && known.lookup(dname.clone()) is .Some(_) {
-                        // Host-secondary variant (e.g. linux_x86) of a
-                        // module whose dep target has no such variant:
-                        // Soong creates variants lazily and never
-                        // materializes this depender variant for the
-                        // dep (libc linux_x86 -> builtins-exported only
-                        // exists as android_arm/x86). Skip silently.
+                    } else if instances[k].variant.os.len() > 0u64 && instances[k].variant.os != c.target_os && !(instances[k].variant.os == c.host_os && instances[k].variant.arch == c.host_arch) && known.lookup(dname.clone()) is .Some(_) {
+                        // Host-secondary/cross variant (linux_x86,
+                        // windows_*) of a module whose dep target has
+                        // no such variant: Soong creates variants
+                        // lazily and never materializes this depender
+                        // variant for the dep (libc linux_x86 ->
+                        // builtins-exported only exists as
+                        // android_arm/x86). Skip silently.
                         ()
                     } else if c.lenient {
                         let msg: str = "module ${instances[k].base} depends on unknown module `$dname` (skipped)"
