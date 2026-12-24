@@ -4130,6 +4130,26 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     ns: instances[idx].ns.clone(),
                 })
             }
+            // Cpp-analyzer companions (addCppAnalyzerLibrary):
+            // `<name>-cpp-analyzer[-source]`, unversioned, when the
+            // cpp backend is generated and the interface has no imports.
+            if backends.contains("cpp".clone()) && instances[idx].module.list_prop("imports").len() == 0u64 {
+                for an_suffix in ["-cpp-analyzer".clone(), "-cpp-analyzer-source".clone()] {
+                    let an_base: str = "$parent_base$an_suffix"
+                    if taken.contains(an_base.clone()) {
+                        continue
+                    }
+                    taken.insert(an_base.clone(), true)
+                    known.insert(an_base.clone(), true)
+                    let an_module: Module = companion_module(instances[idx].module, an_base.clone(), "cpp-analyzer".clone(), "", false)
+                    out.push(Instance {
+                        module: an_module,
+                        variant: instances[idx].variant.clone(),
+                        base: an_base,
+                        ns: instances[idx].ns.clone(),
+                    })
+                }
+            }
             // Per-backend `-source` companions (Soong aidl_interface
             // generates `<name>-<backend>-source` for every enabled
             // backend; cc_library `srcs`/`generated_headers` and
