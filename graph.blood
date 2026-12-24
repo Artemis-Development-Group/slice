@@ -3994,6 +3994,26 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     ns: instances[idx].ns.clone(),
                 })
             }
+        } else if !already_companion && (parent_kind == "rust_toolchain_library" || parent_kind == "rust_toolchain_library_rlib" || parent_kind == "rust_toolchain_library_dylib" || parent_kind == "rust_stdlib_prebuilt_host") {
+            // Host prebuilt stdlib deps reference `prebuilt_<name>`
+            // (rust compiler.go prepends it for host stdlibs;
+            // rust_static_std defaults dep on prebuilt_libstd).
+            // Soong generates these from the toolchain modules in
+            // prebuilts/rust-toolchain/<platform>/Android.bp (no
+            // in-tree `prebuilt_libstd` definition).
+            let comp_base8: str = "prebuilt_$parent_base"
+            let tkey8: str = "${instances[idx].module.dir}\u{1}$comp_base8"
+            if !taken.contains(tkey8.clone()) {
+                taken.insert(tkey8, true)
+                known.insert(comp_base8.clone(), true)
+                let comp_module8: Module = sdk_companion_module(instances[idx].module, comp_base8.clone(), "", false)
+                out.push(Instance {
+                    module: comp_module8,
+                    variant: instances[idx].variant.clone(),
+                    base: comp_base8,
+                    ns: instances[idx].ns.clone(),
+                })
+            }
         } else if !already_companion && (parent_kind == "dex_bootjars" || parent_kind == "art_boot_images") {
             let images: Vec<str> = []
             match prop_value(instances[idx].module, "images") {
