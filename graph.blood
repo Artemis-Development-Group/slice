@@ -3540,6 +3540,31 @@ priv fn companion_module(parent_module: Module, comp_base: str, backend: str, ve
     comp_module
 }
 
+/// Drops dep-bearing struct fields (at any nesting level) from a
+/// value, for sdk stubs companions that must not inherit deps.
+priv fn strip_dep_fields(v: Value) -> Value {
+    match v {
+        .List(items) => {
+            let out: Vec<Value> = []
+            for it in items {
+                out.push(strip_dep_fields(it))
+            }
+            .List(out)
+        },
+        .Struct(fields) => {
+            let out: Vec<Prop> = []
+            for f in fields {
+                if is_dep_prop(f.name.clone()) {
+                    continue
+                }
+                out.push(Prop { name: f.name.clone(), value: strip_dep_fields(f.value.clone()) })
+            }
+            .Struct(out)
+        },
+        other => other.clone(),
+    }
+}
+
 /// Synthesizes Soong companion instances (snapshot: companions are
 /// appended after the originals, in parent order, and are not
 /// themselves re-scanned). Each companion clones the parent module
@@ -3712,6 +3737,12 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     for dn5 in drop_names {
                         let _gone5: Value = comp_module5.take_prop(dn5)
                     }
+                    // Nested dep fields (api.stub_libs etc.) go too.
+                    let kept_props: Vec<Prop> = []
+                    for p6 in comp_module5.props.view_of() {
+                        kept_props.push(Prop { name: p6.name.clone(), value: strip_dep_fields(p6.value.clone()) })
+                    }
+                    comp_module5.props = kept_props
                     comp_module5.set_prop("_stub_scope".clone(), .Str(scope_name.clone()))
                     comp_module5.set_prop("_stub_exportable".clone(), .Bool(exportable))
                     out.push(Instance {
