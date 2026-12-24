@@ -3247,13 +3247,31 @@ priv fn vis_entry_allows(entry: str, target_dir: str, from_dir: str) -> bool {
     from_dir == pkg || pkg.len() == 0u64 || from_dir.starts_with("$pkg/")
 }
 
-priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Vec<str>>) -> bool {
+/// `dir` made relative to `top` (real-tree runs carry absolute
+/// module dirs while `//pkg` visibility entries are top-relative).
+priv fn rel_to_top(dir: str, top: str) -> str {
+    if top.len() == 0u64 {
+        return dir.clone()
+    }
+    if dir == top {
+        return ""
+    }
+    let prefix: str = "$top/"
+    if dir.starts_with(prefix.clone()) {
+        return dir[prefix.len()..dir.len()].clone()
+    }
+    dir.clone()
+}
+
+priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Vec<str>>, top: str) -> bool {
     // Same package (exact directory) is always visible in Soong
     // (android/visibility.go: "Targets are always visible to other
     // targets in their own package"), whatever the list says.
     if from_dir == target.module.dir {
         return true
     }
+    let rel_from: str = rel_to_top(from_dir, top)
+    let rel_target: str = rel_to_top(target.module.dir.clone(), top)
     let entries: Vec<str> = target.module.list_prop("visibility")
     if entries.len() == 0u64 {
         match pkg_defs.get_cloned(namespace_for_dir(target.module.dir.clone(), pkg_defs)) {
@@ -3267,7 +3285,7 @@ priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Ve
         return true
     }
     for e in entries {
-        if vis_entry_allows(e.clone(), target.module.dir.clone(), from_dir.clone()) {
+        if vis_entry_allows(e.clone(), rel_target.clone(), rel_from.clone()) {
             return true
         }
     }
@@ -3954,7 +3972,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 // deps, which Soong does not visibility-enforce
                 // (e.g. art-tools requires ahat despite ahat's
                 // restricted visibility list).
-                if dj == di || instances[di].module.kind == "phony" || visibility_allows(instances[dj], instances[di].module.dir.clone(), pkg_defs) {
+                if dj == di || instances[di].module.kind == "phony" || visibility_allows(instances[dj], instances[di].module.dir.clone(), pkg_defs, c.top.clone()) {
                     kept_edges.push(dj.clone())
                 } else if c.lenient {
                     dropped = true
