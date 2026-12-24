@@ -362,6 +362,30 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     let emit_all: bool = opts.all || opts.targets.len() == 0
     let (modules, unsupported, unsupported_dirs): (Vec<Module>, Vec<str>, Vec<str>) = load_modules(mut lg, c, bp_files, mk_files, cache_dir, emit_all)?
     status(mut lg, "slice: loaded ${modules.len()} modules (+${std.time.Timer.elapsed_ms(t0)}ms)")
+    // Delegation list (Soong .module_paths semantics): a dir is
+    // delegated to Kati only if it defines at least one make-only
+    // module (an mk module with no bp-defined namesake). Dirs whose
+    // mk modules are all bp duplicates (hs20/client, wpa_supplicant)
+    // must NOT be evaluated by Kati — the bp instances' stubs would
+    // collide with the mk definitions.
+    let bp_names: Map<str, bool> = Map.new<str, bool>()
+    for m in modules.view_of() {
+        if !m.from_mk {
+            bp_names.insert(m.name.clone(), true)
+        }
+    }
+    let delegated_dirs: Vec<str> = []
+    for d in unsupported_dirs.view_of() {
+        let has_make_only: bool = false
+        for m in modules.view_of() {
+            if m.from_mk && m.dir == d.clone() && !bp_names.contains(m.name.clone()) {
+                has_make_only = true
+            }
+        }
+        if has_make_only {
+            delegated_dirs.push(d.clone())
+        }
+    }
     // Strict emit-all runs with unsupported `Android.mk` constructs
     // delegate to Kati — but only AFTER bridge emission below
     // (Kati reads `SOONG_MAKEVARS_MK`/`SOONG_ANDROID_MK` from disk).
@@ -376,10 +400,10 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     for wmsg in move graph_warnings {
         warn(mut lg, "slice: warning: $wmsg")
     }
-    if kati_will_run && unsupported_dirs.len() > 0u64 {
-        let dropped: u64 = filter_graph_delegated_mk(mut graph, unsupported_dirs.clone())
+    if kati_will_run && delegated_dirs.len() > 0u64 {
+        let dropped: u64 = filter_graph_delegated_mk(mut graph, delegated_dirs.clone())
         if dropped > 0u64 {
-            warn(mut lg, "slice: ${dropped} mk module instance(s) from ${unsupported_dirs.len()} unsupported Android.mk directorie(s) dropped from the Slice manifest; Kati will emit them (see run_kati)")
+            warn(mut lg, "slice: ${dropped} mk module instance(s) from ${delegated_dirs.len()} delegated Android.mk directorie(s) dropped from the Slice manifest; Kati will emit them (see run_kati)")
         }
     }
     lg.flush_quiet()
@@ -400,7 +424,7 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     // (before the fingerprint, so a failed run never looks fresh).
     if kati_will_run {
         warn(mut lg, "slice: ${unsupported_lines(unsupported.clone())} Android.mk construct(s) outside the native subset; delegating to Kati")
-        let _kati_status: u8 = run_kati(c, unsupported_dirs.clone())?
+        let _kati_status: u8 = run_kati(c, delegated_dirs.clone())?
     } else if strict_unsupported {
         let first: str = unsupported[0].clone()
         lg.flush_quiet()
