@@ -900,7 +900,10 @@ priv fn canonical_or_self(p: str) -> str needs { std.sys.Fs } {
 
 priv fn process_walk_file(move p: str, name: str, mut bp: Vec<FileHash>, mut mk: Vec<FileHash>, mut files: Vec<str>) needs { std.sys.Fs } fails { Fault } {
     files.push(p.clone())
-    if name == "Android.bp" {
+    // Blueprint loads every *.bp file in a directory, not just
+    // Android.bp (e.g. libcore/NativeCode.bp, JavaLibrary.bp
+    // define real modules Soong sees).
+    if name.ends_with(".bp") {
         let data: Vec<u8> = read_bytes_f(p)?
         let h: u64 = hash_bytes(data.view_of())
         let sz: u64 = data.len()
