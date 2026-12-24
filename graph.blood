@@ -3729,14 +3729,52 @@ priv fn is_sdk_android_dep(s: str) -> bool {
     true
 }
 
+/// True for `prebuilt_apis` load-hook generated names:
+/// `<module>.api[.<kind>].<scope>.latest`,
+/// `<module>.api.combined.<scope>.latest`,
+/// `<module>-removed.api.combined.<scope>.latest` and
+/// `<module>-incompatibilities.api.<scope>.latest` (scope in
+/// public/system/test/module-lib/system-server/core; the
+/// `.api.<scope>.<level>` per-version forms also match).
+priv fn is_prebuilt_api_dep(s: str) -> bool {
+    // Find ".api." marker.
+    let ai: u64 = 0u64
+    let at: u64 = s.len()
+    while ai + 4u64 <= s.len() {
+        if s.byte(ai) == '.' && s.byte(ai + 1u64) == 'a' && s.byte(ai + 2u64) == 'p' && s.byte(ai + 3u64) == 'i' && (ai + 4u64 >= s.len() || s.byte(ai + 4u64) == '.') {
+            at = ai
+            break
+        }
+        ai += 1u64
+    }
+    if at >= s.len() || at == 0u64 {
+        return false
+    }
+    let rest: str = s[at + 5u64..s.len()].clone()
+    // rest is [<kind>.]<scope>.<version> or combined.<scope>.<version>
+    let scopes: Vec<str> = ["public".clone(), "system".clone(), "test".clone(), "module-lib".clone(), "system-server".clone(), "core".clone()]
+    for sc in scopes.clone() {
+        if rest.starts_with("combined.$sc.") || rest.starts_with("$sc.") {
+            return true
+        }
+    }
+    false
+}
+
 /// Demand-driven companion synthesis for names no single parent
 /// generates by a fixed rule: `sdk_<kind>_<level>_android[...]`
 /// snapshots (cloned from the platform `android` /
 /// `android-non-updatable` sdk_library when present, else the
-/// first java_sdk_library) and apex-variant `<module>.<apex>`
+/// first java_sdk_library), apex-variant `<module>.<apex>`
 /// names (cloned from the longest-prefix cc parent carrying
-/// `apex_available`, preferring the consumer's variant). Only
-/// names actually depended on are synthesized.
+/// `apex_available`, preferring the consumer's variant), and
+/// `prebuilt_apis` generated names (`<module>.api[.combined]
+/// .<scope>.latest`, `<module>-removed.api.combined.<scope>
+/// .latest`, `<module>-incompatibilities.api.<scope>.latest`,
+/// cloned from the `prebuilt_apis` parent; Soong's load hook
+/// derives them from the api_dirs txt files, which we do not
+/// enumerate — demand-driven synthesis covers depended names).
+/// Only names actually depended on are synthesized.
 priv fn synthesize_demanded(instances: Vec<Instance>, mut known: Map<str, bool>, mut taken: Map<str, bool>) -> Vec<Instance> {
     let out: Vec<Instance> = []
     let n: u64 = instances.len()
@@ -3778,6 +3816,7 @@ priv fn synthesize_demanded(instances: Vec<Instance>, mut known: Map<str, bool>,
         }
     }
     let sdk_demanded: Vec<str> = []
+    let prebuilt_api_demanded: Vec<str> = []
     let apex_demanded: Vec<(str, u64)> = []
     let ci: u64 = 0u64
     while ci < n {
@@ -3790,6 +3829,12 @@ priv fn synthesize_demanded(instances: Vec<Instance>, mut known: Map<str, bool>,
             if is_sdk_android_dep(plain.clone()) {
                 if !sdk_demanded.contains(plain.clone()) {
                     sdk_demanded.push(plain.clone())
+                }
+                continue
+            }
+            if is_prebuilt_api_dep(plain.clone()) {
+                if !prebuilt_api_demanded.contains(plain.clone()) {
+                    prebuilt_api_demanded.push(plain.clone())
                 }
                 continue
             }
@@ -3837,6 +3882,35 @@ priv fn synthesize_demanded(instances: Vec<Instance>, mut known: Map<str, bool>,
                 base: dname2.clone(),
                 ns: instances[sdk_parent].ns.clone(),
             })
+        }
+    }
+    // prebuilt_apis generated names, cloned from the first
+    // prebuilt_apis parent instance (the `sdk` snapshot module).
+    if prebuilt_api_demanded.len() > 0u64 {
+        let api_parent: u64 = n
+        let qi: u64 = 0u64
+        while qi < n {
+            if instances[qi].module.kind == "prebuilt_apis" {
+                api_parent = qi
+                break
+            }
+            qi += 1u64
+        }
+        if api_parent < n {
+            for dname3 in prebuilt_api_demanded.clone() {
+                if taken.contains(dname3.clone()) {
+                    continue
+                }
+                taken.insert(dname3.clone(), true)
+                known.insert(dname3.clone(), true)
+                let comp3: Module = sdk_companion_module(instances[api_parent].module, dname3.clone(), "", false)
+                out.push(Instance {
+                    module: comp3,
+                    variant: instances[api_parent].variant.clone(),
+                    base: dname3.clone(),
+                    ns: instances[api_parent].ns.clone(),
+                })
+            }
         }
     }
     for (aname, aparent) in apex_demanded.clone() {
