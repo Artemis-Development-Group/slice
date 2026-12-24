@@ -4019,7 +4019,12 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 // et al.), e.g. conscrypt's fragment referencing
                 // conscrypt.module.public.api.
                 let via_fragment: bool = instances[di].module.kind == "bootclasspath_fragment" || instances[di].module.kind == "systemserverclasspath_fragment"
-                if dj == di || via_tools || via_fragment || instances[di].module.kind == "phony" || visibility_allows(instances[dj], instances[di].module.dir.clone(), pkg_defs, c.top.clone()) {
+                // Deps ON prebuilt modules use Soong's
+                // prebuiltDependencyTag, excluded from visibility
+                // enforcement (e.g. SettingsLib -> the mainline
+                // flags java_import exports restricted to //art).
+                let target_prebuilt: bool = instances[dj].module.kind.contains("prebuilt") || instances[dj].module.kind == "java_import"
+                if dj == di || via_tools || via_fragment || target_prebuilt || instances[di].module.kind == "phony" || visibility_allows(instances[dj], instances[di].module.dir.clone(), pkg_defs, c.top.clone()) {
                     kept_edges.push(dj.clone())
                 } else if c.lenient {
                     dropped = true
