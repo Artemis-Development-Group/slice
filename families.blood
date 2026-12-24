@@ -7508,17 +7508,21 @@ priv fn clang_prebuilt_root(c: Config) -> str needs { std.sys.Fs } {
             return join_fs(c.top.clone(), root.clone())
         }
     }
-    let host_dir: str = join_fs(join_fs(join_fs(c.top.clone(), "prebuilts"), "clang/host"), "${c.host_os}-${c.host_arch}")
-    let entries: Vec<std.sys.DirEntry> = try {
-        list_f(host_dir.clone())?
-    } catch {
-        Fault { .. } => return "",
-    }
-    for e in entries {
-        if e.kind is .Dir && e.name.starts_with("clang-") {
-            let cand: str = join_fs(host_dir.clone(), e.name.clone())
-            if exists_f(join_fs(cand.clone(), "android_libc++")) {
-                return cand.clone()
+    // Host prebuilt tag uses the 32-bit spelling (linux-x86).
+    let tags: Vec<str> = ["${c.host_os}-${c.host_arch}".clone(), "${c.host_os}-x86".clone()]
+    for tag in tags.view_of() {
+        let host_dir: str = join_fs(join_fs(join_fs(c.top.clone(), "prebuilts"), "clang/host"), tag.clone())
+        let entries: Vec<std.sys.DirEntry> = try {
+            list_f(host_dir.clone())?
+        } catch {
+            Fault { .. } => continue,
+        }
+        for e in entries {
+            if e.kind is .Dir && e.name.starts_with("clang-") {
+                let cand: str = join_fs(host_dir.clone(), e.name.clone())
+                if exists_f(join_fs(cand.clone(), "android_libc++")) {
+                    return cand.clone()
+                }
             }
         }
     }
