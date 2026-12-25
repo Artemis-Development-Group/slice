@@ -2757,19 +2757,20 @@ pub fn cc_has_stanza(m: Module, stanza: str) -> bool {
     m.struct_prop(stanza).len() > 0u64
 }
 
-/// `-std=<c_std|cpp_std>` for a module, or "" when the prop is
-/// absent/empty (no forced gnu17/gnu++20 default). An explicit
-/// `gnu_extensions: false` strips the `gnu` prefix (gnu17 -> c17,
-/// gnu++20 -> c++20).
+/// `-std=<c_std|cpp_std>` for a module: Soong defaults absent
+/// props to gnu23 (C) / gnu++20 (C++), "experimental" to the
+/// *2y* variants (cc/config global.go + compiler.go parse*Std).
+/// An explicit `gnu_extensions: false` strips the `gnu` prefix
+/// (gnu17 -> c17, gnu++20 -> c++20).
 priv fn cc_std_flag(m: Module, key: str) -> str {
-    if !m.has_prop(key) {
-        return ""
-    }
     let s0: str = m.str_prop(key, "")
-    if s0.len() == 0u64 {
-        return ""
+    let s: str = if s0.len() == 0u64 {
+        if key == "c_std" { "gnu23".clone() } else { "gnu++20".clone() }
+    } else if s0 == "experimental" {
+        if key == "c_std" { "gnu2y".clone() } else { "gnu++2y".clone() }
+    } else {
+        s0.clone()
     }
-    let s: str = s0
     if m.has_prop("gnu_extensions") && !m.bool_prop("gnu_extensions", true) && s.starts_with("gnu") {
         // gnu17 -> c17, gnu++20 -> c++20.
         s = "c${s[3..s.len()].clone()}"
@@ -4405,7 +4406,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             cflags_c.push(api_flag.clone())
             cflags_cpp.push(api_flag.clone())
         }
-        for bdir in ["bionic/libc/include".clone(), "bionic/libc/kernel/uapi".clone(), "bionic/libc/kernel/android/uapi".clone(), "bionic/libc/async_safe/include".clone()] {
+        for bdir in ["bionic/libc/include".clone(), "bionic/libc/kernel/uapi".clone(), "bionic/libc/kernel/android/uapi".clone(), "bionic/libc".clone(), "bionic/libc/async_safe/include".clone()] {
             let bpath: str = join_fs(c.top.clone(), bdir.clone())
             if exists_f(bpath.clone()) {
                 cflags_c.push("-I$bpath")
@@ -4451,7 +4452,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     }
     if inst.variant.os == "android" {
         as_list.push("-nostdlibinc".clone())
-        for bdir in ["bionic/libc/include".clone(), "bionic/libc/kernel/uapi".clone(), "bionic/libc/kernel/android/uapi".clone(), "bionic/libc/async_safe/include".clone()] {
+        for bdir in ["bionic/libc/include".clone(), "bionic/libc/kernel/uapi".clone(), "bionic/libc/kernel/android/uapi".clone(), "bionic/libc".clone(), "bionic/libc/async_safe/include".clone()] {
             let bpath: str = join_fs(c.top.clone(), bdir.clone())
             if exists_f(bpath.clone()) {
                 as_list.push("-I$bpath")
