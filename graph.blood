@@ -4312,7 +4312,7 @@ priv fn rro_companion_module(parent_module: Module, comp_base: str, partition: s
     comp
 }
 
-priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool>, product: str) -> Vec<Instance> {
+priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool>, product: str, all_vs: Vec<Variant>) -> Vec<Instance> {
     let out: Vec<Instance> = []
     let taken: Map<str, bool> = Map.new<str, bool>()
     let ti: u64 = 0u64
@@ -4382,12 +4382,50 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 taken.insert(comp_base.clone(), true)
                 known.insert(comp_base.clone(), true)
                 let comp_module: Module = companion_module(instances[idx].module, comp_base.clone(), backend.clone(), "", true)
-                out.push(Instance {
-                    module: comp_module,
-                    variant: instances[idx].variant.clone(),
-                    base: comp_base,
-                    ns: instances[idx].ns.clone(),
-                })
+                // AIDL C++ backend library: Soong wraps a cc_library
+                // whose srcs are the `<name>-cpp-source` generated
+                // sources and depends on libbinder/libutils.
+                if backend == "cpp" {
+                    comp_module.set_prop("srcs".clone(), .List([.Str(":${comp_base}-source".clone())]))
+                    let cpp_deps: Vec<Value> = []
+                    for dn in ["libbinder".clone(), "libutils".clone()] {
+                        if known.lookup(dn.clone()) is .Some(_) {
+                            cpp_deps.push(.Str(dn.clone()))
+                        }
+                    }
+                    if cpp_deps.len() > 0u64 {
+                        comp_module.set_prop("shared_libs".clone(), .List(cpp_deps))
+                    }
+                    // The cpp wrapper is a cc_library in Soong and
+                    // expands across the configured device/host
+                    // variants, not just the parent aidl_interface's
+                    // arch-less common variant.
+                    if all_vs.len() > 0u64 {
+                        for cv in all_vs.view_of() {
+                            let cmod: Module = comp_module.clone()
+                            out.push(Instance {
+                                module: cmod,
+                                variant: cv.clone(),
+                                base: comp_base.clone(),
+                                ns: instances[idx].ns.clone(),
+                            })
+                        }
+                    } else {
+                        out.push(Instance {
+                            module: comp_module,
+                            variant: instances[idx].variant.clone(),
+                            base: comp_base,
+                            ns: instances[idx].ns.clone(),
+                        })
+                    }
+                } else {
+                    out.push(Instance {
+                        module: comp_module,
+                        variant: instances[idx].variant.clone(),
+                        base: comp_base,
+                        ns: instances[idx].ns.clone(),
+                    })
+                }
             }
             // Cpp-analyzer companions (addCppAnalyzerLibrary):
             // `<name>-cpp-analyzer[-source]`, unversioned, when the
@@ -5271,7 +5309,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             si += 1
         }
     }
-    let companions: Vec<Instance> = synthesize_companions(instances, mut known, c.product.clone())
+    let companions: Vec<Instance> = synthesize_companions(instances, mut known, c.product.clone(), c.variants())
     for comp in move companions {
         instances.push(comp)
     }

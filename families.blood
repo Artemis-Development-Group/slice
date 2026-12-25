@@ -993,6 +993,12 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
         return ["${gen_dir(c, inst)}/${inst.base}.srcjar"]
     }
     if kind == "aidl_interface" {
+        // Graph cpp companion (`<name>-cpp`) is Soong's cc_library
+        // wrapper around the generated cpp sources; the `-source`
+        // companion and the bare interface keep codegen outputs.
+        if m.str_prop("_companion_backend", "") == "cpp" && !m.bool_prop("_companion_source", false) {
+            return [cc_shared_path(c, inst)]
+        }
         return aidl_interface_outputs_c(g, idx, c, mut cache)?
     }
     if kind == "hidl_interface" {
@@ -7280,10 +7286,28 @@ priv fn emit_aidl_interface_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config,
     } else {
         aidl_default_backends()
     }
+    let gd: str = gen_dir(c, inst)
+    // Graph cpp companion (`<name>-cpp`, not `-source`): Soong's
+    // cc_library wrapper compiling the generated cpp sources. Emit
+    // cc shared-library edges over the `<name>-cpp-source` outputs.
+    if companion_backend(m) == "cpp" && !m.bool_prop("_companion_source", false) {
+        let src_base: str = "${inst.base}-source".clone()
+        let src_gd: str = match find_inst_dep(g, idx, ":${src_base}".clone(), c) {
+            .Some(sidx) => gen_dir(c, g.instances[sidx]),
+            .None => "${dir_part(gd.clone())}/$src_base",
+        }
+        let cc_m: Module = m.clone()
+        cc_m.kind = "cc_library_shared".clone()
+        cc_m.set_prop("cflags".clone(), .List([.Str("-I${src_gd}/cpp".clone()), .Str("-I$src_gd".clone())]))
+        let sstat: EmitStat = emit_cc_flavour_c(mut w, g, idx, c, mut cache, cc_m, false, true)?
+        stat.edges += sstat.edges
+        stat.unknown += sstat.unknown
+        stat.partial += sstat.partial
+        return stat
+    }
     let srcs: Vec<str> = aidl_interface_srcs_c(g, idx, c, mut cache)?
     let dirs: Vec<str> = aidl_include_dirs_c(g, idx, c, mut cache)?
     let flags: str = include_flags_text(dirs)
-    let gd: str = gen_dir(c, inst)
     for ver in aidl_versions(m) {
         let vd: str = aidl_version_dir(gd.clone(), ver.clone())
         for b in use_backends.view_of() {
