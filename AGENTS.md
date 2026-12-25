@@ -30,13 +30,22 @@ registry staging, combined wrapper subninjas the Kati manifest).
   `/tmp/opencode/diffharness2/diff3.py`, outputs `out-gsi/`).
   Biggest gaps: api-txt synthesis (5,470), vndk-versioned naming
   (3,718), `*_defaults` info entries (2,068), hidl companion naming.
-- Compile-at-scale in progress (blockers 82–106): manifest parses
-  under ninja; host `liblog.so` builds; device cc closures
+- Compile-at-scale in progress (blockers 82–145): manifest parses
+  under ninja; host `liblog.so` builds; device `liblog` closure
   compiling/linking through the bionic bootstrap (implicit
   toolchain deps, platform `-nostdlibinc` includes,
-  `androideabi10000` triples). Mini fixtures + leaf targets
-  (`mkbootfs`, `fastboot`, `zlib_bench`, `mkbootimg`, arm64 `libz.so`)
-  compile. Full-image compilation is NOT yet done.
+  `androideabi10000` triples, rust sysroot bootstrap via shipped
+  toolchain rlibs). Mini fixtures + leaf targets (`mkbootfs`,
+  `fastboot`, `zlib_bench`, `mkbootimg`, arm64 `libz.so`) compile.
+  Full-image compilation is NOT yet done.
+- Handoff (2026-12-24): compile smoke loop is `slice --force
+  --product artemis_gsi_a64 --top <GSI tree> liblog` (targeted,
+  ~1–2 min) then `ninja -f out/combined-artemis_gsi_a64.ninja
+  liblog` from the tree root (tools resolve from tree prebuilts;
+  no PATH setup needed). Frontier: finish `liblog` device link,
+  then `libbase`, then larger targets (apexd, java subset).
+  Swarm/subagents are allowed again (user lifted the earlier
+  no-swarm constraint when switching models for usage reasons).
 - Git: `origin` = Artemis-Development-Group/slice, commits authored
   as GuestyMC (git config already set). **Never commit
   `.slice-trial/`** (toolchains, reference clone, multi-GB trial
