@@ -4569,7 +4569,12 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     // Device C++ compiles need the clang-prebuilt libc++ headers
     // explicitly (Soong passes -nostdlibinc + these -I paths; an
     // --sysroot alone does not surface the platform c++/v1 here).
-    if inst.variant.os == "android" {
+    // Only for libc++-STL modules: stl:none/bionic-internal
+    // modules (libc_bionic) compile against bionic headers only,
+    // and libc++ dirs would shadow <stdatomic.h> breaking them.
+    let stl_val: str = m.str_prop("stl", "")
+    let want_libcpp_includes: bool = stl_val == "libc++" || stl_val == "c++_shared" || stl_val == "ndk_libc++_shared" || stl_val == "libc++_static" || stl_val == "c++_static" || stl_val == "ndk_libc++_static" || stl_val.len() == 0u64
+    if inst.variant.os == "android" && want_libcpp_includes {
         let clang_root: str = clang_prebuilt_root(c)
         if clang_root.len() > 0u64 {
             let p1: str = join_fs(join_fs(join_fs(join_fs(clang_root.clone(), "android_libc++"), "platform"), llvm_arch_dir(inst.variant.arch.clone())), "include/c++/v1")
