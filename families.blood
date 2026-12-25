@@ -8209,7 +8209,7 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     }
     if m.bool_prop("no_stdlibs", false) {
         for cn in ["libcore.rust_sysroot".clone(), "liballoc.rust_sysroot".clone(), "libcompiler_builtins.rust_sysroot".clone()] {
-            if !all_dep_names.contains(cn.clone()) {
+            if cn.clone() != m.name.clone() && !all_dep_names.contains(cn.clone()) {
                 all_dep_names.push(cn.clone())
             }
         }

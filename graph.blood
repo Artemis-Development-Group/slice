@@ -3132,7 +3132,7 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
         // rustc invocations cannot resolve `core`.
         if m.kind.clone().starts_with("rust_") && m.bool_prop("no_stdlibs", false) {
             for cn in ["libcore.rust_sysroot".clone(), "liballoc.rust_sysroot".clone(), "libcompiler_builtins.rust_sysroot".clone()] {
-                if !out.contains(cn.clone()) && known.lookup(cn.clone()) is .Some(_) {
+                if cn.clone() != m.name.clone() && !out.contains(cn.clone()) && known.lookup(cn.clone()) is .Some(_) {
                     out.push(cn.clone())
                 }
             }
