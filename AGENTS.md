@@ -163,9 +163,10 @@ fix the top blocker, repeat:
    HIDL companions graph-side, packaging/dist/image assembly.
 5. ✅ Kati invocation verified against real product-config runs
    (ckati from the tree on both test trees). Per-package Ninja
-   shards, finder cache, generation perf (emit sequential render
-   was the hot spot — now parallel for all sizes; glob expansion
-   in `module_outputs`/`src_files` remains a known cost).
+   shards, finder cache, generation perf (emit is the hot spot:
+   sequential render ~84s of ~143s slice-time idle; parallel
+   render measured slower + 21 GiB RSS, reverted — glob expansion
+   in `module_outputs`/`src_files` is the known remaining cost).
 
 Strict-probe loop (round 9 onward): one blocker at a time — run a
 strict probe, fix only the top blocker, re-probe. Always
