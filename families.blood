@@ -8481,8 +8481,60 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
             externs.push("-L ${ninja_escape(libdir.clone())}")
         }
     }
+    // Proc-macro crates need the shipped libproc_macro extern
+    // under --sysroot=/dev/null (rust/builder.go).
+    if crate_type_of(kind.clone()) == "proc-macro" && c.rustc.ends_with("/bin/rustc") {
+        let troot: str = dir_part(dir_part(c.rustc.clone()).clone())
+        let pdir: str = join_fs(join_fs(join_fs(troot.clone(), "lib/rustlib"), rust_target_triple(c, inst.variant)), "lib")
+        let pentries: Vec<std.sys.DirEntry> = try {
+            list_f(pdir.clone())?
+        } catch {
+            Fault { .. } => [],
+        }
+        for pe in pentries.view_of() {
+            if pe.name.clone().starts_with("libproc_macro-") && pe.name.clone().ends_with(".so") {
+                let ppath: str = join_fs(pdir.clone(), pe.name.clone())
+                externs.push("--extern proc_macro=${ninja_escape(ppath.clone())}")
+                implicit.push(ppath.clone())
+                break
+            }
+        }
+    }
+    // Cargo-compat env vars (rust/builder.go rustEnvVars).
+    let rust_env: Vec<str> = []
+    if c.rustc.ends_with("/bin/rustc") {
+        let rver: str = base_part(dir_part(dir_part(c.rustc.clone()).clone()))
+        if rver.len() > 0u64 {
+            rust_env.push("ANDROID_RUST_VERSION=$rver")
+        }
+    }
+    if m.bool_prop("cargo_env_compat", false) {
+        let cn0: str = crate_name_of(inst)
+        rust_env.push("CARGO_CRATE_NAME=$cn0")
+        rust_env.push("CARGO_MANIFEST_DIR=${m.dir}")
+        rust_env.push("CARGO_PKG_NAME=$cn0")
+        let pkgv: str = m.str_prop("cargo_pkg_version", "")
+        if pkgv.len() > 0u64 {
+            rust_env.push("CARGO_PKG_VERSION=$pkgv")
+            let parts: Vec<str> = split_on(pkgv.clone(), ".")
+            if parts.len() > 0u64 {
+                rust_env.push("CARGO_PKG_VERSION_MAJOR=${parts[0].clone()}")
+            }
+            if parts.len() > 1u64 {
+                rust_env.push("CARGO_PKG_VERSION_MINOR=${parts[1].clone()}")
+            }
+            if parts.len() > 2u64 {
+                rust_env.push("CARGO_PKG_VERSION_PATCH=${parts[2].clone()}")
+            }
+        }
+        if kind.clone().contains("binary") {
+            rust_env.push("CARGO_BIN_NAME=${inst.base}")
+        }
+        rust_env.push("SOONG_RUST_GEN_DIR=$gd")
+    }
     let out: str = rust_output(c, inst)
     write_edge_imp(mut w, [out], "slice_rustc", ins, implicit, [
+        Prop { name: "env", value: .Str(shell_join_flags(rust_env.clone())) },
         Prop { name: "target", value: .Str(rust_target_triple(c, inst.variant)) },
         Prop { name: "edition", value: .Str(edition) },
         Prop { name: "crate_type", value: .Str(crate_type_of(m.kind.clone())) },

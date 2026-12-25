@@ -431,7 +431,7 @@ pub fn ninja_rules_text(c: Config) -> str {
     b.push_str("    command = mkdir -p \u{24}\u{24}(dirname \u{24}out) && \u{24}jar cf \u{24}out -C \u{24}classesdir .\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_rustc\n")
-    b.push_str("    command = \u{24}rustc --edition=\u{24}edition --crate-type \u{24}crate_type --crate-name \u{24}crate_name \u{24}rustflags -C opt-level=\u{24}opt_level \u{24}in -o \u{24}out \u{24}externs\n")
+    b.push_str("    command = env \u{24}env \u{24}rustc --target=\u{24}target --sysroot=/dev/null --edition=\u{24}edition --crate-type \u{24}crate_type --crate-name \u{24}crate_name \u{24}rustflags -C opt-level=\u{24}opt_level \u{24}in -o \u{24}out \u{24}externs\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_python_zip\n")
     b.push_str("    command = if [ -n \"\u{24}main_py\" ] && [ -f \"\u{24}srcdir/\u{24}main_py\" ]; then cp \"\u{24}srcdir/\u{24}main_py\" \u{24}srcdir/__main__.py; fi && \u{24}python3 -m zipapp \u{24}srcdir -o \u{24}out -p \"/usr/bin/env python3\" && chmod +x \u{24}out\n")
