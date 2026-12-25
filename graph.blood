@@ -2168,6 +2168,10 @@ priv fn apply_defaults_frozen(move m_in: Module, index: Map<str, u64>, templates
 /// platform copy of sdk-split modules, `enabled: false` dropped.
 /// Shared by the sequential and parallel instance-building paths.
 priv fn expand_module_instances(move base: Module, c: Config, all_variants: Vec<Variant>, hostv: Variant, registry: Map<str, ConfigType>, ns_defs: Map<str, Vec<str>>) -> Vec<Instance> fails { Fault } {
+    // Normalize custom kinds (bionic_cc_library) to their
+    // registered module_type so emit/outputs dispatch on the
+    // effective kind downstream.
+    base.kind = effective_module_kind(base.kind.clone(), base.dir.clone(), registry)
     let out: Vec<Instance> = []
     let vs: Vec<Variant> = variants_for(base, c, all_variants, hostv, registry)
     let has_sdk_split: bool = false
