@@ -4370,6 +4370,22 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         cflags_c.push(f.clone())
         cflags_cpp.push(f.clone())
     }
+    // Device C++ compiles need the clang-prebuilt libc++ headers
+    // explicitly (Soong passes -nostdlibinc + these -I paths; an
+    // --sysroot alone does not surface the platform c++/v1 here).
+    if inst.variant.os == "android" {
+        let clang_root: str = clang_prebuilt_root(c)
+        if clang_root.len() > 0u64 {
+            let p1: str = join_fs(join_fs(join_fs(join_fs(clang_root.clone(), "android_libc++"), "platform"), llvm_arch_dir(inst.variant.arch.clone())), "include/c++/v1")
+            if exists_f(p1.clone()) {
+                cflags_cpp.push("-I$p1")
+            }
+            let p2: str = join_fs(join_fs(clang_root.clone(), "include"), "c++/v1")
+            if exists_f(p2.clone()) {
+                cflags_cpp.push("-I$p2")
+            }
+        }
+    }
     cflags_c.push("-Wno-unknown-warning-option")
     cflags_cpp.push("-Wno-unknown-warning-option")
     // NO_OVERRIDE_GLOBAL_CFLAGS is no longer appended per edge: it
