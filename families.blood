@@ -3275,9 +3275,20 @@ pub fn cxx_tool_for(c: Config, v: Variant) -> str {
 }
 
 /// `--sysroot=<path>` for Android variants when configured.
-pub fn sysroot_flag(c: Config, v: Variant) -> str {
+pub fn sysroot_flag(c: Config, v: Variant) -> str needs { std.sys.Fs } {
     if v.os == "android" && c.android_sysroot.len() > 0 {
         ninja_escape("--sysroot=${c.android_sysroot}")
+    } else if v.os == "linux" && c.top.len() > 0u64 && exists_f(join_fs(c.top.clone(), "prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8/sysroot")) {
+        // Soong x86_linux_host.go: host glibc toolchain/sysroot
+        // (also provides the 32-bit i386-linux-gnu/gnu/stubs-32.h
+        // for linux_x86 cross-host variants).
+        let root: str = join_fs(c.top.clone(), "prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8")
+        let extra: str = if v.arch.clone() == "x86" {
+            "-m32 -msse3 -march=prescott -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE=1 -B${root}/lib/gcc/x86_64-linux/4.8.3/32 -L${root}/lib/gcc/x86_64-linux/4.8.3/32 -L${root}/x86_64-linux/lib32".clone()
+        } else {
+            "-m64 -B${root}/lib/gcc/x86_64-linux/4.8.3 -L${root}/lib/gcc/x86_64-linux/4.8.3 -L${root}/x86_64-linux/lib64".clone()
+        }
+        ninja_escape("--gcc-toolchain=$root --sysroot ${root}/sysroot $extra")
     } else if v.os == "windows" && c.top.len() > 0u64 {
         // Soong cc/config/x86_windows_host.go: mingw sysroot at
         // prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8/
@@ -4549,6 +4560,27 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         cflags_c.push("-fPIC")
         cflags_cpp.push("-fPIC")
     }
+    // Device C++ compiles need the clang-prebuilt libc++ headers
+    // explicitly (Soong passes -nostdlibinc + these -isystem paths),
+    // and they must precede bionic's C headers so libc++'s own
+    // <string.h> wrapper is found before bionic's (libc++ #include_next
+    // scheme). Only for libc++-STL modules: stl:none/bionic-internal
+    // modules (libc_bionic) compile against bionic headers only.
+    let stl_val: str = m.str_prop("stl", "")
+    let want_libcpp_includes: bool = stl_val == "libc++" || stl_val == "c++_shared" || stl_val == "ndk_libc++_shared" || stl_val == "libc++_static" || stl_val == "c++_static" || stl_val == "ndk_libc++_static" || stl_val.len() == 0u64
+    if inst.variant.os == "android" && want_libcpp_includes {
+        let clang_root0: str = clang_prebuilt_root(c)
+        if clang_root0.len() > 0u64 {
+            let p1: str = join_fs(join_fs(join_fs(join_fs(clang_root0.clone(), "android_libc++"), "platform"), llvm_arch_dir(inst.variant.arch.clone())), "include/c++/v1")
+            if exists_f(p1.clone()) {
+                cflags_cpp.push("-isystem $p1")
+            }
+            let p2: str = join_fs(join_fs(clang_root0.clone(), "include"), "c++/v1")
+            if exists_f(p2.clone()) {
+                cflags_cpp.push("-isystem $p2")
+            }
+        }
+    }
     // Device compiles are platform-style (Soong): -nostdlibinc
     // plus explicit bionic include dirs; an NDK --sysroot alone
     // surfaces the wrong (API-frozen) headers.
@@ -4557,6 +4589,23 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         for wf in ["-nostdinc++".clone(), "-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS=".clone(), "-D_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS=".clone(), "-D_LIBCPP_HAS_THREAD_API_WIN32=1".clone()] {
             cflags_cpp.push(wf.clone())
         }
+    }
+    if inst.variant.os == "linux" && want_libcpp_includes {
+        // Soong cc/stl.go: non-bionic host uses libc++ headers only
+        // (-nostdinc++) from clang prebuilts.
+        let clang_root_l: str = clang_prebuilt_root(c)
+        if clang_root_l.len() > 0u64 {
+            let triple_l: str = llvm_host_triple("linux".clone(), inst.variant.arch.clone())
+            let tdir: str = join_fs(join_fs(join_fs(clang_root_l.clone(), "include"), triple_l), "c++/v1")
+            if exists_f(tdir.clone()) {
+                cflags_cpp.push("-isystem $tdir")
+            }
+            let gdir: str = join_fs(join_fs(clang_root_l.clone(), "include"), "c++/v1")
+            if exists_f(gdir.clone()) {
+                cflags_cpp.push("-isystem $gdir")
+            }
+        }
+        cflags_cpp.push("-nostdinc++".clone())
     }
     if inst.variant.os == "android" {
         // Soong cc/config/global.go deviceGlobalCflags sets
@@ -4609,27 +4658,6 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     for f in exp {
         cflags_c.push(f.clone())
         cflags_cpp.push(f.clone())
-    }
-    // Device C++ compiles need the clang-prebuilt libc++ headers
-    // explicitly (Soong passes -nostdlibinc + these -I paths; an
-    // --sysroot alone does not surface the platform c++/v1 here).
-    // Only for libc++-STL modules: stl:none/bionic-internal
-    // modules (libc_bionic) compile against bionic headers only,
-    // and libc++ dirs would shadow <stdatomic.h> breaking them.
-    let stl_val: str = m.str_prop("stl", "")
-    let want_libcpp_includes: bool = stl_val == "libc++" || stl_val == "c++_shared" || stl_val == "ndk_libc++_shared" || stl_val == "libc++_static" || stl_val == "c++_static" || stl_val == "ndk_libc++_static" || stl_val.len() == 0u64
-    if inst.variant.os == "android" && want_libcpp_includes {
-        let clang_root: str = clang_prebuilt_root(c)
-        if clang_root.len() > 0u64 {
-            let p1: str = join_fs(join_fs(join_fs(join_fs(clang_root.clone(), "android_libc++"), "platform"), llvm_arch_dir(inst.variant.arch.clone())), "include/c++/v1")
-            if exists_f(p1.clone()) {
-                cflags_cpp.push("-isystem $p1")
-            }
-            let p2: str = join_fs(join_fs(clang_root.clone(), "include"), "c++/v1")
-            if exists_f(p2.clone()) {
-                cflags_cpp.push("-isystem $p2")
-            }
-        }
     }
     if inst.variant.arch == "arm" && inst.variant.os == "android" {
         for armf in ["-mthumb", "-Os", "-fomit-frame-pointer", "-msoft-float", "-march=armv7-a", "-mfloat-abi=softfp", "-mfpu=neon"] {
@@ -4874,6 +4902,15 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         }
     }
     let ld: Vec<str> = dedup_strs(flag_list(m, ["ldflags"]))
+    if inst.variant.os == "linux" {
+        // Soong cc/stl.go + linker.go: non-bionic host links libc++
+        // explicitly and adds -ldl -lpthread -lm -lrt globally.
+        for lf in ["-nostdlib++".clone(), "-ldl".clone(), "-lpthread".clone(), "-lm".clone(), "-lrt".clone()] {
+            if !ld.contains(lf.clone()) {
+                ld.push(lf.clone())
+            }
+        }
+    }
     if inst.variant.os == "windows" {
         // Soong stl.go + config/x86_windows_host.go: static libc++
         // suppresses driver stdlib, and WindowsLdflags adds the
@@ -5645,6 +5682,47 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     for sp in dedup_strs(static_ins).view_of() {
         if !wholes.contains(sp.clone()) && !absorbed.contains(sp.clone()) {
             final_static.push(sp.clone())
+        }
+    }
+    // Soong cc/linker.go: bionic links append compiler-rt builtins
+    // (libclang_rt.builtins-exported) last on the link line unless
+    // the module opts out via nocrt/no_libcrt.
+    let bionic_linking: bool = m.kind.clone() == "cc_library" || m.kind.clone() == "cc_library_shared" || m.kind.clone() == "cc_library_host_shared" || m.kind.clone() == "cc_binary" || m.kind.clone() == "cc_binary_host" || m.kind.clone() == "cc_test" || m.kind.clone() == "cc_test_host" || m.kind.clone() == "cc_benchmark" || m.kind.clone() == "cc_benchmark_host" || m.kind.clone() == "cc_aconfig_library"
+    if inst.variant.os == "android" && bionic_linking && !m.bool_prop("nocrt", false) && !m.bool_prop("no_libcrt", false) && !m.kind.clone().contains("static") {
+        match find_inst(g, inst.variant, "libclang_rt.builtins-exported".clone(), c) {
+            .Some(bidx) => {
+                let bp: str = cc_static_path(c, g.instances[bidx])
+                if !final_static.contains(bp.clone()) && !wholes.contains(bp.clone()) {
+                    final_static.push(bp)
+                }
+            },
+            .None => (),
+        }
+    }
+    // Soong cc/linker.go: non-bionic linux host links append the
+    // compiler-rt builtins static archive (UnexportedStaticLibs).
+    if inst.variant.os == "linux" && bionic_linking && !m.kind.clone().contains("static") {
+        let root_l: str = clang_prebuilt_root(c)
+        if root_l.len() > 0u64 {
+            let clang_lib_l: str = join_fs(join_fs(root_l.clone(), "lib"), "clang")
+            let vers_l: Vec<str> = []
+            let ventries_l: Vec<std.sys.DirEntry> = try {
+                list_f(clang_lib_l.clone())?
+            } catch {
+                Fault { .. } => [],
+            }
+            for ve in ventries_l.view_of() {
+                if ve.kind is .Dir {
+                    vers_l.push(ve.name.clone())
+                }
+            }
+            vers_l.sort()
+            if vers_l.len() > 0u64 {
+                let hp: str = join_fs(join_fs(join_fs(join_fs(clang_lib_l.clone(), vers_l[vers_l.len() - 1u64].clone()), "lib"), llvm_host_triple("linux".clone(), inst.variant.arch.clone())), "libclang_rt.builtins.a")
+                if exists_f(hp.clone()) && !final_static.contains(hp.clone()) && !wholes.contains(hp.clone()) {
+                    final_static.push(hp)
+                }
+            }
         }
     }
     // Soong cc/linker.go: every Windows link appends libwinpthread
@@ -8575,8 +8653,20 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
     let is_generic_pre: bool = (kind0.starts_with("prebuilt_") || kind0 == "prebuilt" || kind0 == "prebuilt_host") && !is_cc_pre
     let dsts: Vec<str> = eff_list_prop(m, vfields.clone(), "dsts")
     let installable0: bool = m.bool_prop("installable", true)
+    let srcs_eff: Vec<str> = eff_list_prop(m, vfields.clone(), "srcs")
+    // cc_prebuilt_library*: a single src copies to the canonical
+    // cc static/shared library path (Soong cc/prebuilt.go), not the
+    // module-relative src path.
+    let cc_lib_pre: bool = is_cc_pre && (kind0 == "cc_prebuilt_library" || (kind0.contains("library") && (kind0.contains("shared") || kind0.contains("static"))))
+    let cc_canonical_dest: str = if !cc_lib_pre || srcs_eff.len() != 1u64 {
+        "".clone()
+    } else if kind0.contains("static") {
+        cc_static_path(c, inst)
+    } else {
+        cc_shared_path(c, inst)
+    }
     let dst_idx: u64 = 0u64
-    for pat in eff_list_prop(m, vfields.clone(), "srcs") {
+    for pat in srcs_eff {
         if pat.starts_with(":") || pat.contains(":") {
             for o in ref_outputs_c(g, inst.variant, pat.clone(), c, mut cache)? {
                 let d2: str = ""
@@ -8596,6 +8686,8 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
                     } else {
                         d2 = "$gd/${sanitize_rel(fname_part.clone())}"
                     }
+                } else if cc_canonical_dest.len() > 0u64 {
+                    d2 = cc_canonical_dest.clone()
                 } else {
                     d2 = "$gd/${sanitize_rel(o.clone())}"
                 }
@@ -8624,6 +8716,8 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
                     } else {
                         d3 = "$gd/${sanitize_rel(fname_part2.clone())}"
                     }
+                } else if cc_canonical_dest.len() > 0u64 {
+                    d3 = cc_canonical_dest.clone()
                 } else {
                     d3 = "$gd/${sanitize_rel(module_rel(m.dir, f.clone()))}"
                 }
