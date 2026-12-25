@@ -370,6 +370,9 @@ pub fn Config.cc_target(c: Config, v: Variant) -> str from {} {
         if v.arch == "x86_64" {
             return "x86_64-pc-windows-msvc"
         }
+        if v.arch == "x86" {
+            return "i686-pc-windows-msvc"
+        }
         return v.arch.clone()
     }
     if v.os == "darwin" || v.os == "macos" {
