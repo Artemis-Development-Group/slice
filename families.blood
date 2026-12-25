@@ -4576,7 +4576,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     // driver's own sysroot crt search (absent in platform builds).
     let crt_begin: str = ""
     let crt_end: str = ""
-    if inst.variant.os == "android" {
+    if inst.variant.os == "android" && !m.bool_prop("nocrt", false) {
         match find_inst(g, inst.variant, "crtbegin_so".clone(), c) {
             .Some(cidx) => {
                 if cidx != idx {
@@ -4601,7 +4601,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         }
     }
     let ld: Vec<str> = dedup_strs(flag_list(m, ["ldflags"]))
-    if crt_begin.len() > 0u64 && !ld.contains("-nostdlib".clone()) {
+    if (crt_begin.len() > 0u64 || m.bool_prop("nocrt", false)) && !ld.contains("-nostdlib".clone()) {
         ld.push("-nostdlib".clone())
     }
     // Variant sanitize/LTO, STL ("none" -> -nostdlib++) and the
