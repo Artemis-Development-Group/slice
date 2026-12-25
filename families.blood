@@ -5124,31 +5124,15 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     stat
 }
 
-/// Strips `//pkg:libfoo` / `:libfoo` / `libfoo:libfoo.so{...}`
-/// forms used in rustlibs/rlibs to the bare module name.
-priv fn rust_dep_bare(name: str) -> str {
-    let s: str = name.clone()
-    let s: str = if s.starts_with("//") {
-        match find_str(s.clone(), ":".clone()) {
-            .Some(ci) => s[(ci + 1)..s.len()].clone(),
-            .None => s,
-        }
-    } else {
-        s
-    }
-    let s: str = if s.starts_with(":") { s[1..s.len()].clone() } else { s }
-    before_colon(s.clone())
-}
-
 /// Transitive rust rlib closure of the linking module's
 /// whole_static_libs: Soong's rust linker adds every transitive
 /// rustlib/stdlib rlib to the C/C++ link line's --whole-archive
 /// list (core::*, rust_eh_personality, ICU crates for bionic).
-priv fn cc_rust_rlib_closure_c(g: Graph, inst: Instance, m: Module, c: Config) -> Vec<str> {
+priv fn cc_rust_rlib_closure_c(g: Graph, idx: u64, inst: Instance, m: Module, c: Config) -> Vec<str> {
     let out: Vec<str> = []
     let seen: Map<u64, bool> = Map.new<u64, bool>()
     for name in m.list_prop("whole_static_libs") {
-        match find_inst(g, inst.variant, name.clone(), c) {
+        match find_inst_dep(g, idx, name.clone(), c) {
             .Some(didx) => collect_rust_rlibs_c(g, didx, c, mut out, mut seen),
             .None => (),
         }
@@ -5168,16 +5152,39 @@ priv fn collect_rust_rlibs_c(g: Graph, idx: u64, c: Config, mut out: Vec<str>, m
             out.push(rp.clone())
         }
     }
-    for key in ["rustlibs", "rlibs", "stdlibs", "no_std_rlibs"] {
+    // Mirror emit_rust_c compilerDeps (including injected corelibs
+    // for no_stdlibs crates) so the link closure matches rustc's.
+    let all_dep_names: Vec<str> = []
+    for key in ["rustlibs", "rlibs", "stdlibs", "no_std_rlibs", "whole_static_libs"] {
         for name in inst.module.list_prop(key) {
-            let bare: str = rust_dep_bare(name.clone())
-            if bare.len() == 0u64 {
-                continue
+            all_dep_names.push(rust_dep_name(name.clone()))
+        }
+    }
+    if inst.module.bool_prop("no_stdlibs", false) {
+        let corelibs: Vec<str> = []
+        if inst.base != "libcompiler_builtins.rust_sysroot" && inst.base != "libcore.rust_sysroot" && inst.base != "liballoc.rust_sysroot" {
+            for cn in ["libcore.rust_sysroot".clone(), "liballoc.rust_sysroot".clone(), "libcompiler_builtins.rust_sysroot".clone()] {
+                corelibs.push(cn.clone())
             }
-            match find_inst(g, inst.variant, bare, c) {
-                .Some(didx) => collect_rust_rlibs_c(g, didx, c, mut out, mut seen),
-                .None => (),
+        } else if inst.base == "libcore.rust_sysroot" {
+            corelibs.push("libcompiler_builtins.rust_sysroot".clone())
+        } else if inst.base == "liballoc.rust_sysroot" {
+            corelibs.push("libcore.rust_sysroot".clone())
+            corelibs.push("libcompiler_builtins.rust_sysroot".clone())
+        }
+        for cn in corelibs.view_of() {
+            if cn.clone() != inst.base.clone() && !all_dep_names.contains(cn.clone()) {
+                all_dep_names.push(cn.clone())
             }
+        }
+    }
+    for name in all_dep_names.view_of() {
+        if name.len() == 0u64 {
+            continue
+        }
+        match rust_dep_instance(g, idx, inst, name.clone(), c) {
+            .Some(didx) => collect_rust_rlibs_c(g, didx, c, mut out, mut seen),
+            .None => (),
         }
     }
 }
@@ -5498,7 +5505,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
             wholes.push(rp.clone())
         }
     }
-    for rp in cc_rust_rlib_closure_c(g, inst, m, c).view_of() {
+    for rp in cc_rust_rlib_closure_c(g, idx, inst, m, c).view_of() {
         if !wholes.contains(rp.clone()) {
             wholes.push(rp.clone())
         }
