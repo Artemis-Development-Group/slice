@@ -4927,6 +4927,23 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     if wholes_d.len() > 0 {
         libflags.push("-Wl,--whole-archive ${join_strs(escape_paths(wholes_d.view_of()), " ")} -Wl,--no-whole-archive")
     }
+    // `system_shared_libs: []` suppresses -l system flags on
+    // this module's link line (Soong libc/ld-android style).
+    if m.has_prop("system_shared_libs") && m.list_prop("system_shared_libs").len() == 0u64 {
+        let kept_flags: Vec<str> = []
+        for lf in libflags.view_of() {
+            let pfx: Vec<str> = split_on(lf.clone(), " ")
+            let kept_toks: Vec<str> = []
+            for tok in pfx.view_of() {
+                if tok.starts_with("-l") && tok.len() > 2u64 {
+                    continue
+                }
+                kept_toks.push(tok.clone())
+            }
+            kept_flags.push(join_strs(kept_toks, " "))
+        }
+        libflags = kept_flags
+    }
     let libs_text: str = join_strs(dedup_strs(libflags), " ")
     if cpp_flags_list.len() > 0 || m.has_prop("cpp_std") {
         has_cpp = true
