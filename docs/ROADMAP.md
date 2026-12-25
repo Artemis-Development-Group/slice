@@ -82,9 +82,12 @@ was designed so each item slots in without restructuring.
   `soong_api.zip`); combined manifest subninjas the Kati manifest;
   autogen RRO companions; `rust_proc_macro`/`rust_bindgen` host
   variants; `prefer:false` prebuilt shadowing; STL as a real graph
-  dep. Compile-at-scale is now the active front (blockers 82–106):
+  dep. Compile-at-scale is now the active front (blockers 82–186):
   manifest parses under ninja, host `liblog.so` builds, device
-  `liblog` closure compiling/linking through the bionic bootstrap.
+  `libc.so` links through the bionic bootstrap (whole-archive
+  merging, `target.bionic`, rust rlib closure + named allocator-shim
+  partial gap, platform `libc++abi.a`), and device `libm.so` is the
+  current frontier (armv7 nested `soft_ceil_floor` arch config).
 
 ## Parity work remaining
 
@@ -185,7 +188,7 @@ Slice-only names (9,193), mostly naming-scheme mirrors of the
 above plus per-module license stubs (2,558) Soong names
 differently.
 
-Compile-at-scale failure log (blockers 82–115, all fixed):
+Compile-at-scale failure log (blockers 82–186, all fixed):
 manifest `$`-escapes; prebuilt shared/static srcs; cross-host
 `target.host` disabling; implicit toolchain deps
 (`libc/libm/libdl`, crtbegin/crtend) + `prefer:false` shadowing;
@@ -194,10 +197,25 @@ platform `-nostdlibinc` + bionic/clang includes (order matters:
 libc++ dirs before bionic C dirs, bionic as `-isystem`);
 `androideabi10000` triples; default `-std=gnu23/gnu++20`;
 `$(in)` excludes tool outputs; shell-quoting of flag tokens;
-`nocrt` modules skip graph crt inputs. Remaining known compile
-gaps are encounter-driven (next targets: `libbase` closure,
-then apexd/java subset); each new failure gets a numbered
-blocker commit and an entry here if it generalizes.
+`nocrt` modules skip graph crt inputs. Bionic bootstrap slice
+(blockers 157–186): `clang_prebuilt_root` top-relative `c.cc`
+resolution; clang `lib/clang/<ver>/lib/linux/<arch>` prebuilt
+layout; `-nodefaultlibs -nostdlib` for platform links; skipping rust
+rlibs in `cc_ar` object collection; `system_shared_libs: []`
+suppressing `-l` syslibs; recursive `whole_static_libs` object
+merging with absorbed proxies excluded (flattened rlib-only whole
+closure); `--whole-archive` inputs as implicit Ninja deps; mingw
+cross sysroot + clang libc++ headers for `windows_x86`; device
+`-D_FORTIFY_SOURCE=3` (with module `-U` opt-out); `target.bionic`
+matching Android variants; in-graph `libdl.so` on device links; rust
+`compilerDeps` + injected `no_stdlibs` corelibs and shipped
+`libstd.rlib` in the rlib closure; `-Wl,--allow-multiple-definition`
+for `rust_begin_unwind`; named `rust_alloc_shim` partial gap +
+platform `libc++abi.a` link. Remaining known compile gaps are
+encounter-driven (current: `libm.so` armv7 nested
+`arch.arm.soft_ceil_floor` config; next targets: `libbase`
+closure, then apexd/java subset); each new failure gets a
+numbered blocker commit and an entry here if it generalizes.
 
 Cold-start dependencies (named, to be removed): product
 variables fall back to a prior Soong build's
@@ -239,14 +257,16 @@ synthesized-name scheme differences, so logical coverage is
 higher than the raw recall. Differ:
 `/tmp/opencode/diffharness2/diff3.py` (outputs in `out-gsi/`).
 
-Compile-at-scale (in progress, blockers 82–106 cleared): manifest
+Compile-at-scale (in progress, blockers 82–186 cleared): manifest
 parses under ninja; host `liblog.so` builds with tree clang;
-device `liblog` closure compiling/linking through the bionic
-bootstrap (implicit toolchain deps land as real graph deps;
-platform-style `-nostdlibinc` + bionic/clang includes;
-`androideabi10000` triples). Remaining against this tree:
+device `libc.so` links through the bionic bootstrap (whole-archive
+object merging, `target.bionic` conditionals, in-graph `libdl.so`,
+rust rlib closure + named `rust_alloc_shim` partial gap +
+`libc++abi.a`); device `libm.so` link is next (armv7 nested
+`arch.arm.soft_ceil_floor` config missing its source filegroup).
+Remaining against this tree:
 
-- Finish compile-at-scale: `liblog`/`libbase` closures, then
+- Finish compile-at-scale: `libm.so`, `libbase` closure, then
   larger targets (apexd, java/framework subset), fixing emitter
   gaps as they surface (genrule tools, rust links, python/sh,
   header propagation).

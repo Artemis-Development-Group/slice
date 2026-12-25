@@ -11,7 +11,7 @@ Ninja manifest. Goals: 100% Soong parity, faster than Soong,
 
 Strict full-tree generation is complete on two trees (artemisOS
 no-product, and the `artemis_gsi_a64` build tree at
-`/run/media/guesty/ArtemisBuild/.../tree`), ~106 numbered blockers
+`/run/media/guesty/ArtemisBuild/.../tree`), ~186 numbered blockers
 fixed in total (see `git log`; HEAD moves fast — do not pin a hash
 here). Kati delegation is fully working (bridges staged under
 `<out>/soong/`, make-only delegation list, `AndroidProducts.mk`
@@ -30,22 +30,27 @@ registry staging, combined wrapper subninjas the Kati manifest).
   `/tmp/opencode/diffharness2/diff3.py`, outputs `out-gsi/`).
   Biggest gaps: api-txt synthesis (5,470), vndk-versioned naming
   (3,718), `*_defaults` info entries (2,068), hidl companion naming.
-- Compile-at-scale in progress (blockers 82–145): manifest parses
-  under ninja; host `liblog.so` builds; device `liblog` closure
-  compiling/linking through the bionic bootstrap (implicit
-  toolchain deps, platform `-nostdlibinc` includes,
-  `androideabi10000` triples, rust sysroot bootstrap via shipped
-  toolchain rlibs). Mini fixtures + leaf targets (`mkbootfs`,
-  `fastboot`, `zlib_bench`, `mkbootimg`, arm64 `libz.so`) compile.
-  Full-image compilation is NOT yet done.
+- Compile-at-scale in progress (blockers 82–186): manifest parses
+  under ninja; host `liblog.so` builds; device `libc.so` links
+  through the bionic bootstrap (whole_static_libs object merging,
+  `-nodefaultlibs -nostdlib`, `system_shared_libs: []` suppression,
+  in-graph `libdl.so`, `target.bionic` conditionals, rust rlib
+  closure + named `rust_alloc_shim` partial gap + platform
+  `libc++abi.a`). Current frontier: device `libm.so` link (armv7
+  `soft_ceil_floor` nested config under `arch.arm` is not applied,
+  so `libm_arm_soft_ceil_floor_sources` is missing and
+  `ceil`/`floor`/`fma` are undefined in the version script). Mini
+  fixtures + leaf targets (`mkbootfs`, `fastboot`, `zlib_bench`,
+  `mkbootimg`, arm64 `libz.so`) compile. Full-image compilation is
+  NOT yet done.
 - Handoff (2026-12-24): compile smoke loop is `slice --force
   --product artemis_gsi_a64 --top <GSI tree> liblog` (targeted,
   ~1–2 min) then `ninja -f out/combined-artemis_gsi_a64.ninja
   liblog` from the tree root (tools resolve from tree prebuilts;
-  no PATH setup needed). Frontier: finish `liblog` device link,
-  then `libbase`, then larger targets (apexd, java subset).
-  Swarm/subagents are allowed again (user lifted the earlier
-  no-swarm constraint when switching models for usage reasons).
+  no PATH setup needed). Frontier: finish `libm.so` (nested
+  `arch.arm.soft_ceil_floor` config), then `libbase`, then larger
+  targets (apexd, java subset). Swarm/subagents are allowed; if
+  used, user requires Hy4.1 flash Free on High model only.
 - Git: `origin` = Artemis-Development-Group/slice, commits authored
   as GuestyMC (git config already set). **Never commit
   `.slice-trial/`** (toolchains, reference clone, multi-GB trial
@@ -109,7 +114,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 | `mk.blood` | `Android.mk` evaluator (`define`/`eval`/`foreach`, restricted `$(shell)` emulator, `inherit-product`, `$(origin)`, `$(file)`) |
 | `emit.blood` | streaming Ninja writer, rules (incl. `slice_hidl`/`slice_cc_as`/`slice_strip`), DP glob matcher, escaping |
 | `families.blood` | per-family emitters (cc incl. stanzas/STL, java/android aapt2→javac→d8→signapk, apex, aidl/hidl, aconfig, rust, python, sh, prebuilt, genrule) + bridge outputs (`EmitCache` threaded through) |
-| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 21), parse cache |
+| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 22), parse cache |
 | `fsx.blood` | fault-converting fs wrappers |
 | `main.blood` logging | `-v` stage banners, `--log FILE` (buffered `Logger`; live tail is stderr/time.log) |
 | `docs/ARCHITECTURE.md` | design + incremental guarantees |
@@ -158,8 +163,9 @@ fix the top blocker, repeat:
    (rc=0 on artemisOS + GSI tree, incl. Kati stage). Regression-check
    with a strict probe after generator changes.
 2. Compile at scale with the real sysroot/tools — in progress
-   (blockers 82–106 cleared; bionic bootstrap linking is the
-   current frontier). Keep fix-one-blocker-at-a-time: targeted
+   (blockers 82–186 cleared; bionic bootstrap linking is the
+   current frontier: `libc.so` links, `libm.so` is next). Keep
+   fix-one-blocker-at-a-time: targeted
    gen + `ninja <target>` on the GSI tree, then larger closures.
 3. Edge-parity gaps vs Soong: api-txt synthesis, vndk naming,
    hidl companion naming, java (largest), copy_prebuilt, aidl,
