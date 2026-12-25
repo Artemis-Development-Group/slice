@@ -337,20 +337,29 @@ pub fn Variant.is_host(v: Variant, c: Config) -> bool {
 pub fn Config.cc_target(c: Config, v: Variant) -> str from {} {
     if v.os == "android" {
         // API-level suffix selects the NDK sysroot crt* files.
+        // Platform builds (no configured sysroot) compile at the
+        // current API level: Soong uses the 10000 sentinel in the
+        // triple itself (armv7a-linux-androideabi10000), which is
+        // what makes __ANDROID_API__ satisfy availability checks.
+        let api: str = if c.android_sysroot.len() > 0u64 {
+            if v.arch == "riscv64" { "35".clone() } else { "34".clone() }
+        } else {
+            "10000".clone()
+        }
         if v.arch == "arm64" {
-            return "aarch64-linux-android34"
+            return "aarch64-linux-android$api"
         }
         if v.arch == "arm" {
-            return "arm-linux-androideabi34"
+            return "arm-linux-androideabi$api"
         }
         if v.arch == "x86_64" {
-            return "x86_64-linux-android34"
+            return "x86_64-linux-android$api"
         }
         if v.arch == "x86" {
-            return "i686-linux-android34"
+            return "i686-linux-android$api"
         }
         if v.arch == "riscv64" {
-            return "riscv64-linux-android35"
+            return "riscv64-linux-android$api"
         }
         return v.arch.clone()
     }
