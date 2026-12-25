@@ -2136,7 +2136,7 @@ priv fn aconfig_decl_companion_outputs(c: Config, inst: Instance) -> Vec<str> {
 pub fn rust_target_triple(c: Config, v: Variant) -> str {
     if v.os == "android" {
         if v.arch == "arm" {
-            return "armv7-unknown-linux-androideabi".clone()
+            return "armv7-linux-androideabi".clone()
         }
         if v.arch == "arm64" {
             return "aarch64-linux-android".clone()
