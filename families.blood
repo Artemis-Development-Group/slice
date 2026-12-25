@@ -3063,6 +3063,12 @@ priv fn cc_object_paths_d_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache,
         return []
     }
     let inst: Instance = g.instances[idx]
+    // Rust modules produce no loose .o files (objects live inside
+    // the .rlib archive); consumers archiving/linking them use
+    // the archive path directly.
+    if inst.module.kind.clone().starts_with("rust_") {
+        return module_outputs_c(g, idx, c, mut cache)?
+    }
     let gd: str = gen_dir(c, inst)
     let outs: Vec<str> = []
     let (files, refs) = cc_compile_inputs_c(g, idx, c, mut cache)?
