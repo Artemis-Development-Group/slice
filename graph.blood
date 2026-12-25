@@ -3176,6 +3176,14 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
             sys_names.push("crtend_so".clone())
             for sn in sys_names.view_of() {
                 let bare: str = before_colon(sn.clone())
+                // bionic bootstrap cycle: libc's whole_static_libs
+                // include libstdc++ (static), while libstdc++ shared
+                // declares system_shared_libs: ["libc"] under
+                // target.bionic. Soong resolves them as distinct
+                // variants; skip the static-graph edge here.
+                if bare == "libc" && m.name == "libstdc++" {
+                    continue
+                }
                 if bare.len() > 0u64 && bare.clone() != m.name.clone() && !out.contains(bare.clone()) && known.lookup(bare.clone()) is .Some(_) {
                     out.push(bare.clone())
                 }
