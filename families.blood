@@ -4410,8 +4410,8 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         for bdir in ["bionic/libc/include".clone(), "bionic/libc/kernel/uapi".clone(), "bionic/libc/kernel/android/uapi".clone(), "bionic/libc".clone(), "bionic/libc/async_safe/include".clone()] {
             let bpath: str = join_fs(c.top.clone(), bdir.clone())
             if exists_f(bpath.clone()) {
-                cflags_c.push("-I$bpath")
-                cflags_cpp.push("-I$bpath")
+                cflags_c.push("-isystem $bpath")
+                cflags_cpp.push("-isystem $bpath")
             }
         }
         let karch: str = if inst.variant.arch.clone() == "riscv64" {
@@ -4422,8 +4422,8 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         for adir in ["asm-$karch".clone()] {
             let apath: str = join_fs(join_fs(join_fs(c.top.clone(), "bionic/libc/kernel"), "uapi"), adir.clone())
             if exists_f(apath.clone()) {
-                cflags_c.push("-I$apath")
-                cflags_cpp.push("-I$apath")
+                cflags_c.push("-isystem $apath")
+                cflags_cpp.push("-isystem $apath")
             }
         }
     }
@@ -4456,7 +4456,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         for bdir in ["bionic/libc/include".clone(), "bionic/libc/kernel/uapi".clone(), "bionic/libc/kernel/android/uapi".clone(), "bionic/libc".clone(), "bionic/libc/async_safe/include".clone()] {
             let bpath: str = join_fs(c.top.clone(), bdir.clone())
             if exists_f(bpath.clone()) {
-                as_list.push("-I$bpath")
+                as_list.push("-isystem $bpath")
             }
         }
         let karch: str = if inst.variant.arch.clone() == "riscv64" {
@@ -4467,7 +4467,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         for adir in ["asm-$karch".clone()] {
             let apath: str = join_fs(join_fs(join_fs(c.top.clone(), "bionic/libc/kernel"), "uapi"), adir.clone())
             if exists_f(apath.clone()) {
-                as_list.push("-I$apath")
+                as_list.push("-isystem $apath")
             }
         }
     }
