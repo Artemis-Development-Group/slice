@@ -4831,7 +4831,9 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     }
     let ld: Vec<str> = dedup_strs(flag_list(m, ["ldflags"]))
     if (crt_begin.len() > 0u64 || m.bool_prop("nocrt", false)) && !ld.contains("-nostdlib".clone()) {
-        ld.push("-nostdlib".clone())
+        // -nodefaultlibs suppresses driver-added -ldl/-lc under
+        // -nostdlib (platform links supply system libs by path).
+        ld.push("-nodefaultlibs".clone())
     }
     // Variant sanitize/LTO, STL ("none" -> -nostdlib++) and the
     // version_script/dynamic_list/linker_scripts/--no-undefined
@@ -5020,9 +5022,15 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             }
             match find_inst(g, inst.variant, wname.clone(), c) {
                 .Some(widx) => {
-                    for o in cc_object_paths_c(g, widx, c, mut cache)? {
-                        if !ar_ins.contains(o.clone()) {
-                            ar_ins.push(o.clone())
+                    let wdep: Instance = g.instances[widx]
+                    // Rust rlibs contain rustc metadata that llvm-ar
+                    // cannot archive into a C static lib; skip them
+                    // here and link them directly at final link time.
+                    if !wdep.module.kind.clone().starts_with("rust_") {
+                        for o in cc_object_paths_c(g, widx, c, mut cache)? {
+                            if !ar_ins.contains(o.clone()) {
+                                ar_ins.push(o.clone())
+                            }
                         }
                     }
                 },
