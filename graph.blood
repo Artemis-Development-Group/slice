@@ -5653,6 +5653,16 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
     while k < end {
         let edges: Vec<u64> = []
         let dep_name_list: Vec<str> = dep_names(instances[k].module, known)
+        // Bionic links append compiler-rt builtins last (Soong
+        // cc/linker.go UnexportedStaticLibs); make it a graph edge so
+        // every image variant (vendor/recovery/...) emits its copy.
+        if instances[k].variant.os == "android" {
+            let bk: str = instances[k].module.kind.clone()
+            let bl: bool = bk == "cc_library" || bk == "cc_library_shared" || bk == "cc_library_host_shared" || bk == "cc_binary" || bk == "cc_binary_host" || bk == "cc_test" || bk == "cc_test_host" || bk == "cc_benchmark" || bk == "cc_benchmark_host" || bk == "cc_aconfig_library"
+            if bl && !bk.contains("static") && !instances[k].module.bool_prop("nocrt", false) && !instances[k].module.bool_prop("no_libcrt", false) && !dep_name_list.contains("libclang_rt.builtins-exported".clone()) && known.lookup("libclang_rt.builtins-exported".clone()) is .Some(_) {
+                dep_name_list.push("libclang_rt.builtins-exported".clone())
+            }
+        }
         // Windows-only implicit deps: static libc++ (Soong
         // cc/stl.go) and libwinpthread (cc/linker.go LateStaticLibs)
         // must be real graph edges so target closure emits them.

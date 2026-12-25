@@ -3092,10 +3092,29 @@ priv fn cc_sanitize_flags(g: Graph, idx: u64, inst: Instance, m: Module) -> Vec<
     } else if !cc_has_sanitized_sibling(g, idx, inst) {
         names = cc_sanitize_prop_names(m)
     }
+    // Soong cc/sanitize.go: disable UBSan-dependent sanitizers on
+    // non-Linux OSes (windows/darwin lack the UBSan runtime).
+    if inst.variant.os != "linux" && inst.variant.os != "android" {
+        let kept: Vec<str> = []
+        for nm in names.view_of() {
+            if nm != "integer" && nm != "undefined" && nm != "all_undefined" && nm != "integer_overflow" {
+                kept.push(nm.clone())
+            }
+        }
+        names = kept
+    }
     if names.len() == 0u64 {
         return []
     }
-    ["-fsanitize=${join_strs(names, ",")}"]
+    let out: Vec<str> = ["-fsanitize=${join_strs(names, ",")}"]
+    // Soong cc/sanitize.go minimalRuntimeFlags for integer/undefined
+    // (misc_undefined integer): link libclang_rt.ubsan_minimal.a.
+    if names.contains("integer".clone()) || names.contains("undefined".clone()) {
+        out.push("-fsanitize-minimal-runtime".clone())
+        out.push("-fno-sanitize-trap=integer,undefined".clone())
+        out.push("-fno-sanitize-recover=integer,undefined".clone())
+    }
+    out
 }
 
 /// `-flto=thin` when the variant is the graph-created LTO
@@ -4902,6 +4921,14 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         }
     }
     let ld: Vec<str> = dedup_strs(flag_list(m, ["ldflags"]))
+    // Soong cc/sanitize.go: sanitize flags ride the linker line too
+    // so the driver pulls in the sanitizer runtime (e.g. libbase's
+    // sanitize.misc_undefined: ["integer"] -> ubsan handlers).
+    for sf in san_flags.view_of() {
+        if !ld.contains(sf.clone()) {
+            ld.push(sf.clone())
+        }
+    }
     if inst.variant.os == "linux" {
         // Soong cc/stl.go + linker.go: non-bionic host links libc++
         // explicitly and adds -ldl -lpthread -lm -lrt globally.
@@ -5002,6 +5029,44 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         cc_link_inputs_c(g, idx, c, mut cache)?
     }
     stat.partial += link_partial
+    // Soong cc/sanitize.go: integer/undefined sanitizer links the
+    // UBSan runtime (libclang_rt.ubsan_minimal.a) from clang prebuilts.
+    let all_static: Vec<str> = static_ins.clone()
+    let has_ubsan: bool = false
+    for sf0 in san_flags.view_of() {
+        if sf0.contains("integer") || sf0.contains("undefined") {
+            has_ubsan = true
+        }
+    }
+    if has_ubsan {
+        let root_u: str = clang_prebuilt_root(c)
+        if root_u.len() > 0u64 {
+            let clang_lib_u: str = join_fs(join_fs(root_u.clone(), "lib"), "clang")
+            let vers_u: Vec<str> = []
+            let ventries_u: Vec<std.sys.DirEntry> = try {
+                list_f(clang_lib_u.clone())?
+            } catch {
+                Fault { .. } => [],
+            }
+            for ve in ventries_u.view_of() {
+                if ve.kind is .Dir {
+                    vers_u.push(ve.name.clone())
+                }
+            }
+            vers_u.sort()
+            if vers_u.len() > 0u64 {
+                let ver_u: str = join_fs(clang_lib_u.clone(), vers_u[vers_u.len() - 1u64].clone())
+                let up: str = if inst.variant.os == "android" {
+                    join_fs(join_fs(join_fs(ver_u.clone(), "lib"), "linux"), "libclang_rt.ubsan_minimal-${llvm_arch_dir(inst.variant.arch.clone())}-android.a")
+                } else {
+                    join_fs(join_fs(join_fs(ver_u.clone(), "lib"), llvm_host_triple(inst.variant.os.clone(), inst.variant.arch.clone())), "libclang_rt.ubsan_minimal.a")
+                }
+                if exists_f(up.clone()) && !all_static.contains(up.clone()) {
+                    all_static.push(up)
+                }
+            }
+        }
+    }
     // Whole-archive and by-path system libs are passed via `libs =`,
     // so Ninja needs them as implicit deps to build them before the
     // link edge runs.
@@ -5155,7 +5220,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         for o in shared_ins.view_of() {
             ins.push(o.clone())
         }
-        for o in static_ins.view_of() {
+        for o in all_static.view_of() {
             ins.push(o.clone())
         }
         // Toolchain crt objects bracket the link inputs (Soong
@@ -5221,7 +5286,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         for o in shared_ins.view_of() {
             ins2.push(o.clone())
         }
-        for o in static_ins.view_of() {
+        for o in all_static.view_of() {
             ins2.push(o.clone())
         }
         let ins2: Vec<str> = dedup_strs(ins2)
@@ -5839,7 +5904,8 @@ priv fn cc_link_dep(g: Graph, from: Instance, name: str, c: Config, mut shared_i
     // the graph (bionic libc, bionic/libdl), and must be linked by
     // built path — e.g. libdl.so exports dlopen/android_dlopen_ext
     // from libdl_static, which no -ldl syslib provides.
-    if from.variant.os == "android" && name == "libdl" {
+    let prefer_graph_syslib: bool = is_system_lib(name.clone())
+    if prefer_graph_syslib {
         match find_inst(g, from.variant, name.clone(), c) {
             .Some(didx) => {
                 let dep: Instance = g.instances[didx]
