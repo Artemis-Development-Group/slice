@@ -5106,10 +5106,10 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
 /// parent whole archive, so linking them again as ordinary archives
 /// produces duplicate symbols (e.g. libc_dynamic_dispatch inside
 /// libc_common_shared defines memmove_resolver twice).
-priv fn cc_whole_absorbed_paths(g: Graph, inst: Instance, c: Config) -> Vec<str> {
+priv fn cc_whole_absorbed_paths(g: Graph, inst: Instance, m: Module, c: Config) -> Vec<str> {
     let paths: Vec<str> = []
     let seen: Map<u64, bool> = Map.new<u64, bool>()
-    for name in inst.module.list_prop("whole_static_libs") {
+    for name in m.list_prop("whole_static_libs") {
         match find_inst(g, inst.variant, name.clone(), c) {
             .Some(didx) => collect_whole_absorbed(g, didx, c, mut paths, mut seen),
             .None => (),
@@ -5366,7 +5366,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     // (libflags). Transitive static closures may also reach them as
     // ordinary archives; linking both copies causes duplicate symbols
     // (e.g. memmove_resolver in libc.so).
-    let absorbed: Vec<str> = cc_whole_absorbed_paths(g, inst, c)
+    let absorbed: Vec<str> = cc_whole_absorbed_paths(g, inst, m, c)
     let final_static: Vec<str> = []
     for sp in dedup_strs(static_ins).view_of() {
         if !wholes.contains(sp.clone()) && !absorbed.contains(sp.clone()) {
