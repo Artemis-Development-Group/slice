@@ -11,7 +11,7 @@ The goal is feature parity with Soong while being faster and fitting in
 
 ## Status
 
-Slice is at **v0.1** and is developed against Blood **0.0.22**
+Slice is at **v0.1** and is developed against Blood **0.0.23**
 (`blood check` clean, **283 `blood test` cases passing**). Strict
 (non-lenient) full-tree generation is **complete** on two trees
 (artemisOS and an `artemis_gsi_a64` build tree): 15,643
@@ -58,7 +58,7 @@ Blood gotchas, full-tree test procedure).
 ## Building Slice
 
 Slice needs the Blood compiler (developed and verified against
-v0.0.22) plus Clang 16+:
+v0.0.23) plus Clang 16+:
 
 ```sh
 blood test          # run the test suite
@@ -67,7 +67,7 @@ blood build slice.main -o slice
 ```
 
 > Blood is pre-alpha and changes quickly. Slice is verified against
-> the Blood 0.0.22 API (verified: 283/283 tests pass; also builds with 0.0.21).
+> the Blood 0.0.23 API (verified: 283/283 tests pass; also builds with 0.0.22).
 
 ## Using Slice
 

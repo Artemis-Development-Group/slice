@@ -2,7 +2,7 @@
 
 Slice is a from-scratch reimplementation of Android's Soong build
 system, written in [Blood](https://blood-lang.org/) (verified on
-v0.0.22; also builds on 0.0.21). It parses `Android.bp` (+ a native
+v0.0.23; also builds on 0.0.22). It parses `Android.bp` (+ a native
 `Android.mk` subset), resolves modules/variants/deps, and streams a
 Ninja manifest. Goals: 100% Soong parity, faster than Soong,
 <16 GiB RAM.
@@ -60,7 +60,7 @@ registry staging, combined wrapper subninjas the Kati manifest).
 
 ## Building & testing Slice
 
-Needs Blood 0.0.22 (Linux/macOS binaries; on Windows use WSL2 Ubuntu)
+Needs Blood 0.0.23 (Linux/macOS binaries; on Windows use WSL2 Ubuntu)
 and Clang 16+ for linking tests/binaries:
 
 ```sh
@@ -70,8 +70,8 @@ PATH="$PWD/.slice-trial/toolchain:/usr/lib64/rocm/llvm/bin:$PATH" blood build sl
 ./slice --help
 ```
 
-On this machine: Blood 0.0.22 lives at `.slice-trial/toolchain/blood`
-(0.0.21 backup in `.slice-trial/toolchain021-backup`); Clang is the
+On this machine: Blood 0.0.23 lives at `.slice-trial/toolchain/blood`
+(0.0.22 backup in `.slice-trial/toolchain022-backup`); Clang is the
 ROCm LLVM in `/usr/lib64/rocm/llvm/bin` (not on PATH by default —
 tests refuse to link without it). Trial outputs go in NEW unique
 dirs under `.slice-trial/`; never reuse an old `artemis-graph-*` out
