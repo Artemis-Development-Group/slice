@@ -8265,8 +8265,8 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
             }
         }
     } else if !m.has_prop("stdlibs") && !m.has_prop("no_std_rlibs") && !m.has_prop("no_stdlibs") {
-        if m.name.clone() != "libstd.rust_sysroot" && !all_dep_names.contains("libstd.rust_sysroot".clone()) {
-            all_dep_names.push("libstd.rust_sysroot".clone())
+        if m.name.clone() != "libstd" && !all_dep_names.contains("libstd".clone()) {
+            all_dep_names.push("libstd".clone())
         }
     }
     for dep_name in all_dep_names.view_of() {
