@@ -8301,7 +8301,19 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
                     }
                     if !extern_seen.contains(eff_name.clone()) {
                         extern_seen.insert(eff_name.clone(), true)
-                        let path: str = rust_output(c, dep)
+                        // Bootstrap: compiler_builtins' core extern
+                        // is the shipped toolchain core, not the
+                        // built libcore (avoids the cycle).
+                        let shipped_core: str = if m.name.clone() == "libcompiler_builtins.rust_sysroot" && dep.base.clone() == "libcore.rust_sysroot" {
+                            toolchain_shipped_rlib(c, dep)
+                        } else {
+                            "".clone()
+                        }
+                        let path: str = if shipped_core.len() > 0u64 {
+                            shipped_core.clone()
+                        } else {
+                            rust_output(c, dep)
+                        }
                         if crate_type_of(dep.module.kind.clone()) == "dylib" {
                             externs.push("--extern force:$eff_name=$path")
                         } else {
