@@ -5101,17 +5101,23 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     stat
 }
 
-/// Archives absorbed into --whole-archive deps through their own
-/// whole_static_libs: their objects are already archived inside the
-/// parent whole archive, so linking them again as ordinary archives
-/// produces duplicate symbols (e.g. libc_dynamic_dispatch inside
-/// libc_common_shared defines memmove_resolver twice).
+/// Transitive --whole-archive closure: Soong flattens a whole
+/// static lib's own whole_static_libs onto the link line's
+/// --whole-archive list (libc_common_shared -> libc_common ->
+/// libc_bionic, libc_syscalls, ...). Emitting them as ordinary
+/// static archives too causes duplicate symbols.
 priv fn cc_whole_absorbed_paths(g: Graph, inst: Instance, m: Module, c: Config) -> Vec<str> {
     let paths: Vec<str> = []
     let seen: Map<u64, bool> = Map.new<u64, bool>()
     for name in m.list_prop("whole_static_libs") {
         match find_inst(g, inst.variant, name.clone(), c) {
-            .Some(didx) => collect_whole_absorbed(g, didx, c, mut paths, mut seen),
+            .Some(didx) => {
+                let p: str = cc_static_path(c, g.instances[didx])
+                if !paths.contains(p.clone()) {
+                    paths.push(p.clone())
+                }
+                collect_whole_absorbed(g, didx, c, mut paths, mut seen)
+            },
             .None => (),
         }
     }
@@ -5362,18 +5368,22 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     for pr in static_pairs.view_of() {
         static_ins.push(pr.1.clone())
     }
-    // Whole-archive deps are linked only inside -Wl,--whole-archive
-    // (libflags). Transitive static closures may also reach them as
-    // ordinary archives; linking both copies causes duplicate symbols
-    // (e.g. memmove_resolver in libc.so).
+    // Flatten transitive whole_static_libs into --whole-archive and
+    // keep them out of ordinary static inputs (linking both copies
+    // causes duplicate symbols, e.g. memmove_resolver in libc.so).
     let absorbed: Vec<str> = cc_whole_absorbed_paths(g, inst, m, c)
+    for ap in absorbed.view_of() {
+        if !wholes.contains(ap.clone()) {
+            wholes.push(ap.clone())
+        }
+    }
     let final_static: Vec<str> = []
     for sp in dedup_strs(static_ins).view_of() {
-        if !wholes.contains(sp.clone()) && !absorbed.contains(sp.clone()) {
+        if !wholes.contains(sp.clone()) {
             final_static.push(sp.clone())
         }
     }
-    (shared_ins, final_static, wholes, dedup_strs(syslibs), partial)
+    (shared_ins, final_static, dedup_strs(wholes), dedup_strs(syslibs), partial)
 }
 
 /// Appends `(idx, path)` unless `idx` is already in `seen`
