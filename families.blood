@@ -4419,7 +4419,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         } else {
             inst.variant.arch.clone()
         }
-        for adir in ["asm-$karch".clone(), "asm-generic".clone()] {
+        for adir in ["asm-$karch".clone()] {
             let apath: str = join_fs(join_fs(join_fs(c.top.clone(), "bionic/libc/kernel"), "uapi"), adir.clone())
             if exists_f(apath.clone()) {
                 cflags_c.push("-I$apath")
@@ -4464,7 +4464,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         } else {
             inst.variant.arch.clone()
         }
-        for adir in ["asm-$karch".clone(), "asm-generic".clone()] {
+        for adir in ["asm-$karch".clone()] {
             let apath: str = join_fs(join_fs(join_fs(c.top.clone(), "bionic/libc/kernel"), "uapi"), adir.clone())
             if exists_f(apath.clone()) {
                 as_list.push("-I$apath")
@@ -7244,6 +7244,9 @@ priv fn emit_genrule_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
             }
         }
     }
+    // $(in) expands to srcs (+ tool_files), never tool outputs:
+    // tools join `inputs` below only as edge dependencies.
+    let in_srcs: Vec<str> = inputs.clone()
     for tname in m.list_prop("tools") {
         if tname.starts_with(":") || tname.contains(":") {
             for o in ref_outputs_c(g, inst.variant, tname.clone(), c, mut cache)? {
@@ -7270,7 +7273,7 @@ priv fn emit_genrule_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
     }
     let collected2: Vec<str> = []
     let tools_list2: Vec<str> = genrule_ordered_tools_c(g, inst, c, mut cache)?
-    let cmd2: str = substitute_genrule_cmd_c(cmd_template.clone(), g, inst, inputs.view_of(), outs.view_of(), tools_list2.view_of(), c, mut cache, mut collected2)?
+    let cmd2: str = substitute_genrule_cmd_c(cmd_template.clone(), g, inst, in_srcs.view_of(), outs.view_of(), tools_list2.view_of(), c, mut cache, mut collected2)?
     let mut_exclude: Vec<str> = inputs.clone()
     for o in outs.view_of() {
         mut_exclude.push(o.clone())
