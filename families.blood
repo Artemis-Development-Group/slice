@@ -2314,7 +2314,7 @@ priv fn aconfig_group_outputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCa
 }
 
 pub fn is_prebuilt_kind(kind: str) -> bool {
-    kind.starts_with("prebuilt_") || kind == "prebuilt" || kind == "prebuilt_host" || kind.starts_with("cc_prebuilt") || kind.starts_with("llvm_prebuilt")
+    kind.starts_with("prebuilt_") || kind == "prebuilt" || kind == "prebuilt_host" || kind.starts_with("cc_prebuilt") || kind.starts_with("llvm_prebuilt") || kind.starts_with("libclang_rt_prebuilt")
 }
 
 /// All src files of a genrule/gensrcs: plain `srcs` plus the
@@ -2428,10 +2428,10 @@ pub fn prebuilt_dest(c: Config, inst: Instance) -> str {
     let m: Module = inst.module
     let kind: str = m.kind.clone()
     let fname_prop: str = m.str_prop("filename", "")
-    if kind == "cc_prebuilt_library_shared" || kind == "cc_library_host_shared" || kind == "llvm_prebuilt_library_shared" {
+    if kind == "cc_prebuilt_library_shared" || kind == "cc_library_host_shared" || kind == "llvm_prebuilt_library_shared" || kind == "libclang_rt_prebuilt_library_shared" {
         return cc_shared_path(c, inst)
     }
-    if kind == "cc_prebuilt_library_static" || kind == "cc_library_host_static" || kind == "llvm_prebuilt_library_static" {
+    if kind == "cc_prebuilt_library_static" || kind == "cc_library_host_static" || kind == "llvm_prebuilt_library_static" || kind == "libclang_rt_prebuilt_library_static" {
         return cc_static_path(c, inst)
     }
     if kind == "cc_prebuilt_library" {
@@ -7709,6 +7709,47 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
     let gd: str = gen_dir(c, inst)
     let pairs: Vec<(str, str)> = []
     let seen_dest: Map<str, bool> = Map.new<str, bool>()
+    // libclang_rt_prebuilt_*: srcs are factory-injected from the
+    // clang lib layout: device `lib/linux/<lib>-<arch>-android.a`,
+    // host `lib/<triple>/<lib>.a` under lib/clang/<ver>/.
+    if m.kind.clone().starts_with("libclang_rt_prebuilt") && !m.kind.clone().contains("object") {
+        let shared: bool = m.kind.clone().contains("shared")
+        let lib_name: str = m.str_prop("lib_name", inst.base.clone())
+        let root: str = clang_prebuilt_root(c)
+        if root.len() > 0u64 {
+            let clang_lib: str = join_fs(join_fs(root.clone(), "lib"), "clang")
+            let vers: Vec<str> = []
+            let ventries: Vec<std.sys.DirEntry> = try {
+                list_f(clang_lib.clone())?
+            } catch {
+                Fault { .. } => [],
+            }
+            for ve in ventries.view_of() {
+                if ve.kind is .Dir {
+                    vers.push(ve.name.clone())
+                }
+            }
+            vers.sort()
+            if vers.len() > 0u64 {
+                let ver_dir: str = join_fs(clang_lib.clone(), vers[vers.len() - 1u64].clone())
+                let ext: str = if shared { "so".clone() } else { "a".clone() }
+                let f: str = if inst.variant.os == "android" {
+                    join_fs(join_fs(ver_dir.clone(), "lib/linux"), "$lib_name-${llvm_arch_dir(inst.variant.arch.clone())}-android.$ext")
+                } else {
+                    join_fs(join_fs(ver_dir.clone(), "lib/${llvm_host_triple(c, inst.variant.arch.clone())}"), "$lib_name.$ext")
+                }
+                if exists_f(f.clone()) {
+                    let d: str = if shared {
+                        cc_shared_path(c, inst)
+                    } else {
+                        cc_static_path(c, inst)
+                    }
+                    pairs.push((f.clone(), d.clone()))
+                    return pairs
+                }
+            }
+        }
+    }
     // llvm_prebuilt_library*: srcs are factory-injected by
     // convention from the clang prebuilt layout (no bp srcs).
     if m.kind.clone() == "llvm_prebuilt_library_shared" || m.kind.clone() == "llvm_prebuilt_library_static" {
