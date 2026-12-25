@@ -4401,7 +4401,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         // Platform builds compile at the "current" API level
         // (Soong passes 10000 sentinels), bypassing per-API
         // availability annotations in bionic/liblog headers.
-        for api_flag in ["-D__ANDROID_API__=10000".clone(), "-D__LIBC_API__=10000".clone(), "-D__LIBM_API__=10000".clone(), "-D__LIBDL_API__=10000".clone()] {
+        for api_flag in ["-D__LIBC_API__=10000".clone(), "-D__LIBM_API__=10000".clone(), "-D__LIBDL_API__=10000".clone()] {
             cflags_c.push(api_flag.clone())
             cflags_cpp.push(api_flag.clone())
         }
@@ -4448,6 +4448,26 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     }
     for f in incs.view_of() {
         as_list.push(f.clone())
+    }
+    if inst.variant.os == "android" {
+        as_list.push("-nostdlibinc".clone())
+        for bdir in ["bionic/libc/include".clone(), "bionic/libc/kernel/uapi".clone(), "bionic/libc/kernel/android/uapi".clone(), "bionic/libc/async_safe/include".clone()] {
+            let bpath: str = join_fs(c.top.clone(), bdir.clone())
+            if exists_f(bpath.clone()) {
+                as_list.push("-I$bpath")
+            }
+        }
+        let karch: str = if inst.variant.arch.clone() == "riscv64" {
+            "riscv".clone()
+        } else {
+            inst.variant.arch.clone()
+        }
+        for adir in ["asm-$karch".clone(), "asm-generic".clone()] {
+            let apath: str = join_fs(join_fs(join_fs(c.top.clone(), "bionic/libc/kernel"), "uapi"), adir.clone())
+            if exists_f(apath.clone()) {
+                as_list.push("-I$apath")
+            }
+        }
     }
     let as_text: str = join_strs(dedup_strs(as_list), " ")
     let gd: str = gen_dir(c, inst)
