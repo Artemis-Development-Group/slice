@@ -5547,7 +5547,7 @@ priv fn cc_link_dep(g: Graph, from: Instance, name: str, c: Config, mut shared_i
     // the graph (bionic libc, bionic/libdl), and must be linked by
     // built path — e.g. libdl.so exports dlopen/android_dlopen_ext
     // from libdl_static, which no -ldl syslib provides.
-    if from.variant.os == "android" && is_system_lib(name.clone()) {
+    if from.variant.os == "android" && name == "libdl" {
         match find_inst(g, from.variant, name.clone(), c) {
             .Some(didx) => {
                 let dep: Instance = g.instances[didx]
