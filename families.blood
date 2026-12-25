@@ -5106,13 +5106,21 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
 /// --whole-archive list (libc_common_shared -> libc_common ->
 /// libc_bionic, libc_syscalls, ...). Emitting them as ordinary
 /// static archives too causes duplicate symbols.
+priv fn cc_whole_lib_path(c: Config, dep: Instance) -> str {
+    // rust_ffi_static / rust_library produce .rlib, not .a.
+    if dep.module.kind.clone().starts_with("rust_") {
+        return rust_output(c, dep)
+    }
+    cc_static_path(c, dep)
+}
+
 priv fn cc_whole_absorbed_paths(g: Graph, inst: Instance, m: Module, c: Config) -> Vec<str> {
     let paths: Vec<str> = []
     let seen: Map<u64, bool> = Map.new<u64, bool>()
     for name in m.list_prop("whole_static_libs") {
         match find_inst(g, inst.variant, name.clone(), c) {
             .Some(didx) => {
-                let p: str = cc_static_path(c, g.instances[didx])
+                let p: str = cc_whole_lib_path(c, g.instances[didx])
                 if !paths.contains(p.clone()) {
                     paths.push(p.clone())
                 }
@@ -5134,7 +5142,7 @@ priv fn collect_whole_absorbed(g: Graph, idx: u64, c: Config, mut paths: Vec<str
         match find_inst(g, inst.variant, name.clone(), c) {
             .Some(didx) => {
                 let dep: Instance = g.instances[didx]
-                let p: str = cc_static_path(c, dep)
+                let p: str = cc_whole_lib_path(c, dep)
                 if !paths.contains(p.clone()) {
                     paths.push(p.clone())
                 }
@@ -5230,7 +5238,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
         match find_inst(g, inst.variant, name.clone(), c) {
             .Some(didx) => {
                 let dep: Instance = g.instances[didx]
-                let wp: str = cc_static_path(c, dep)
+                let wp: str = cc_whole_lib_path(c, dep)
                 if !wholes.contains(wp.clone()) {
                     wholes.push(wp)
                 }
