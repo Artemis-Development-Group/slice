@@ -4687,6 +4687,32 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         for o in static_ins.view_of() {
             ins.push(o.clone())
         }
+        // Toolchain crt objects bracket the link inputs (Soong
+        // linker.go adds crtbegin_so/crtend_so from the graph).
+        if inst.variant.os == "android" {
+            match find_inst(g, inst.variant, "crtbegin_so".clone(), c) {
+                .Some(cidx) => {
+                    let cobjs: Vec<str> = cc_object_paths_c(g, cidx, c, mut cache)?
+                    if cobjs.len() > 0u64 && !ins.contains(cobjs[0].clone()) {
+                        let pre: Vec<str> = [cobjs[0].clone()]
+                        for o in ins.view_of() {
+                            pre.push(o.clone())
+                        }
+                        ins = pre
+                    }
+                },
+                .None => (),
+            }
+            match find_inst(g, inst.variant, "crtend_so".clone(), c) {
+                .Some(cidx) => {
+                    let cobjs: Vec<str> = cc_object_paths_c(g, cidx, c, mut cache)?
+                    if cobjs.len() > 0u64 && !ins.contains(cobjs[0].clone()) {
+                        ins.push(cobjs[0].clone())
+                    }
+                },
+                .None => (),
+            }
+        }
         let ins: Vec<str> = dedup_strs(ins)
         write_edge_imp(mut w, [shared_out], shared_rule, ins, link_implicit.clone(), [
             Prop { name: "cc_target", value: .Str(cc_target.clone()) },
@@ -4917,22 +4943,36 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
             }
         }
     }
+    // System libs link by built path when the module is in the
+    // graph (platform builds); the -l flag remains only as the
+    // NDK/sysroot fallback when no instance resolves.
+    let sys_names: Vec<str> = []
     if m.has_prop("system_shared_libs") {
         for name in m.list_prop("system_shared_libs") {
-            let sl: str = system_lib_flag(name.clone())
-            if !syslibs.contains(sl.clone()) {
-                syslibs.push(sl)
-            }
+            sys_names.push(name.clone())
         }
     } else if device {
         // Soong's default system libs for device links, appended
         // late (after any dep-derived -l flags). An explicit
         // `system_shared_libs: []` suppresses them entirely.
-        for name in ["libc", "libm", "libdl"] {
-            let sl2: str = system_lib_flag(name.clone())
-            if !syslibs.contains(sl2.clone()) {
-                syslibs.push(sl2)
-            }
+        for name in ["libc".clone(), "libm".clone(), "libdl".clone()] {
+            sys_names.push(name.clone())
+        }
+    }
+    for name in sys_names.view_of() {
+        match find_inst(g, inst.variant, name.clone(), c) {
+            .Some(sidx) => {
+                let sp: str = cc_shared_path(c, g.instances[sidx])
+                if !shared_ins.contains(sp.clone()) {
+                    shared_ins.push(sp)
+                }
+            },
+            .None => {
+                let sl: str = system_lib_flag(name.clone())
+                if !syslibs.contains(sl.clone()) {
+                    syslibs.push(sl.clone())
+                }
+            },
         }
     }
     // Transitive static deps: archives needed by our static deps must

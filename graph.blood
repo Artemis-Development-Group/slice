@@ -3103,6 +3103,27 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
         if dep.len() > 0u64 && dep.clone() != m.name.clone() && !out.contains(dep.clone()) && known.lookup(dep.clone()) is .Some(_) {
             out.push(dep)
         }
+        // Implicit toolchain deps (cc/linker.go + system_shared_libs
+        // defaults): libc/libm/libdl and the crtbegin/crtend object
+        // modules link by built path in platform builds.
+        let sys_names: Vec<str> = []
+        if m.has_prop("system_shared_libs") {
+            for sn in m.list_prop("system_shared_libs") {
+                sys_names.push(sn.clone())
+            }
+        } else {
+            for sn in ["libc".clone(), "libm".clone(), "libdl".clone()] {
+                sys_names.push(sn.clone())
+            }
+        }
+        sys_names.push("crtbegin_so".clone())
+        sys_names.push("crtend_so".clone())
+        for sn in sys_names.view_of() {
+            let bare: str = before_colon(sn.clone())
+            if bare.len() > 0u64 && bare.clone() != m.name.clone() && !out.contains(bare.clone()) && known.lookup(bare.clone()) is .Some(_) {
+                out.push(bare.clone())
+            }
+        }
     }
     out
 }
