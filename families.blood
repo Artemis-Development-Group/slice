@@ -3282,7 +3282,7 @@ pub fn sysroot_flag(c: Config, v: Variant) -> str {
         // x86_64-w64-mingw32, with -isystem .../include.
         let root: str = join_fs(c.top.clone(), "prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8/x86_64-w64-mingw32")
         let cxx: str = "${root}/include/c++/4.8.3"
-        ninja_escape("--sysroot=$root -isystem ${root}/include -isystem $cxx -isystem ${cxx}/i686-w64-mingw32")
+        ninja_escape("--sysroot=$root -isystem ${root}/include -isystem $cxx -isystem ${cxx}/x86_64-w64-mingw32/32 -isystem ${cxx}/x86_64-w64-mingw32")
     } else {
         ""
     }
@@ -4538,6 +4538,20 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     // plus explicit bionic include dirs; an NDK --sysroot alone
     // surfaces the wrong (API-frozen) headers.
     if inst.variant.os == "android" {
+        // Soong cc/config/global.go deviceGlobalCflags sets
+        // -D_FORTIFY_SOURCE=3; bionic headers use it to declare
+        // __open_2/__openat_2 with C linkage. Modules that
+        // explicitly -U_FORTIFY_SOURCE (libc_fortify) opt out.
+        let has_fortify: bool = false
+        for f in flag_list(m, ["cflags", "cppflags"]).view_of() {
+            if f.contains("_FORTIFY_SOURCE") {
+                has_fortify = true
+            }
+        }
+        if !has_fortify {
+            cflags_c.push("-D_FORTIFY_SOURCE=3".clone())
+            cflags_cpp.push("-D_FORTIFY_SOURCE=3".clone())
+        }
         cflags_c.push("-nostdlibinc".clone())
         cflags_cpp.push("-nostdlibinc".clone())
         // Platform builds compile at the "current" API level
