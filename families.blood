@@ -4692,7 +4692,11 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         if inst.variant.os == "android" {
             match find_inst(g, inst.variant, "crtbegin_so".clone(), c) {
                 .Some(cidx) => {
-                    let cobjs: Vec<str> = cc_object_paths_c(g, cidx, c, mut cache)?
+                    let cobjs: Vec<str> = if cidx != idx {
+                        cc_object_paths_c(g, cidx, c, mut cache)?
+                    } else {
+                        []
+                    }
                     if cobjs.len() > 0u64 && !ins.contains(cobjs[0].clone()) {
                         let pre: Vec<str> = [cobjs[0].clone()]
                         for o in ins.view_of() {
@@ -4705,7 +4709,11 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             }
             match find_inst(g, inst.variant, "crtend_so".clone(), c) {
                 .Some(cidx) => {
-                    let cobjs: Vec<str> = cc_object_paths_c(g, cidx, c, mut cache)?
+                    let cobjs: Vec<str> = if cidx != idx {
+                        cc_object_paths_c(g, cidx, c, mut cache)?
+                    } else {
+                        []
+                    }
                     if cobjs.len() > 0u64 && !ins.contains(cobjs[0].clone()) {
                         ins.push(cobjs[0].clone())
                     }
@@ -4962,9 +4970,11 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     for name in sys_names.view_of() {
         match find_inst(g, inst.variant, name.clone(), c) {
             .Some(sidx) => {
-                let sp: str = cc_shared_path(c, g.instances[sidx])
-                if !shared_ins.contains(sp.clone()) {
-                    shared_ins.push(sp)
+                if sidx != idx {
+                    let sp: str = cc_shared_path(c, g.instances[sidx])
+                    if !shared_ins.contains(sp.clone()) {
+                        shared_ins.push(sp)
+                    }
                 }
             },
             .None => {
