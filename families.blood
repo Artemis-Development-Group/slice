@@ -4552,6 +4552,12 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     // Device compiles are platform-style (Soong): -nostdlibinc
     // plus explicit bionic include dirs; an NDK --sysroot alone
     // surfaces the wrong (API-frozen) headers.
+    if inst.variant.os == "windows" {
+        // Soong cc/stl.go non-bionic static libc++ flags.
+        for wf in ["-nostdinc++".clone(), "-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS=".clone(), "-D_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS=".clone(), "-D_LIBCPP_HAS_THREAD_API_WIN32=1".clone()] {
+            cflags_cpp.push(wf.clone())
+        }
+    }
     if inst.variant.os == "android" {
         // Soong cc/config/global.go deviceGlobalCflags sets
         // -D_FORTIFY_SOURCE=3; bionic headers use it to declare
@@ -4868,6 +4874,24 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         }
     }
     let ld: Vec<str> = dedup_strs(flag_list(m, ["ldflags"]))
+    if inst.variant.os == "windows" {
+        // Soong stl.go + config/x86_windows_host.go: static libc++
+        // suppresses driver stdlib, and WindowsLdflags adds the
+        // mingw runtime libs / PE flags.
+        for wf in ["-nostdlib++".clone(), "-static-libgcc".clone(), "-Wl,--dynamicbase".clone(), "-Wl,--nxcompat".clone(), "-lucrt".clone(), "-lssp".clone(), "-ladvapi32".clone(), "-lntdll".clone()] {
+            if !ld.contains(wf.clone()) {
+                ld.push(wf.clone())
+            }
+        }
+        let warch: str = if inst.variant.arch.clone() == "x86" {
+            "-Wl,--large-address-aware".clone()
+        } else {
+            "-Wl,--high-entropy-va".clone()
+        }
+        if !ld.contains(warch.clone()) {
+            ld.push(warch)
+        }
+    }
     if (crt_begin.len() > 0u64 || m.bool_prop("nocrt", false)) && !ld.contains("-nostdlib".clone()) {
         // -nodefaultlibs suppresses driver-added -ldl/-lc under
         // -nostdlib (platform links supply system libs by path).
@@ -5463,8 +5487,22 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     // system -l; "none"/other -> no STL dep (the link flag for
     // "none" is added by the emitter). Excluded STLs are skipped.
     let stl_present: bool = m.has_prop("stl")
-    let stl: str = m.str_prop("stl", "")
+    let stl_raw: str = m.str_prop("stl", "")
     let device: bool = cc_is_device(c, inst.variant)
+    // Soong cc/stl.go: Windows only supports static libc++;
+    // libc++/libc++_static/blank all select libc++_static there.
+    // Non-Windows host/device blank defaults to shared libc++.
+    let stl: str = if inst.variant.os == "windows" {
+        if stl_raw == "libstdc++" || stl_raw == "none" || stl_raw == "system" {
+            stl_raw.clone()
+        } else {
+            "libc++_static".clone()
+        }
+    } else if stl_raw.len() == 0u64 {
+        "libc++".clone()
+    } else {
+        stl_raw.clone()
+    }
     if stl == "libstdc++" {
         if !cc_link_dep(g, inst, "libstdc++".clone(), c, mut shared_ins, mut syslibs) {
             partial += 1u64
@@ -5489,7 +5527,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
                 }
             }
         }
-    } else if stl == "libc++" || stl == "c++_shared" || stl == "ndk_libc++_shared" || ((!stl_present || stl.len() == 0u64) && device) {
+    } else if stl == "libc++" || stl == "c++_shared" || stl == "ndk_libc++_shared" {
         if !name_list_contains(excl_shared.clone(), "libc++".clone()) {
             let tries: Vec<str> = [stl.clone(), "libc++".clone()]
             let done2: bool = false
@@ -5607,6 +5645,19 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     for sp in dedup_strs(static_ins).view_of() {
         if !wholes.contains(sp.clone()) && !absorbed.contains(sp.clone()) {
             final_static.push(sp.clone())
+        }
+    }
+    // Soong cc/linker.go: every Windows link appends libwinpthread
+    // to LateStaticLibs (except libwinpthread itself).
+    if inst.variant.os == "windows" && m.name.clone() != "libwinpthread" {
+        match find_inst(g, inst.variant, "libwinpthread".clone(), c) {
+            .Some(widx) => {
+                let wp: str = cc_static_path(c, g.instances[widx])
+                if !final_static.contains(wp.clone()) && !wholes.contains(wp.clone()) {
+                    final_static.push(wp)
+                }
+            },
+            .None => (),
         }
     }
     (shared_ins, final_static, dedup_strs(wholes), dedup_strs(syslibs), partial)
@@ -8261,8 +8312,8 @@ priv fn llvm_arch_dir(arch: str) -> str {
     }
 }
 
-priv fn llvm_host_triple(c: Config, arch: str) -> str {
-    if c.host_os == "windows" {
+priv fn llvm_host_triple(os: str, arch: str) -> str {
+    if os == "windows" {
         if arch == "x86" {
             "i686-w64-windows-gnu".clone()
         } else {
@@ -8325,12 +8376,22 @@ priv fn llvm_prebuilt_src_file(c: Config, inst: Instance, shared: bool) -> str n
             cands.push(join_fs(dir.clone(), fname_so.clone()))
         }
     } else {
-        let dir: str = join_fs(join_fs(root.clone(), "lib"), llvm_host_triple(c, inst.variant.arch.clone()))
-        if shared {
-            cands.push(join_fs(dir.clone(), fname_so.clone()))
-            cands.push(join_fs(dir.clone(), fname_a.clone()))
+        let dir: str = join_fs(join_fs(root.clone(), "lib"), llvm_host_triple(inst.variant.os.clone(), inst.variant.arch.clone()))
+        // libc++_static's prebuilt file is libc++.a (Soong
+        // clangprebuilts.go static factory strips the suffix).
+        let stem_a: str = if inst.base.clone().ends_with("_static") {
+            "${inst.base[0..(inst.base.len() - 7u64)]}.a"
         } else {
-            cands.push(join_fs(dir.clone(), fname_a.clone()))
+            fname_a.clone()
+        }
+        if inst.variant.os == "windows" {
+            // Windows prebuilts are static-only (.a).
+            cands.push(join_fs(dir.clone(), stem_a.clone()))
+        } else if shared {
+            cands.push(join_fs(dir.clone(), fname_so.clone()))
+            cands.push(join_fs(dir.clone(), stem_a.clone()))
+        } else {
+            cands.push(join_fs(dir.clone(), stem_a.clone()))
             cands.push(join_fs(dir.clone(), fname_so.clone()))
         }
     }
@@ -8378,7 +8439,7 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
                 let ver_dir: str = join_fs(clang_lib.clone(), vers[vers.len() - 1u64].clone())
                 let ext: str = if shared { "so".clone() } else { "a".clone() }
                 let linux_dir: str = join_fs(ver_dir.clone(), "lib/linux")
-                let host_dir: str = join_fs(ver_dir.clone(), "lib/${llvm_host_triple(c, inst.variant.arch.clone())}")
+                let host_dir: str = join_fs(ver_dir.clone(), "lib/${llvm_host_triple(inst.variant.os.clone(), inst.variant.arch.clone())}")
                 let cands: Vec<str> = []
                 if inst.variant.os == "android" {
                     cands.push(join_fs(linux_dir.clone(), "$lib_name-${llvm_arch_dir(inst.variant.arch.clone())}-android.$ext"))

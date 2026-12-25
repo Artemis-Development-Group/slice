@@ -3070,6 +3070,40 @@ priv fn collect_location_refs(s: str, known: Map<str, bool>, mut out: Vec<str>) 
 /// (`key`/`certificate`/`base`/`src`), and `$(location ...)`
 /// labels in command strings. `exclude_*` lists are skipped.
 /// Output is in property order, deduplicated by `push_dep`.
+/// True when the raw module's `target.<os>.enabled` is explicitly
+/// true (e.g. liblog's `target: { windows: { enabled: true } }`).
+/// Used to add Windows-only implicit deps (libc++_static,
+/// libwinpthread) without creating unmatched-variant edges on Linux.
+priv fn target_os_explicitly_enabled(m: Module, os_name: str) -> bool {
+    for p in m.props {
+        if p.name == "target" {
+            match p.value.clone() {
+                .Struct(fields) => {
+                    for f in fields {
+                        if f.name == os_name {
+                            match f.value.clone() {
+                                .Struct(sub) => {
+                                    for sf in sub {
+                                        if sf.name == "enabled" {
+                                            match sf.value.clone() {
+                                                .Bool(b) => return b,
+                                                _ => (),
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
 pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
     let out: Vec<str> = []
     for p in m.props {
@@ -3180,7 +3214,19 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
             "".clone()
         }
         if dep.len() > 0u64 && dep.clone() != m.name.clone() && !out.contains(dep.clone()) && known.lookup(dep.clone()) is .Some(_) {
-            out.push(dep)
+            out.push(dep.clone())
+        }
+        // Windows links use static libc++ (Soong cc/stl.go) and
+        // append libwinpthread to LateStaticLibs (cc/linker.go).
+        // Add them as graph deps for windows-enabled modules so the
+        // target closure includes their prebuilt emit edges.
+        if target_os_explicitly_enabled(m.clone(), "windows") {
+            if dep == "libc++" && m.name.clone() != "libc++_static" && !out.contains("libc++_static".clone()) && known.lookup("libc++_static".clone()) is .Some(_) {
+                out.push("libc++_static".clone())
+            }
+            if m.name.clone() != "libwinpthread" && !out.contains("libwinpthread".clone()) && known.lookup("libwinpthread".clone()) is .Some(_) {
+                out.push("libwinpthread".clone())
+            }
         }
         // Implicit toolchain deps (cc/linker.go + system_shared_libs
         // defaults): libc/libm/libdl and the crtbegin/crtend object
