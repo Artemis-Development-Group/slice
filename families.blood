@@ -4587,6 +4587,12 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             }
         }
     }
+    if inst.variant.arch == "arm" && inst.variant.os == "android" {
+        for armf in ["-mthumb", "-Os", "-msoft-float", "-march=armv7-a", "-mfloat-abi=softfp", "-mfpu=neon"] {
+            cflags_c.push(armf.clone())
+            cflags_cpp.push(armf.clone())
+        }
+    }
     cflags_c.push("-Wno-unknown-warning-option")
     cflags_cpp.push("-Wno-unknown-warning-option")
     // NO_OVERRIDE_GLOBAL_CFLAGS is no longer appended per edge: it
@@ -4629,6 +4635,13 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             if exists_f(apath.clone()) {
                 as_list.push("-isystem $apath")
             }
+        }
+    }
+    // Soong arm global arch flags (cc/config/arm_device.go):
+    // arch-specific asm needs thumb/vfp/neon enabled.
+    if inst.variant.arch == "arm" && inst.variant.os == "android" {
+        for armf in ["-mthumb", "-Os", "-msoft-float", "-march=armv7-a", "-mfloat-abi=softfp", "-mfpu=neon"] {
+            as_list.push(armf.clone())
         }
     }
     let as_text: str = shell_join_flags(dedup_strs(as_list))
