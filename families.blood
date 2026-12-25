@@ -8532,6 +8532,22 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
         }
         rust_env.push("SOONG_RUST_GEN_DIR=$gd")
     }
+    // SrcDeps (srcs from other modules, e.g. cargo_embargo
+    // copy_*_build_out genrules): Soong copies them into the
+    // module out dir and sets OUT_DIR there for include!s.
+    for pat in m.list_prop("srcs") {
+        if pat.starts_with(":") || pat.contains(":") {
+            for o in ref_outputs_c(g, inst.variant, pat.clone(), c, mut cache)? {
+                let destf: str = "$gd/${notdir_of(o.clone())}"
+                if destf != o.clone() {
+                    write_edge(mut w, [destf.clone()], "slice_copy", [o.clone()], [])?
+                    stat.edges += 1u64
+                    implicit.push(destf.clone())
+                }
+            }
+        }
+    }
+    rust_env.push("OUT_DIR=$gd")
     let out: str = rust_output(c, inst)
     write_edge_imp(mut w, [out], "slice_rustc", ins, implicit, [
         Prop { name: "env", value: .Str(shell_join_flags(rust_env.clone())) },
