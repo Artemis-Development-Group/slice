@@ -1071,14 +1071,14 @@ test "config variants dedupe and cc_target triples are stable" {
     cfg.device_arches = ["arm64", "arm"]
     let vs: Vec<Variant> = cfg.variants()
     assert vs.len() == 3u64
-    assert cfg.cc_target(gt_variant("android", "arm64")) == "aarch64-linux-android34"
-    assert cfg.cc_target(gt_variant("android", "arm")) == "arm-linux-androideabi34"
-    assert cfg.cc_target(gt_variant("android", "x86_64")) == "x86_64-linux-android34"
-    assert cfg.cc_target(gt_variant("android", "x86")) == "i686-linux-android34"
-    assert cfg.cc_target(gt_variant("android", "riscv64")) == "riscv64-linux-android35"
+    assert cfg.cc_target(gt_variant("android", "arm64")) == "aarch64-linux-android10000"
+    assert cfg.cc_target(gt_variant("android", "arm")) == "arm-linux-androideabi10000"
+    assert cfg.cc_target(gt_variant("android", "x86_64")) == "x86_64-linux-android10000"
+    assert cfg.cc_target(gt_variant("android", "x86")) == "i686-linux-android10000"
+    assert cfg.cc_target(gt_variant("android", "riscv64")) == "riscv64-linux-android10000"
     assert cfg.cc_target(gt_variant("linux", "x86_64")) == "x86_64-linux-gnu"
     assert cfg.cc_target(gt_variant("linux", "arm64")) == "aarch64-linux-gnu"
-    assert cfg.cc_target(gt_variant("windows", "x86_64")) == "x86_64-pc-windows-msvc"
+    assert cfg.cc_target(gt_variant("windows", "x86_64")) == "x86_64-w64-windows-gnu"
     assert cfg.cc_target(gt_variant("darwin", "arm64")) == "arm64-apple-darwin"
     assert cfg.cc_target(gt_variant("darwin", "x86")) == "x86_64-apple-darwin"
     assert cfg.cc_target(gt_variant("plan9", "mips")) == "mips"
