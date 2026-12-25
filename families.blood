@@ -8410,6 +8410,16 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     }
     let edition: str = m.str_prop("edition", "2021")
     let opt_level: str = m.str_prop("opt_level", "2")
+    // Transitive crate resolution (core/alloc under the built
+    // std) searches -L paths for hash-suffixed rlibs: point it at
+    // the shipped toolchain lib dir for this target.
+    if c.rustc.ends_with("/bin/rustc") {
+        let troot: str = dir_part(dir_part(c.rustc.clone()).clone())
+        let libdir: str = join_fs(join_fs(join_fs(troot.clone(), "lib/rustlib"), rust_target_triple(c, inst.variant)), "lib")
+        if exists_f(libdir.clone()) {
+            externs.push("-L ${ninja_escape(libdir.clone())}")
+        }
+    }
     let out: str = rust_output(c, inst)
     write_edge_imp(mut w, [out], "slice_rustc", ins, implicit, [
         Prop { name: "target", value: .Str(rust_target_triple(c, inst.variant)) },
