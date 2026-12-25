@@ -12,16 +12,17 @@ The goal is feature parity with Soong while being faster and fitting in
 ## Status
 
 Slice is at **v0.1** and is developed against Blood **0.0.22**
-(`blood check` clean, **281 `blood test` cases passing**). It
-generates a complete build graph for a full Android tree (15,643
-`Android.bp` files, ~67k modules → ~123k instances incl. synthesized
-companions, ~1.02M Ninja edges in the latest lenient run) at
-~8 GiB peak RSS — well inside the 16 GiB goal — and writes the
-Soong-compat outputs (`build-<product>.ninja`, `soong/build.ninja`,
-`combined<suffix>.ninja`, `Android-<product>.mk`, `make_vars`,
-`module-info.json`) that `m`, Kati, and atest expect. Strict
-(non-lenient) full-tree generation is being driven to completion
-blocker-by-blocker (39 fixes so far); lenient generation works today.
+(`blood check` clean, **283 `blood test` cases passing**). Strict
+(non-lenient) full-tree generation is **complete** on two trees
+(artemisOS and an `artemis_gsi_a64` build tree): 15,643
+`Android.bp` files, ~67k modules → ~147k instances incl. synthesized
+companions, ~1.58M Ninja edges, **~9 GiB peak RSS** — well inside
+the 16 GiB goal — plus a full Kati manifest for the mk-only modules
+and the Soong-compat outputs (`build-<product>.ninja`,
+`soong/build.ninja`, `combined<suffix>.ninja`, `Android-<product>.mk`,
+`make_vars`, `module-info.json`) that `m`, Kati, and atest expect.
+Module-name parity vs Soong on the GSI tree is 79.5% recall /
+86.6% precision (see `docs/ROADMAP.md`).
 
 Implemented: the Blueprint parser (vars, `select()`, additive
 expressions), defaults/conditionals/`soong_config` resolution,
@@ -41,13 +42,13 @@ such as `mkbootfs`, `fastboot`, `zlib_bench`, `mkbootimg`, and an
 Android arm64 `libz.so` against the NDK sysroot.
 
 Not yet complete — tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md):
-lenient full-tree generation works, while strict-mode (non-lenient)
-generation is progressing blocker-by-blocker (rounds 9–10, ~39
-fixes; target-directed strict generation passes for tested targets,
-emit-all still surfacing blockers); dexpreopt, R8, and aapt2
-splits/overlays exist only in minimal form (round 8);
-compile-at-scale and full compilation of a complete Android image
-are not yet done; plus assorted long-tail family details.
+compile-at-scale is in progress (host `liblog.so` builds; device
+cc closures compiling/linking through the bionic bootstrap,
+blocker-by-blocker); dexpreopt, R8, and aapt2 splits/overlays
+exist only in minimal form (round 8); full compilation of a
+complete Android image and packaging/image assembly are not yet
+done; plus assorted long-tail family details (api-txt synthesis,
+vndk naming, hidl companion naming).
 The design is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 AI agents: start with [`AGENTS.md`](AGENTS.md) (build/test commands,
 Blood gotchas, full-tree test procedure).
@@ -64,7 +65,7 @@ blood build slice.main -o slice
 ```
 
 > Blood is pre-alpha and changes quickly. Slice is verified against
-> the Blood 0.0.22 API (verified: 282/282 tests pass; also builds with 0.0.21).
+> the Blood 0.0.22 API (verified: 283/283 tests pass; also builds with 0.0.21).
 
 ## Using Slice
 

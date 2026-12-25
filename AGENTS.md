@@ -7,24 +7,36 @@ v0.0.22; also builds on 0.0.21). It parses `Android.bp` (+ a native
 Ninja manifest. Goals: 100% Soong parity, faster than Soong,
 <16 GiB RAM.
 
-## Status (2026-12-23, rounds 9–10 strict-mode work in progress)
+## Status (2026-12-24, strict generation DONE; compile-at-scale in progress)
 
-Rounds 9–10 landed ~39 strict-mode blocker fixes (see `git log`;
-HEAD moves fast — do not pin a hash here). Strict full-tree
-generation is still in progress, driven blocker-by-blocker (probe
-loop below); latest frontier cleared: HIDL `<name>.xml` manifest
-companions. Lenient full-tree generation works (numbers below).
+Strict full-tree generation is complete on two trees (artemisOS
+no-product, and the `artemis_gsi_a64` build tree at
+`/run/media/guesty/ArtemisBuild/.../tree`), ~106 numbered blockers
+fixed in total (see `git log`; HEAD moves fast — do not pin a hash
+here). Kati delegation is fully working (bridges staged under
+`<out>/soong/`, make-only delegation list, `AndroidProducts.mk`
+registry staging, combined wrapper subninjas the Kati manifest).
 
-- `blood check` passes; **281 tests pass** (native).
-- Full-tree generation over artemisOS (15,643 `Android.bp`, 64
-  `Android.mk`, ~66,837 modules): latest lenient run 122,995
-  instances (incl. synthesized companions), 1,019,284 edges,
-  ~8–9 GiB peak RSS. Earlier uncontended run: 33.1s @ 216% CPU
-  (381k edges, pre-round-7); do not trust timings taken while a
+- `blood check` passes; **283 tests pass** (native).
+- Strict full-tree (artemisOS, 15,691 `Android.bp`, 64 `Android.mk`,
+  71,383 modules → 147,116 instances, 1,535,468 edges + 413 MiB Kati
+  manifest): 6m12s wall under load, **8.95 GiB peak RSS**; GSI tree
+  7m39s / 9.04 GiB / 1,578,685 edges. No-op rerun 10.2s. Stage split
+  (idle run): discovery ~8s, load ~1s, graph ~49s, emit ~84s,
+  Kati+writeback the rest. Do not trust timings taken while a
   real Soong/siso build is running — the machine swaps/freezes.
-- End-to-end compiled: `examples/mini*` fixtures and real-tree leaf
-  targets (`mkbootfs`, `fastboot`, `zlib_bench`, `mkbootimg`, arm64
-  `libz.so` vs NDK sysroot). Full-image compilation is NOT yet done.
+- Module parity vs Soong (GSI): 59,473/74,806 modules = **79.5%
+  recall, 86.6% precision** (differ at
+  `/tmp/opencode/diffharness2/diff3.py`, outputs `out-gsi/`).
+  Biggest gaps: api-txt synthesis (5,470), vndk-versioned naming
+  (3,718), `*_defaults` info entries (2,068), hidl companion naming.
+- Compile-at-scale in progress (blockers 82–106): manifest parses
+  under ninja; host `liblog.so` builds; device cc closures
+  compiling/linking through the bionic bootstrap (implicit
+  toolchain deps, platform `-nostdlibinc` includes,
+  `androideabi10000` triples). Mini fixtures + leaf targets
+  (`mkbootfs`, `fastboot`, `zlib_bench`, `mkbootimg`, arm64 `libz.so`)
+  compile. Full-image compilation is NOT yet done.
 - Git: `origin` = Artemis-Development-Group/slice, commits authored
   as GuestyMC (git config already set). **Never commit
   `.slice-trial/`** (toolchains, reference clone, multi-GB trial
@@ -62,10 +74,10 @@ grep -E "Maximum resident|Elapsed" "$D/time.log"
 ```
 
 Manifest diffs vs Soong on the same tree use the streaming differ in
-`/tmp/opencode/diffharness2/diff3.py` (outputs in `out3/`). Canonical
-manifest is `<out>/slice/build.ninja` (~500k edges); Soong's is
-~1.69M edges — remaining gap is concentrated in java/copy_prebuilt/
-aidl/aconfig/license/cc_compile/kotlin/dex outputs.
+`/tmp/opencode/diffharness2/diff3.py` (outputs in `out-gsi/`).
+Canonical manifest is `<out>/slice/build.ninja` (1.58M edges on
+artemisOS); Soong's combined shards carry ~2.07M outputs — module
+parity is the meaningful metric today (79.5% recall, see Status).
 
 Notes: `--lenient` downgrades unknown-module/duplicate errors to
 warnings (needed on partial trees). `--force` regenerates even when
@@ -88,7 +100,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 | `mk.blood` | `Android.mk` evaluator (`define`/`eval`/`foreach`, restricted `$(shell)` emulator, `inherit-product`, `$(origin)`, `$(file)`) |
 | `emit.blood` | streaming Ninja writer, rules (incl. `slice_hidl`/`slice_cc_as`/`slice_strip`), DP glob matcher, escaping |
 | `families.blood` | per-family emitters (cc incl. stanzas/STL, java/android aapt2→javac→d8→signapk, apex, aidl/hidl, aconfig, rust, python, sh, prebuilt, genrule) + bridge outputs (`EmitCache` threaded through) |
-| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 18), parse cache |
+| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 21), parse cache |
 | `fsx.blood` | fault-converting fs wrappers |
 | `main.blood` logging | `-v` stage banners, `--log FILE` (buffered `Logger`; live tail is stderr/time.log) |
 | `docs/ARCHITECTURE.md` | design + incremental guarantees |
@@ -133,14 +145,15 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 
 Encounter-driven from here — run strict generation + real compiles,
 fix the top blocker, repeat:
-1. **Finish strict-mode (non-lenient) full-tree generation** —
-   in progress in rounds 9–10 (~39 blocker fixes landed; latest
-   cleared: HIDL `<name>.xml` companions). Keep
-   fix-one-blocker-at-a-time (probe loop below); config completeness,
-   differing-duplicate errors, and Kati-only constructs surface here.
-2. Compile at scale with the real sysroot/tools (thousands of edges);
-   every leaf target so far is a small subset — not yet done.
-3. Edge-parity gaps vs Soong: java (largest), copy_prebuilt, aidl,
+1. ✅ **Strict-mode (non-lenient) full-tree generation** — done
+   (rc=0 on artemisOS + GSI tree, incl. Kati stage). Regression-check
+   with a strict probe after generator changes.
+2. Compile at scale with the real sysroot/tools — in progress
+   (blockers 82–106 cleared; bionic bootstrap linking is the
+   current frontier). Keep fix-one-blocker-at-a-time: targeted
+   gen + `ninja <target>` on the GSI tree, then larger closures.
+3. Edge-parity gaps vs Soong: api-txt synthesis, vndk naming,
+   hidl companion naming, java (largest), copy_prebuilt, aidl,
    aconfig, license_metadata, cc_compile variants, kotlin, dex.
 4. Missing/minimal machinery: dexpreopt stamps, R8 edge, and aapt2
    splits/overlays landed **minimal** in round 8 (`d41d9bb`) — full
@@ -148,10 +161,11 @@ fix the top blocker, repeat:
    native-bridge/host-cross dep transitions in families `find_inst`
    (graph side done), apex validation/compression completeness,
    HIDL companions graph-side, packaging/dist/image assembly.
-5. Kati invocation verified only with a fake ckati — test against a
-   real product-config run. Per-package Ninja shards, finder cache,
-   generation perf (glob expansion in `module_outputs`/`src_files`
-   is the known hot spot; graph+emit stages dominate when uncontended).
+5. ✅ Kati invocation verified against real product-config runs
+   (ckati from the tree on both test trees). Per-package Ninja
+   shards, finder cache, generation perf (emit sequential render
+   was the hot spot — now parallel for all sizes; glob expansion
+   in `module_outputs`/`src_files` remains a known cost).
 
 Strict-probe loop (round 9 onward): one blocker at a time — run a
 strict probe, fix only the top blocker, re-probe. Always
