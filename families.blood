@@ -5063,28 +5063,17 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         for o in ref_objs.view_of() {
             ar_ins.push(o.clone())
         }
-        // Whole-static deps are archived *into* a static library
-        // (their objects, via cc_object_paths), not kept as
-        // separate archives beside it.
+        // Whole-static deps (and their nested whole-static deps) are
+        // archived *into* this static library, matching Soong's
+        // WholeStaticLibObjs propagation.
         let excl_static_ar: Vec<str> = m.list_prop("exclude_static_libs")
+        let whole_seen: Map<u64, bool> = Map.new<u64, bool>()
         for wname in m.list_prop("whole_static_libs") {
             if name_list_contains(excl_static_ar.clone(), wname.clone()) {
                 continue
             }
             match find_inst(g, inst.variant, wname.clone(), c) {
-                .Some(widx) => {
-                    let wdep: Instance = g.instances[widx]
-                    // Rust rlibs contain rustc metadata that llvm-ar
-                    // cannot archive into a C static lib; skip them
-                    // here and link them directly at final link time.
-                    if !wdep.module.kind.clone().starts_with("rust_") {
-                        for o in cc_object_paths_c(g, widx, c, mut cache)? {
-                            if !ar_ins.contains(o.clone()) {
-                                ar_ins.push(o.clone())
-                            }
-                        }
-                    }
-                },
+                .Some(widx) => collect_whole_objs_c(g, widx, c, mut ar_ins, mut whole_seen, mut cache)?,
                 .None => (),
             }
         }
@@ -5120,11 +5109,36 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     stat
 }
 
-/// Transitive --whole-archive closure: Soong flattens a whole
-/// static lib's own whole_static_libs onto the link line's
-/// --whole-archive list (libc_common_shared -> libc_common ->
-/// libc_bionic, libc_syscalls, ...). Emitting them as ordinary
-/// static archives too causes duplicate symbols.
+/// Recursively collects objects of whole_static_libs deps (and
+/// their own whole_static_libs) for archiving into a static lib.
+/// Rust rlibs cannot be archived by llvm-ar; they ride --whole-archive
+/// directly instead.
+priv fn collect_whole_objs_c(g: Graph, idx: u64, c: Config, mut out: Vec<str>, mut seen: Map<u64, bool>, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    if seen.contains(idx) {
+        return out.clone()
+    }
+    seen.insert(idx, true)
+    let inst: Instance = g.instances[idx]
+    if !inst.module.kind.clone().starts_with("rust_") {
+        for o in cc_object_paths_c(g, idx, c, mut cache)? {
+            if !out.contains(o.clone()) {
+                out.push(o.clone())
+            }
+        }
+    }
+    for name in inst.module.list_prop("whole_static_libs") {
+        match find_inst(g, inst.variant, name.clone(), c) {
+            .Some(didx) => out = collect_whole_objs_c(g, didx, c, mut out.clone(), mut seen, mut cache)?,
+            .None => (),
+        }
+    }
+    out.clone()
+}
+
+/// Transitive whole_static_libs closure: their objects are merged
+/// into parent whole archives, so they must not be linked as
+/// ordinary static archives too (duplicate symbols). Rust rlibs are
+/// the exception: they cannot be archived and ride --whole-archive.
 priv fn cc_whole_lib_path(c: Config, dep: Instance) -> str {
     // rust_ffi_static / rust_library produce .rlib, not .a.
     if dep.module.kind.clone().starts_with("rust_") {
@@ -5395,18 +5409,25 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     for pr in static_pairs.view_of() {
         static_ins.push(pr.1.clone())
     }
-    // Flatten transitive whole_static_libs into --whole-archive and
-    // keep them out of ordinary static inputs (linking both copies
-    // causes duplicate symbols, e.g. memmove_resolver in libc.so).
+    // Nested C whole archives are absorbed recursively into their
+    // parent archive's objects; keep them out of ordinary static
+    // inputs (duplicate symbols) and out of --whole-archive. Rust
+    // rlibs cannot be archived, so they still ride --whole-archive.
     let absorbed: Vec<str> = cc_whole_absorbed_paths(g, inst, m, c)
+    let extra_rlibs: Vec<str> = []
     for ap in absorbed.view_of() {
-        if !wholes.contains(ap.clone()) {
-            wholes.push(ap.clone())
+        if ap.ends_with(".rlib") && !wholes.contains(ap.clone()) {
+            extra_rlibs.push(ap.clone())
+        }
+    }
+    for rp in extra_rlibs.view_of() {
+        if !wholes.contains(rp.clone()) {
+            wholes.push(rp.clone())
         }
     }
     let final_static: Vec<str> = []
     for sp in dedup_strs(static_ins).view_of() {
-        if !wholes.contains(sp.clone()) {
+        if !wholes.contains(sp.clone()) && !absorbed.contains(sp.clone()) {
             final_static.push(sp.clone())
         }
     }
