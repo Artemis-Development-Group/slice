@@ -4383,6 +4383,18 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
                 cflags_cpp.push("-I$bpath")
             }
         }
+        let karch: str = if inst.variant.arch.clone() == "riscv64" {
+            "riscv".clone()
+        } else {
+            inst.variant.arch.clone()
+        }
+        for adir in ["asm-$karch".clone(), "asm-generic".clone()] {
+            let apath: str = join_fs(join_fs(join_fs(c.top.clone(), "bionic/libc/kernel"), "uapi"), adir.clone())
+            if exists_f(apath.clone()) {
+                cflags_c.push("-I$apath")
+                cflags_cpp.push("-I$apath")
+            }
+        }
     }
     // Device C++ compiles need the clang-prebuilt libc++ headers
     // explicitly (Soong passes -nostdlibinc + these -I paths; an
