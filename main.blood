@@ -315,7 +315,7 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std
             // so emitted rules use the tree's configured toolchain
             // versions (later CLI/env still win).
             {
-                let prod: str = chosen_var[6..(chosen_var.len() - 11u64)].clone()
+                let prod: str = chosen_var[6..(chosen_var.len() - 10u64)].clone()
                 let mv_path: str = join_fs(eff_soong_dir.clone(), "make_vars-$prod.mk")
                 if exists_f(mv_path.clone()) {
                     let mv_text: str = read_text_f(mv_path.clone())?
