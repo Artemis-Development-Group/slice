@@ -34,6 +34,7 @@ pub struct EmitCache {
     pub exp_cflags: Map<u64, Vec<str>>,
     pub link_ins: Map<u64, LinkIns>,
     pub static_closure: Map<u64, Vec<(u64, str)>>,
+    pub rust_shim_emitted: bool,
     /// Loud-gap ledger: base names emitted as phony stubs
     /// (unknown kind) or in reduced/partial form. Printed by
     /// name in the driver summary — gaps must be named, not
@@ -65,6 +66,7 @@ priv fn new_emit_cache() -> EmitCache {
         exp_cflags: Map.new<u64, Vec<str>>(),
         link_ins: Map.new<u64, LinkIns>(),
         static_closure: Map.new<u64, Vec<(u64, str)>>(),
+        rust_shim_emitted: false,
         gap_stub: [],
         gap_partial: [],
     }
@@ -3286,7 +3288,7 @@ pub fn sysroot_flag(c: Config, v: Variant) -> str {
         let cxx_abs: str = if c.cxx.starts_with("/") { c.cxx.clone() } else { join_fs(c.top.clone(), c.cxx.clone()) }
         let clang_root: str = dir_part(dir_part(cxx_abs.clone()).clone())
         let libcxx: str = join_fs(clang_root.clone(), "include/c++/v1")
-        ninja_escape("--sysroot=$root -isystem ${root}/include -isystem $libcxx")
+        ninja_escape("--sysroot=$root -isystem $libcxx -isystem ${root}/include")
     } else {
         ""
     }
@@ -4967,6 +4969,32 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     }
     let ld_text: str = shell_join_flags(ld)
     let libflags: Vec<str> = []
+    // Shipped rust libstd lacks AOSP's allocator shim and libc++abi
+    // vtables; emit a named partial-gap C shim and link the platform
+    // libc++abi archive (regular archive, pulls only missing members).
+    if has_rust_std && inst.variant.os == "android" {
+        let (shim_src, shim_obj, abi) = rust_stdlib_compat_c(c, inst.variant.arch.clone())?
+        if !cache.rust_shim_emitted {
+            write_edge(mut w, [shim_obj.clone()], "slice_cc_c", [shim_src.clone()], [
+                Prop { name: "cc_target", value: .Str(cc_target.clone()) },
+                Prop { name: "sysroot_flag", value: .Str("".clone()) },
+                Prop { name: "cc", value: .Str(cc_tool_for(c, inst.variant)) },
+                Prop { name: "cxx", value: .Str(cxx_tool_for(c, inst.variant)) },
+                Prop { name: "cflags", value: .Str("-fno-builtin".clone()) },
+            ])?
+            cache.rust_shim_emitted = true
+            if !cache.gap_partial.contains("rust_alloc_shim".clone()) {
+                cache.gap_partial.push("rust_alloc_shim".clone())
+            }
+        }
+        objs.push(shim_obj.clone())
+        if abi.len() > 0u64 {
+            libflags.push(abi.clone())
+            if !link_implicit.contains(abi.clone()) {
+                link_implicit.push(abi.clone())
+            }
+        }
+    }
     libflags.push(join_strs(dedup_strs(syslibs), " "))
     if inst.variant.os == c.host_os {
         for f in dedup_strs(m.list_prop("host_ldlibs")) {
@@ -5138,6 +5166,37 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         stat.edges += 1u64
     }
     stat
+}
+
+/// AOSP's rust allocator shim + libc++abi symbols are missing from
+/// the shipped rust-toolchain libstd (Slice partial gap, reported
+/// by name via EmitCache.gap_partial). Returns
+/// (shim_src, shim_obj, libcxxabi_archive).
+priv fn rust_stdlib_compat_c(c: Config, arch: str) -> (str, str, str) needs { std.sys.Fs } fails { Fault } {
+    let dir: str = join_fs(join_fs(c.out_dir.clone(), "slice/gen"), "common")
+    make_dir_all_f(dir.clone())?
+    let src: str = join_fs(dir.clone(), "rust_alloc_shim.c")
+    let text: str = "/* Slice partial: AOSP rust allocator shim for shipped libstd */\nvoid _RNvCs1MC5dvy6A6L_7___rustc35___rust_no_alloc_shim_is_unstable_v2(void) {}\nunsigned char _RNvCs1MC5dvy6A6L_7___rustc42___rust_alloc_error_handler_should_panic_v2(void) { return 1; }\nvoid _RNvCs1MC5dvy6A6L_7___rustc27___rust_alloc_error_handler(unsigned long size, unsigned long align) { extern void abort(void); abort(); }\n"
+    write_text_f(src.clone(), text)?
+    let abi: str = ""
+    let clang_root: str = join_fs(c.top.clone(), "prebuilts/clang/host/linux-x86")
+    let entries: Vec<std.sys.DirEntry> = try {
+        list_f(clang_root.clone())?
+    } catch {
+        Fault { .. } => [],
+    }
+    for e in entries.view_of() {
+        if abi.len() > 0u64 {
+            break
+        }
+        if e.kind is .Dir {
+            let cand: str = join_fs(join_fs(join_fs(join_fs(join_fs(clang_root.clone(), e.name.clone()), "android_libc++"), "platform"), llvm_arch_dir(arch.clone())), "lib/libc++abi.a")
+            if exists_f(cand.clone()) {
+                abi = cand.clone()
+            }
+        }
+    }
+    (src.clone(), "$dir/rust_alloc_shim.o", abi)
 }
 
 /// Transitive rust rlib closure of the linking module's
