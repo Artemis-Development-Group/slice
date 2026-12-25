@@ -3105,23 +3105,42 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
         }
         // Implicit toolchain deps (cc/linker.go + system_shared_libs
         // defaults): libc/libm/libdl and the crtbegin/crtend object
-        // modules link by built path in platform builds.
-        let sys_names: Vec<str> = []
-        if m.has_prop("system_shared_libs") {
-            for sn in m.list_prop("system_shared_libs") {
-                sys_names.push(sn.clone())
-            }
-        } else {
-            for sn in ["libc".clone(), "libm".clone(), "libdl".clone()] {
-                sys_names.push(sn.clone())
+        // modules link by built path in platform builds. Only
+        // shared/exec-linking kinds get them: static-only modules
+        // (libscudo, shared.enabled:false) would cycle through
+        // libc's whole_static_libs edge back to themselves.
+        let linking: bool = m.kind.clone() == "cc_library" || m.kind.clone() == "cc_library_shared" || m.kind.clone() == "cc_library_host_shared" || m.kind.clone() == "cc_binary" || m.kind.clone() == "cc_binary_host" || m.kind.clone() == "cc_test" || m.kind.clone() == "cc_test_host" || m.kind.clone() == "cc_benchmark" || m.kind.clone() == "cc_benchmark_host" || m.kind.clone() == "cc_aconfig_library"
+        let shared_disabled: bool = false
+        for sf in m.struct_prop("shared".clone()) {
+            if sf.name == "enabled" {
+                match sf.value.clone() {
+                    .Bool(b) => {
+                        if !b {
+                            shared_disabled = true
+                        }
+                    },
+                    _ => (),
+                }
             }
         }
-        sys_names.push("crtbegin_so".clone())
-        sys_names.push("crtend_so".clone())
-        for sn in sys_names.view_of() {
-            let bare: str = before_colon(sn.clone())
-            if bare.len() > 0u64 && bare.clone() != m.name.clone() && !out.contains(bare.clone()) && known.lookup(bare.clone()) is .Some(_) {
-                out.push(bare.clone())
+        if linking && !shared_disabled {
+            let sys_names: Vec<str> = []
+            if m.has_prop("system_shared_libs") {
+                for sn in m.list_prop("system_shared_libs") {
+                    sys_names.push(sn.clone())
+                }
+            } else {
+                for sn in ["libc".clone(), "libm".clone(), "libdl".clone()] {
+                    sys_names.push(sn.clone())
+                }
+            }
+            sys_names.push("crtbegin_so".clone())
+            sys_names.push("crtend_so".clone())
+            for sn in sys_names.view_of() {
+                let bare: str = before_colon(sn.clone())
+                if bare.len() > 0u64 && bare.clone() != m.name.clone() && !out.contains(bare.clone()) && known.lookup(bare.clone()) is .Some(_) {
+                    out.push(bare.clone())
+                }
             }
         }
     }
