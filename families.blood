@@ -3282,13 +3282,21 @@ pub fn sysroot_flag(c: Config, v: Variant) -> str {
         // Soong cc/config/x86_windows_host.go: mingw sysroot at
         // prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8/
         // x86_64-w64-mingw32, with -isystem .../include.
-        let root: str = join_fs(c.top.clone(), "prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8/x86_64-w64-mingw32")
+        let gccroot: str = join_fs(c.top.clone(), "prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8")
+        let root: str = join_fs(gccroot.clone(), "x86_64-w64-mingw32")
         // Clang's bundled libc++ (GCC 4.8.3's libstdc++ lacks
         // C++14 std::string_literals used by liblog).
         let cxx_abs: str = if c.cxx.starts_with("/") { c.cxx.clone() } else { join_fs(c.top.clone(), c.cxx.clone()) }
         let clang_root: str = dir_part(dir_part(cxx_abs.clone()).clone())
         let libcxx: str = join_fs(clang_root.clone(), "include/c++/v1")
-        ninja_escape("--sysroot=$root -isystem $libcxx -isystem ${root}/include")
+        // Soong x86_windows_host.go: -B/-L dirs for mingw bin,
+        // libgcc (32/64) and lib32/lib64 so -lgcc resolves.
+        let gccver: str = "4.8.3".clone()
+        let bit: str = if v.arch == "x86" { "32".clone() } else { "64".clone() }
+        let gcc_lib: str = "${gccroot}/lib/gcc/x86_64-w64-mingw32/$gccver"
+        let gcc_lib_bit: str = if v.arch == "x86" { "${gcc_lib}/32".clone() } else { gcc_lib.clone() }
+        let mingw_lib: str = "${root}/lib$bit"
+        ninja_escape("--sysroot=$root -isystem $libcxx -isystem ${root}/include -B${root}/bin -B$gcc_lib_bit -L$gcc_lib_bit -L$mingw_lib")
     } else {
         ""
     }
