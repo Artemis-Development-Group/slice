@@ -34,6 +34,12 @@ pub struct EmitCache {
     pub exp_cflags: Map<u64, Vec<str>>,
     pub link_ins: Map<u64, LinkIns>,
     pub static_closure: Map<u64, Vec<(u64, str)>>,
+    /// Loud-gap ledger: base names emitted as phony stubs
+    /// (unknown kind) or in reduced/partial form. Printed by
+    /// name in the driver summary — gaps must be named, not
+    /// silently skipped.
+    pub gap_stub: Vec<str>,
+    pub gap_partial: Vec<str>,
 }
 
 /// Memoised result of `cc_link_inputs` for one instance.
@@ -59,6 +65,8 @@ priv fn new_emit_cache() -> EmitCache {
         exp_cflags: Map.new<u64, Vec<str>>(),
         link_ins: Map.new<u64, LinkIns>(),
         static_closure: Map.new<u64, Vec<(u64, str)>>(),
+        gap_stub: [],
+        gap_partial: [],
     }
 }
 
@@ -300,13 +308,19 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
         let last_bucket: u64 = 0u64
         let rci: u64 = 0u64
         for rch in move render_stats {
-            let RenderChunk { edges: redges, unknown: runknown, partial: rpartial, err: rerr } = move rch
+            let RenderChunk { edges: redges, unknown: runknown, partial: rpartial, err: rerr, stub_names: rstub, partial_names: rpart } = move rch
             if rerr.len() > 0u64 {
                 fail Fault { msg: rerr }
             }
             stat.edges += redges
             stat.unknown += runknown
             stat.partial += rpartial
+            for n in move rstub {
+                cache.gap_stub.push(n.clone())
+            }
+            for n in move rpart {
+                cache.gap_partial.push(n.clone())
+            }
             let cpath: str = "${base_path}.chunk$rci"
             let cbytes: Vec<u8> = read_bytes_f(cpath.clone())?
             w.buf.push_bytes(cbytes.view_of())
@@ -383,6 +397,8 @@ pub struct RenderChunk {
     pub unknown: u64,
     pub partial: u64,
     pub err: str,
+    pub stub_names: Vec<str>,
+    pub partial_names: Vec<str>,
 }
 
 /// Renders instances `render_idxs[start..end]` into a chunk temp
@@ -392,7 +408,7 @@ priv fn emit_render_chunk(g: Graph, c: Config, chunk_path: str, render_idxs: Vec
     let w: NinjaWriter = try {
         NinjaWriter.open(chunk_path.clone())?
     } catch {
-        Fault { msg } => return RenderChunk { edges: 0u64, unknown: 0u64, partial: 0u64, err: msg.clone() },
+        Fault { msg } => return RenderChunk { edges: 0u64, unknown: 0u64, partial: 0u64, err: msg.clone(), stub_names: [], partial_names: [] },
     }
     let cache: EmitCache = new_emit_cache()
     cache.outs = move outs_map
@@ -419,13 +435,13 @@ priv fn emit_render_chunk(g: Graph, c: Config, chunk_path: str, render_idxs: Vec
                 Fault { msg } => .Err(Fault { msg: msg.clone() }),
             }
             match fin {
-                .Ok(_) => RenderChunk { edges: st.edges, unknown: st.unknown, partial: st.partial, err: "" },
-                .Err(ferr) => RenderChunk { edges: 0u64, unknown: 0u64, partial: 0u64, err: ferr.msg.clone() },
+                .Ok(_) => RenderChunk { edges: st.edges, unknown: st.unknown, partial: st.partial, err: "", stub_names: cache.gap_stub.clone(), partial_names: cache.gap_partial.clone() },
+                .Err(ferr) => RenderChunk { edges: 0u64, unknown: 0u64, partial: 0u64, err: ferr.msg.clone(), stub_names: [], partial_names: [] },
             }
         },
         .Err(ferr) => {
             NinjaWriter.abort(move w)
-            RenderChunk { edges: 0u64, unknown: 0u64, partial: 0u64, err: ferr.msg.clone() }
+            RenderChunk { edges: 0u64, unknown: 0u64, partial: 0u64, err: ferr.msg.clone(), stub_names: [], partial_names: [] }
         },
     }
 }
@@ -4083,6 +4099,12 @@ priv fn emit_license_metadata_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Confi
 priv fn emit_instance_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inner: EmitStat = emit_instance_inner_c(mut w, g, idx, c, mut cache)?
     let lic: EmitStat = emit_license_metadata_c(mut w, g, idx, c, mut cache)?
+    if inner.unknown + lic.unknown > 0u64 {
+        cache.gap_stub.push(g.instances[idx].base.clone())
+    }
+    if inner.partial + lic.partial > 0u64 {
+        cache.gap_partial.push(g.instances[idx].base.clone())
+    }
     EmitStat {
         edges: inner.edges + lic.edges,
         unknown: inner.unknown + lic.unknown,

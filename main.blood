@@ -102,6 +102,33 @@ priv fn Logger.finish(move l: Logger) needs { std.sys.Fs } {
     }
 }
 
+/// Deduped, sorted, capped name list for loud gap reporting:
+/// "a, b, c (+N more)" — every stubbed/partial module is named
+/// in the log (first `cap`), never silently skipped.
+priv fn gap_name_list(names: Vec<str>, cap: u64) -> str {
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let uniq: Vec<str> = []
+    for n in names.view_of() {
+        if !seen.contains(n.clone()) {
+            seen.insert(n.clone(), true)
+            uniq.push(n.clone())
+        }
+    }
+    uniq.sort()
+    let shown: Vec<str> = []
+    let i: u64 = 0u64
+    while i < uniq.len() && i < cap {
+        shown.push(uniq[i].clone())
+        i += 1u64
+    }
+    let joined: str = join_strs(shown, ", ")
+    if uniq.len() > cap {
+        "$joined (+${uniq.len() - cap} more)"
+    } else {
+        joined.clone()
+    }
+}
+
 priv fn warn(mut lg: Logger, msg: str) needs { std.sys.Fs, std.sys.Stdio } {
     std.sys.Stdio.eprintln(msg)
     lg.write_line(msg)
@@ -437,10 +464,10 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
         warn(mut lg, "slice: ${stat.dup_skipped} module(s) skipped: duplicate output paths")
     }
     if stat.unknown > 0u64 {
-        warn(mut lg, "slice: ${stat.unknown} module(s) use types Slice does not fully implement yet (emitted as phony stubs; see docs/ROADMAP.md)")
+        warn(mut lg, "slice: WARNING: ${stat.unknown} module instance(s) use types Slice does not fully implement yet (emitted as phony stubs; named gaps, see docs/ROADMAP.md): ${gap_name_list(emit_cache.gap_stub.clone(), 25u64)}")
     }
     if stat.partial > 0u64 {
-        warn(mut lg, "slice: ${stat.partial} module(s) emitted in reduced form (partial implementations; see docs/ROADMAP.md)")
+        warn(mut lg, "slice: WARNING: ${stat.partial} module instance(s) emitted in reduced form (partial implementations; named gaps, see docs/ROADMAP.md): ${gap_name_list(emit_cache.gap_partial.clone(), 25u64)}")
     }
     status(mut lg, "slice: emitted make stubs ($stubs) and module-info ($minfo entries)")
     warn(mut lg, "slice: wrote $ninja_path (${stat.edges} edges, $stubs make-stub modules, $minfo module-info entries) and Soong-compat wrappers $combined_path + $soong_ninja_path")
