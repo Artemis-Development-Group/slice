@@ -2132,13 +2132,72 @@ priv fn aconfig_decl_companion_outputs(c: Config, inst: Instance) -> Vec<str> {
 
 /// Strips a leading `:` (and falls back to the head before `:`)
 /// from a dep entry for `find_inst` lookups.
-priv fn rust_dep_name(entry: str) -> str {
-    let bare: str = if entry.starts_with(":") {
-        entry[1..entry.len()].clone()
-    } else {
-        entry.clone()
+/// Rust target triple for a variant (Soong toolchain RustTriple).
+pub fn rust_target_triple(c: Config, v: Variant) -> str {
+    if v.os == "android" {
+        if v.arch == "arm" {
+            return "armv7-unknown-linux-androideabi".clone()
+        }
+        if v.arch == "arm64" {
+            return "aarch64-linux-android".clone()
+        }
+        if v.arch == "x86" {
+            return "i686-linux-android".clone()
+        }
+        if v.arch == "x86_64" {
+            return "x86_64-linux-android".clone()
+        }
+        if v.arch == "riscv64" {
+            return "riscv64gc-linux-android".clone()
+        }
+        return v.arch.clone()
     }
-    bare
+    if v.os == "windows" {
+        if v.arch == "x86_64" {
+            return "x86_64-pc-windows-msvc".clone()
+        }
+        return "i686-pc-windows-msvc".clone()
+    }
+    if v.os == "darwin" || v.os == "macos" {
+        if v.arch == "arm64" {
+            return "arm64-apple-darwin".clone()
+        }
+        return "x86_64-apple-darwin".clone()
+    }
+    // linux host variants (glibc primary; Slice has no musl axis).
+    if v.arch == "arm64" {
+        return "aarch64-unknown-linux-gnu".clone()
+    }
+    if v.arch == "arm" {
+        return "armv7-unknown-linux-gnueabihf".clone()
+    }
+    if v.arch == "x86" {
+        return "i686-unknown-linux-gnu".clone()
+    }
+    "x86_64-unknown-linux-gnu".clone()
+}
+
+priv fn rust_dep_name(entry: str) -> str {
+    if entry.starts_with("//") {
+        // `//pkg/path:name` -> `name` (last colon).
+        let d: [u8] = entry
+        let last: i64 = -1i64
+        let i: u64 = 0u64
+        while i < d.len() {
+            if d[i] == 58u8 {
+                last = i.to_i64()
+            }
+            i += 1u64
+        }
+        if last >= 0i64 && (last.to_u64() + 1u64) < entry.len() {
+            return entry[(last.to_u64() + 1u64)..entry.len()].clone()
+        }
+        return entry.clone()
+    }
+    if entry.starts_with(":") {
+        return entry[1..entry.len()].clone()
+    }
+    entry.clone()
 }
 
 /// Values files of one `aconfig_value_set`: union of the expanded
@@ -2787,14 +2846,17 @@ pub fn shell_join_flags(flags: Vec<str>) -> str {
 }
 
 priv fn shell_quote_token(tok: str) -> str {
-    // Two-word forms (-isystem <dir>): quote only the argument.
-    if tok.starts_with("-isystem ") {
-        let rest: str = tok[9..tok.len()].clone()
-        return "-isystem ${shell_quote_token(rest.clone())}"
-    }
-    if tok.starts_with("-I ") {
-        let rest: str = tok[3..tok.len()].clone()
-        return "-I ${shell_quote_token(rest.clone())}"
+    // Two-word forms (-isystem <dir>, -include <file>): quote
+    // only the argument, never the whole token.
+    match find_str(tok.clone(), " ") {
+        .Some(at) => {
+            let head: str = tok[0..at].clone()
+            if head.starts_with("-") {
+                let rest: str = tok[(at + 1u64)..tok.len()].clone()
+                return "$head ${shell_quote_token(rest.clone())}"
+            }
+        },
+        .None => (),
     }
     let d: [u8] = tok
     let need: bool = false
@@ -8251,6 +8313,7 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     let opt_level: str = m.str_prop("opt_level", "2")
     let out: str = rust_output(c, inst)
     write_edge_imp(mut w, [out], "slice_rustc", ins, implicit, [
+        Prop { name: "target", value: .Str(rust_target_triple(c, inst.variant)) },
         Prop { name: "edition", value: .Str(edition) },
         Prop { name: "crate_type", value: .Str(crate_type_of(m.kind.clone())) },
         Prop { name: "crate_name", value: .Str(crate_name_of(inst)) },
