@@ -4571,7 +4571,39 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         stat.edges += 1u64
     }
     let kind: str = m.kind.clone()
+    // Toolchain crt objects from the graph (device links): with
+    // them on the link line by path, -nostdlib suppresses the
+    // driver's own sysroot crt search (absent in platform builds).
+    let crt_begin: str = ""
+    let crt_end: str = ""
+    if inst.variant.os == "android" {
+        match find_inst(g, inst.variant, "crtbegin_so".clone(), c) {
+            .Some(cidx) => {
+                if cidx != idx {
+                    let cobjs: Vec<str> = cc_object_paths_c(g, cidx, c, mut cache)?
+                    if cobjs.len() > 0u64 {
+                        crt_begin = cobjs[0].clone()
+                    }
+                }
+            },
+            .None => (),
+        }
+        match find_inst(g, inst.variant, "crtend_so".clone(), c) {
+            .Some(cidx) => {
+                if cidx != idx {
+                    let cobjs: Vec<str> = cc_object_paths_c(g, cidx, c, mut cache)?
+                    if cobjs.len() > 0u64 {
+                        crt_end = cobjs[0].clone()
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
     let ld: Vec<str> = dedup_strs(flag_list(m, ["ldflags"]))
+    if crt_begin.len() > 0u64 && !ld.contains("-nostdlib".clone()) {
+        ld.push("-nostdlib".clone())
+    }
     // Variant sanitize/LTO, STL ("none" -> -nostdlib++) and the
     // version_script/dynamic_list/linker_scripts/--no-undefined
     // linker props ride the link flags of shared/exec edges.
@@ -4717,37 +4749,15 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         }
         // Toolchain crt objects bracket the link inputs (Soong
         // linker.go adds crtbegin_so/crtend_so from the graph).
-        if inst.variant.os == "android" {
-            match find_inst(g, inst.variant, "crtbegin_so".clone(), c) {
-                .Some(cidx) => {
-                    let cobjs: Vec<str> = if cidx != idx {
-                        cc_object_paths_c(g, cidx, c, mut cache)?
-                    } else {
-                        []
-                    }
-                    if cobjs.len() > 0u64 && !ins.contains(cobjs[0].clone()) {
-                        let pre: Vec<str> = [cobjs[0].clone()]
-                        for o in ins.view_of() {
-                            pre.push(o.clone())
-                        }
-                        ins = pre
-                    }
-                },
-                .None => (),
+        if crt_begin.len() > 0u64 && !ins.contains(crt_begin.clone()) {
+            let pre: Vec<str> = [crt_begin.clone()]
+            for o in ins.view_of() {
+                pre.push(o.clone())
             }
-            match find_inst(g, inst.variant, "crtend_so".clone(), c) {
-                .Some(cidx) => {
-                    let cobjs: Vec<str> = if cidx != idx {
-                        cc_object_paths_c(g, cidx, c, mut cache)?
-                    } else {
-                        []
-                    }
-                    if cobjs.len() > 0u64 && !ins.contains(cobjs[0].clone()) {
-                        ins.push(cobjs[0].clone())
-                    }
-                },
-                .None => (),
-            }
+            ins = pre
+        }
+        if crt_end.len() > 0u64 && !ins.contains(crt_end.clone()) {
+            ins.push(crt_end.clone())
         }
         let ins: Vec<str> = dedup_strs(ins)
         write_edge_imp(mut w, [shared_out], shared_rule, ins, link_implicit.clone(), [
