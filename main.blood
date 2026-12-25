@@ -316,6 +316,7 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std
     apply_env(mut c)?
     apply_board_config(mut c, opts.board_config.clone())?
     apply_release_flag_defaults(mut c)
+    resolve_bare_tools(mut c)
     absolutize_out(mut c)
     let lg: Logger = Logger.open(c.log_path, c.verbose)?
     let res: Result<u8, Fault> = try {
@@ -571,6 +572,70 @@ priv fn apply_env(mut c: Config) needs { std.sys.Env } fails { Fault } {
             }
         },
         .None => (),
+    }
+}
+
+/// Greatest-named subdir of a top-relative dir containing
+/// `bin/<tool>`; the tool's absolute path, or "".
+priv fn scan_tool_bin(c: Config, rel_dir: str, tool: str) -> str needs { std.sys.Fs } {
+    let abs_dir: str = join_fs(c.top.clone(), rel_dir.clone())
+    let entries: Vec<std.sys.DirEntry> = try {
+        list_f(abs_dir.clone())?
+    } catch {
+        Fault { .. } => return "",
+    }
+    let best: str = ""
+    let best_name: str = ""
+    for e in entries.view_of() {
+        if e.kind is .Dir {
+            let cand: str = join_fs(join_fs(abs_dir.clone(), e.name.clone()), "bin/$tool")
+            if exists_f(cand.clone()) && (best.len() == 0u64 || e.name.clone() > best_name.clone()) {
+                best = cand.clone()
+                best_name = e.name.clone()
+            }
+        }
+    }
+    best.clone()
+}
+
+/// Bare tool names (no slash: "clang", "rustc", ...) resolve to
+/// the tree's prebuilt toolchain bins when present, so generated
+/// manifests build without PATH setup. Explicit paths and JSON
+/// config values are left untouched.
+priv fn resolve_bare_tools(mut c: Config) -> () needs { std.sys.Fs } {
+    let tags: Vec<str> = ["${c.host_os}-${c.host_arch}".clone(), "${c.host_os}-x86".clone()]
+    if !c.cc.contains("/") {
+        for tag in tags.view_of() {
+            let p: str = scan_tool_bin(c, "prebuilts/clang/host/$tag".clone(), c.cc.clone())
+            if p.len() > 0u64 {
+                c.cc = p.clone()
+                break
+            }
+        }
+    }
+    if !c.cxx.contains("/") {
+        for tag in tags.view_of() {
+            let p: str = scan_tool_bin(c, "prebuilts/clang/host/$tag".clone(), c.cxx.clone())
+            if p.len() > 0u64 {
+                c.cxx = p.clone()
+                break
+            }
+        }
+    }
+    if !c.ar.contains("/") {
+        for tag in tags.view_of() {
+            let p: str = scan_tool_bin(c, "prebuilts/clang/host/$tag".clone(), c.ar.clone())
+            if p.len() > 0u64 {
+                c.ar = p.clone()
+                break
+            }
+        }
+    }
+    if !c.rustc.contains("/") {
+        let p: str = scan_tool_bin(c, "prebuilts/rust-toolchain/${c.host_os}-${c.host_arch}".clone(), c.rustc.clone())
+        if p.len() > 0u64 {
+            c.rustc = p.clone()
+        }
     }
 }
 
