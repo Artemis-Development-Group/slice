@@ -8155,12 +8155,50 @@ priv fn emit_prebuilt(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cac
 // ---------------------------------------------------------------------
 // Bridge outputs (Soong's singletons, Slice-sized)
 
+/// Shipped toolchain rlib for a rust_toolchain_library instance:
+/// `<rustc-root>/lib/rustlib/<triple>/lib/lib<crate>-*.rlib`.
+priv fn toolchain_shipped_rlib(c: Config, inst: Instance) -> str needs { std.sys.Fs } {
+    let rustc: str = c.rustc.clone()
+    if !rustc.ends_with("/bin/rustc") {
+        return ""
+    }
+    let root: str = dir_part(dir_part(rustc.clone()).clone())
+    let dir: str = join_fs(join_fs(join_fs(root.clone(), "lib/rustlib"), rust_target_triple(c, inst.variant)), "lib")
+    let entries: Vec<std.sys.DirEntry> = try {
+        list_f(dir.clone())?
+    } catch {
+        Fault { .. } => return "",
+    }
+    let prefix: str = "lib${crate_name_of(inst)}-"
+    for e in entries.view_of() {
+        if e.name.clone().starts_with(prefix.clone()) && e.name.clone().ends_with(".rlib") {
+            return join_fs(dir.clone(), e.name.clone())
+        }
+    }
+    ""
+}
+
 priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
     let kind: str = m.kind.clone()
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     let gd: str = gen_dir(c, inst)
+    // rust_toolchain_library*: emit a copy of the shipped
+    // toolchain rlib for this target instead of source-building
+    // the stdlib crates (also breaks the core<->builtins
+    // bootstrap cycle the way Soong's bootstrap externs do).
+    // Counted partial: shipped flags may differ from a source build.
+    if kind.clone().starts_with("rust_toolchain_library") {
+        let shipped: str = toolchain_shipped_rlib(c, inst)
+        if shipped.len() > 0u64 {
+            let out0: str = rust_output(c, inst)
+            write_edge(mut w, [out0.clone()], "slice_copy", [shipped.clone()], [])?
+            stat.edges += 1u64
+            stat.partial += 1u64
+            return stat
+        }
+    }
     // Expand `srcs` globs first (`src/**/*.rs` is the norm); the
     // raw-pattern `rust_root` fallback only sees literals.
     // rust_aconfig_library has no srcs: its crate root is the
