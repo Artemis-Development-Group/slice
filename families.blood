@@ -1932,9 +1932,10 @@ priv fn rust_root_g_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> (s
             rs.push(f.clone())
         }
     }
-    let cr: str = m.str_prop("crate_root", "")
-    let cr: str = if cr.len() > 0 {
-        cr.clone()
+    let cr0: str = m.str_prop("crate_root", "")
+    let from_toolchain: bool = cr0.len() == 0u64
+    let cr: str = if cr0.len() > 0 {
+        cr0.clone()
     } else {
         // rust_toolchain_library*: crate root is toolchain-
         // injected (toolchain_crate_root), resolved like crate_root.
@@ -1953,9 +1954,20 @@ priv fn rust_root_g_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> (s
                 }
             }
         } else {
-            for f in expand_pattern_c(m.dir, cr.clone(), mut cache)? {
-                root = f.clone()
-                break
+            // toolchain_crate_root paths are relative to the
+            // toolchain root (the rustc version dir), not m.dir.
+            if from_toolchain && c.rustc.ends_with("/bin/rustc") {
+                let troot: str = dir_part(dir_part(c.rustc.clone()).clone())
+                let cand: str = join_fs(troot.clone(), cr.clone())
+                if exists_f(cand.clone()) {
+                    root = cand.clone()
+                }
+            }
+            if root.len() == 0 {
+                for f in expand_pattern_c(m.dir, cr.clone(), mut cache)? {
+                    root = f.clone()
+                    break
+                }
             }
         }
         if root.len() == 0 {
