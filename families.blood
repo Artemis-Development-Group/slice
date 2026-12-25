@@ -5137,6 +5137,15 @@ priv fn cc_rust_rlib_closure_c(g: Graph, idx: u64, inst: Instance, m: Module, c:
             .None => (),
         }
     }
+    // C/C++ links that pull in rust rlibs also need the rust std
+    // rlib (allocator error handler, rust_eh_personality, C++ ABI
+    // vtables) — Soong cc/rust.go rustStdlib().
+    if out.len() > 0u64 && inst.variant.os == "android" {
+        match find_inst(g, inst.variant, "libstd".clone(), c) {
+            .Some(sidx) => collect_rust_rlibs_c(g, sidx, c, mut out, mut seen),
+            .None => (),
+        }
+    }
     out
 }
 
