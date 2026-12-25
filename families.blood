@@ -3296,7 +3296,8 @@ pub fn sysroot_flag(c: Config, v: Variant) -> str {
         let gcc_lib: str = "${gccroot}/lib/gcc/x86_64-w64-mingw32/$gccver"
         let gcc_lib_bit: str = if v.arch == "x86" { "${gcc_lib}/32".clone() } else { gcc_lib.clone() }
         let mingw_lib: str = "${root}/lib$bit"
-        ninja_escape("--sysroot=$root -isystem $libcxx -isystem ${root}/include -B${root}/bin -B$gcc_lib_bit -L$gcc_lib_bit -L$mingw_lib")
+        let mflag: str = if v.arch == "x86" { "-m32".clone() } else { "-m64".clone() }
+        ninja_escape("--sysroot=$root -isystem $libcxx -isystem ${root}/include $mflag -B${root}/bin -B$gcc_lib_bit -L$gcc_lib_bit -B$mingw_lib -L$mingw_lib")
     } else {
         ""
     }
