@@ -2184,6 +2184,18 @@ pub fn rust_target_triple(c: Config, v: Variant) -> str {
     "x86_64-unknown-linux-gnu".clone()
 }
 
+/// Graph-resolved dep instance for a rust dep name: prefer the
+/// instance dep resolution already chose (and targeted pruning
+/// kept), falling back to emit-time re-resolution by name.
+priv fn rust_dep_instance(g: Graph, idx: u64, inst: Instance, name: str, c: Config) -> Option<u64> {
+    for didx in g.deps[idx].view_of() {
+        if g.instances[didx].base.clone() == name {
+            return .Some(didx)
+        }
+    }
+    find_inst(g, inst.variant, name, c)
+}
+
 priv fn rust_dep_name(entry: str) -> str {
     if entry.starts_with("//") {
         // `//pkg/path:name` -> `name` (last colon).
@@ -8271,7 +8283,7 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     }
     for dep_name in all_dep_names.view_of() {
         if true {
-            match find_inst(g, inst.variant, rust_dep_name(dep_name.clone()), c) {
+            match rust_dep_instance(g, idx, inst, rust_dep_name(dep_name.clone()), c) {
                 .Some(didx) => {
                     let dep: Instance = g.instances[didx]
                     let crate_name: str = crate_name_of(dep)
