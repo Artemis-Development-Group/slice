@@ -4588,7 +4588,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         }
     }
     if inst.variant.arch == "arm" && inst.variant.os == "android" {
-        for armf in ["-mthumb", "-Os", "-msoft-float", "-march=armv7-a", "-mfloat-abi=softfp", "-mfpu=neon"] {
+        for armf in ["-mthumb", "-Os", "-fomit-frame-pointer", "-msoft-float", "-march=armv7-a", "-mfloat-abi=softfp", "-mfpu=neon"] {
             cflags_c.push(armf.clone())
             cflags_cpp.push(armf.clone())
         }
@@ -4640,7 +4640,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     // Soong arm global arch flags (cc/config/arm_device.go):
     // arch-specific asm needs thumb/vfp/neon enabled.
     if inst.variant.arch == "arm" && inst.variant.os == "android" {
-        for armf in ["-mthumb", "-Os", "-msoft-float", "-march=armv7-a", "-mfloat-abi=softfp", "-mfpu=neon"] {
+        for armf in ["-mthumb", "-Os", "-fomit-frame-pointer", "-msoft-float", "-march=armv7-a", "-mfloat-abi=softfp", "-mfpu=neon"] {
             as_list.push(armf.clone())
         }
     }
@@ -8505,7 +8505,7 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
             Fault { .. } => [],
         }
         for pe in pentries.view_of() {
-            if pe.name.clone().starts_with("libproc_macro-") && pe.name.clone().ends_with(".so") {
+            if pe.name.clone().starts_with("libproc_macro-") && pe.name.clone().ends_with(".rlib") || pe.name.clone().ends_with(".so") {
                 let ppath: str = join_fs(pdir.clone(), pe.name.clone())
                 externs.push("--extern proc_macro=${ninja_escape(ppath.clone())}")
                 implicit.push(ppath.clone())
