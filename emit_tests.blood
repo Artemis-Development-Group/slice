@@ -370,7 +370,7 @@ test "rules text hoists global_cflags into the cc compile rules" {
     let c: Config = Config.defaults(".", "linux", "x86_64")
     let text: str = ninja_rules_text(c)
     assert text.contains("global_cflags = -Wno-error=deprecated-declarations ")
-    assert text.contains("-Wno-cast-function-type-mismatch\n")
+    assert text.contains("-Wno-cast-function-type-mismatch ")
     // Both compile rules append $global_cflags after per-edge $cflags.
     assert text.contains("\u{24}cflags \u{24}global_cflags -MMD")
     assert text.contains("rule slice_cc_c\n")

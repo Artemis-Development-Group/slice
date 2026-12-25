@@ -424,6 +424,21 @@ priv fn apply_conditional(mut m: Module, key: str, move fields: Vec<Prop>, v: Va
     }
 }
 
+/// Soong arch-list optional features (android/arch_list.go
+/// `archFeatures` + `androidArchFeatureMap`) enabled for a variant.
+/// The plain arm device variant uses armv7-a-neon, which auto-enables
+/// `soft_ceil_floor` (libm's soft float ceil/floor sources); plain
+/// arm64 (armv8-a) enables none.
+priv fn arch_feature_enabled(name: str, v: Variant, c: Config) -> bool {
+    if v.os != c.target_os {
+        return false
+    }
+    match name {
+        "soft_ceil_floor" => v.arch == "arm",
+        _ => false,
+    }
+}
+
 priv fn merge_cond_fields(mut m: Module, move fields: Vec<Prop>, v: Variant, c: Config) {
     for f in move fields {
         let fname: str = f.name.clone()
@@ -431,6 +446,12 @@ priv fn merge_cond_fields(mut m: Module, move fields: Vec<Prop>, v: Variant, c: 
         if is_cond_key(fname) {
             if fval is .Struct(sub) {
                 apply_conditional(mut m, fname, move sub, v, c)
+            }
+        } else if arch_feature_enabled(fname.clone(), v, c) {
+            // Nested arch feature struct: merge when enabled (e.g.
+            // arch.arm.soft_ceil_floor).
+            if fval is .Struct(sub) {
+                merge_cond_fields(mut m, move sub, v, c)
             }
         } else if fname != "name" {
             merge_one_prop(mut m, Prop { name: move fname, value: move fval }, true)
