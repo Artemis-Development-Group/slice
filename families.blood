@@ -4513,14 +4513,6 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         cflags_c.push("-fPIC")
         cflags_cpp.push("-fPIC")
     }
-    for f in incs {
-        cflags_c.push(f.clone())
-        cflags_cpp.push(f.clone())
-    }
-    for f in exp {
-        cflags_c.push(f.clone())
-        cflags_cpp.push(f.clone())
-    }
     // Device C++ compiles need the clang-prebuilt libc++ headers
     // explicitly (Soong passes -nostdlibinc + these -I paths; an
     // --sysroot alone does not surface the platform c++/v1 here).
@@ -4569,6 +4561,14 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
                 cflags_cpp.push("-isystem $apath")
             }
         }
+    }
+    for f in incs {
+        cflags_c.push(f.clone())
+        cflags_cpp.push(f.clone())
+    }
+    for f in exp {
+        cflags_c.push(f.clone())
+        cflags_cpp.push(f.clone())
     }
     cflags_c.push("-Wno-unknown-warning-option")
     cflags_cpp.push("-Wno-unknown-warning-option")
