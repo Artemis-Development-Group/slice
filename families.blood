@@ -8209,7 +8209,9 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     }
     if m.bool_prop("no_stdlibs", false) {
         let corelibs: Vec<str> = []
-        if m.name.clone() == "libcore.rust_sysroot" {
+        if m.name.clone() == "libcompiler_builtins.rust_sysroot" {
+            // builtins crate: no corelib deps (would cycle)
+        } else if m.name.clone() == "libcore.rust_sysroot" {
             corelibs.push("libcompiler_builtins.rust_sysroot".clone())
         } else if m.name.clone() == "liballoc.rust_sysroot" {
             corelibs.push("libcore.rust_sysroot".clone())
