@@ -3281,8 +3281,12 @@ pub fn sysroot_flag(c: Config, v: Variant) -> str {
         // prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8/
         // x86_64-w64-mingw32, with -isystem .../include.
         let root: str = join_fs(c.top.clone(), "prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8/x86_64-w64-mingw32")
-        let cxx: str = "${root}/include/c++/4.8.3"
-        ninja_escape("--sysroot=$root -isystem ${root}/include -isystem $cxx -isystem ${cxx}/x86_64-w64-mingw32/32 -isystem ${cxx}/x86_64-w64-mingw32")
+        // Clang's bundled libc++ (GCC 4.8.3's libstdc++ lacks
+        // C++14 std::string_literals used by liblog).
+        let cxx_abs: str = if c.cxx.starts_with("/") { c.cxx.clone() } else { join_fs(c.top.clone(), c.cxx.clone()) }
+        let clang_root: str = dir_part(dir_part(cxx_abs.clone()).clone())
+        let libcxx: str = join_fs(clang_root.clone(), "include/c++/v1")
+        ninja_escape("--sysroot=$root -isystem ${root}/include -isystem $libcxx")
     } else {
         ""
     }
@@ -4948,6 +4952,18 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             kept_ld.push(lf.clone())
         }
         ld = kept_ld
+    }
+    // Bionic's custom panic handler (libbionic_panic_abort) and the
+    // shipped rust libstd both export rust_begin_unwind; keep the
+    // bionic one (earlier in --whole-archive) as Soong does.
+    let has_bionic_panic: bool = false
+    let has_rust_std: bool = false
+    for w in wholes.view_of() {
+        if w.contains("libbionic_panic_abort") { has_bionic_panic = true }
+        if w.clone().ends_with("libstd.rlib") { has_rust_std = true }
+    }
+    if has_bionic_panic && has_rust_std && !ld.contains("-Wl,--allow-multiple-definition".clone()) {
+        ld.push("-Wl,--allow-multiple-definition".clone())
     }
     let ld_text: str = shell_join_flags(ld)
     let libflags: Vec<str> = []
