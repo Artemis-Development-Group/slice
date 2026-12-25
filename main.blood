@@ -632,9 +632,12 @@ priv fn resolve_bare_tools(mut c: Config) -> () needs { std.sys.Fs } {
         }
     }
     if !c.rustc.contains("/") {
-        let p: str = scan_tool_bin(c, "prebuilts/rust-toolchain/${c.host_os}-${c.host_arch}".clone(), c.rustc.clone())
-        if p.len() > 0u64 {
-            c.rustc = p.clone()
+        for tag in tags.view_of() {
+            let p: str = scan_tool_bin(c, "prebuilts/rust-toolchain/$tag".clone(), c.rustc.clone())
+            if p.len() > 0u64 {
+                c.rustc = p.clone()
+                break
+            }
         }
     }
 }
