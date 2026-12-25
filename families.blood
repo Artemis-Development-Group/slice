@@ -8326,6 +8326,37 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
             }
         }
     }
+    // Transitive rust deps as explicit externs (Soong passes the
+    // full closure; unhashed Slice rlib names cannot be found by
+    // hash through -L search alone).
+    {
+        let visited: Map<u64, bool> = Map.new<u64, bool>()
+        let queue: Vec<u64> = g.deps[idx].clone()
+        let qi: u64 = 0u64
+        while qi < queue.len() {
+            let cur: u64 = queue[qi]
+            qi += 1u64
+            if visited.contains(cur) {
+                continue
+            }
+            visited.insert(cur, true)
+            let dep: Instance = g.instances[cur]
+            if dep.module.kind.clone().starts_with("rust_") {
+                let crate_name: str = crate_name_of(dep)
+                if !extern_seen.contains(crate_name.clone()) {
+                    extern_seen.insert(crate_name.clone(), true)
+                    let path: str = rust_output(c, dep)
+                    externs.push("--extern $crate_name=$path")
+                    implicit.push(path.clone())
+                }
+            }
+            for didx2 in g.deps[cur].view_of() {
+                if !visited.contains(didx2) {
+                    queue.push(didx2)
+                }
+            }
+        }
+    }
     // rust_aconfig_library auto rustlibs (codegen/
     // rust_aconfig_library.go SourceProviderDeps), when present.
     if kind == "rust_aconfig_library" {
