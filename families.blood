@@ -7982,7 +7982,7 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
     // libclang_rt_prebuilt_*: srcs are factory-injected from the
     // clang lib layout: device `lib/linux/<lib>-<arch>-android.a`,
     // host `lib/<triple>/<lib>.a` under lib/clang/<ver>/.
-    if m.kind.clone().starts_with("libclang_rt_prebuilt") && !m.kind.clone().contains("object") {
+    if (m.kind.clone().starts_with("libclang_rt_prebuilt") || m.kind.clone().starts_with("llvm_prebuilt_library")) && !m.kind.clone().contains("object") {
         let shared: bool = m.kind.clone().contains("shared")
         let lib_name: str = m.str_prop("lib_name", inst.base.clone())
         let root: str = clang_prebuilt_root(c)
