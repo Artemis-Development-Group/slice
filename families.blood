@@ -3214,11 +3214,13 @@ priv fn cc_object_paths_d_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache,
         return []
     }
     let inst: Instance = g.instances[idx]
-    // Rust modules produce no loose .o files (objects live inside
-    // the .rlib archive); consumers archiving/linking them use
-    // the archive path directly.
+    // Rust modules produce no loose .o files; rlibs cannot be
+    // archived into C static libs or linked directly as archives
+    // by lld (metadata is not ELF). They are handled as separate
+    // rustc externs, not as C object paths.
     if inst.module.kind.clone().starts_with("rust_") {
-        return module_outputs_c(g, idx, c, mut cache)?
+        let empty: Vec<str> = []
+        return empty
     }
     let gd: str = gen_dir(c, inst)
     let outs: Vec<str> = []
@@ -4903,6 +4905,16 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         cc_link_inputs_c(g, idx, c, mut cache)?
     }
     stat.partial += link_partial
+    if m.has_prop("system_shared_libs") && m.list_prop("system_shared_libs").len() == 0u64 {
+        let kept_ld: Vec<str> = []
+        for lf in ld.view_of() {
+            if lf.starts_with("-l") && lf.len() > 2u64 {
+                continue
+            }
+            kept_ld.push(lf.clone())
+        }
+        ld = kept_ld
+    }
     let ld_text: str = shell_join_flags(ld)
     let libflags: Vec<str> = []
     libflags.push(join_strs(dedup_strs(syslibs), " "))
