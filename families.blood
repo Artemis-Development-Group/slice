@@ -4644,6 +4644,21 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             as_list.push(armf.clone())
         }
     }
+    // Soong asflags/cflags `%d` placeholders are substituted
+    // with Platform_sdk_version (e.g.
+    // -DPLATFORM_SDK_VERSION=%d in crtbrand.S).
+    let sdk_ver: str = if c.platform_sdk_version.len() > 0u64 {
+        c.platform_sdk_version.clone()
+    } else {
+        "37".clone()
+    }
+    let ai: u64 = 0u64
+    while ai < as_list.len() {
+        if as_list[ai].contains("%d") {
+            as_list[ai] = replace_all(as_list[ai].clone(), "%d".clone(), sdk_ver.clone())
+        }
+        ai += 1u64
+    }
     let as_text: str = shell_join_flags(dedup_strs(as_list))
     let gd: str = gen_dir(c, inst)
     let edge_cc: str = cc_tool_for(c, inst.variant)
