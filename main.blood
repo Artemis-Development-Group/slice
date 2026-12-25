@@ -310,6 +310,18 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std
                 let cfg_val5: Value = parse_json(cfg_bytes5, extra_path)?
                 c.apply_json(cfg_val5)
             }
+            // Tool paths live in make_vars-<product>.mk, not in
+            // soong.variables: adopt SOONG_CLANG/CLANG_CXX/AR/RUSTC
+            // so emitted rules use the tree's configured toolchain
+            // versions (later CLI/env still win).
+            {
+                let prod: str = chosen_var[6..(chosen_var.len() - 11u64)].clone()
+                let mv_path: str = join_fs(eff_soong_dir.clone(), "make_vars-$prod.mk")
+                if exists_f(mv_path.clone()) {
+                    let mv_text: str = read_text_f(mv_path.clone())?
+                    apply_make_vars_tools(mut c, mv_text.clone())
+                }
+            }
         }
     }
     apply_opts(mut c, opts)
@@ -596,6 +608,53 @@ priv fn scan_tool_bin(c: Config, rel_dir: str, tool: str) -> str needs { std.sys
         }
     }
     best.clone()
+}
+
+/// Adopts tool paths from a Soong make_vars file
+/// (`SOONG_CLANG := ...` lines). Only fields still holding bare
+/// names are overridden (explicit configuration and CLI options
+/// applied later still win).
+priv fn apply_make_vars_tools(mut c: Config, text: str) -> () {
+    for line in split_on(text.clone(), "\n") {
+        let ln: str = line.clone()
+        if ln.starts_with("SOONG_CLANG := ") && !c.cc.contains("/") {
+            let v0: str = ln[15..ln.len()].clone()
+            let v: str = match find_str(v0.clone(), " ") {
+                .Some(at) => v0[0..at].clone(),
+                .None => v0.clone(),
+            }
+            if v.len() > 0u64 {
+                c.cc = v.clone()
+            }
+        } else if ln.starts_with("SOONG_CLANG_CXX := ") && !c.cxx.contains("/") {
+            let v0: str = ln[19..ln.len()].clone()
+            let v: str = match find_str(v0.clone(), " ") {
+                .Some(at) => v0[0..at].clone(),
+                .None => v0.clone(),
+            }
+            if v.len() > 0u64 {
+                c.cxx = v.clone()
+            }
+        } else if ln.starts_with("SOONG_AR := ") && !c.ar.contains("/") {
+            let v0: str = ln[12..ln.len()].clone()
+            let v: str = match find_str(v0.clone(), " ") {
+                .Some(at) => v0[0..at].clone(),
+                .None => v0.clone(),
+            }
+            if v.len() > 0u64 {
+                c.ar = v.clone()
+            }
+        } else if ln.starts_with("SOONG_RUSTC := ") && !c.rustc.contains("/") {
+            let v0: str = ln[15..ln.len()].clone()
+            let v: str = match find_str(v0.clone(), " ") {
+                .Some(at) => v0[0..at].clone(),
+                .None => v0.clone(),
+            }
+            if v.len() > 0u64 {
+                c.rustc = v.clone()
+            }
+        }
+    }
 }
 
 /// Bare tool names (no slash: "clang", "rustc", ...) resolve to
