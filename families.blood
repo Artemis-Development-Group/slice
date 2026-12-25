@@ -2771,6 +2771,15 @@ pub fn shell_join_flags(flags: Vec<str>) -> str {
 }
 
 priv fn shell_quote_token(tok: str) -> str {
+    // Two-word forms (-isystem <dir>): quote only the argument.
+    if tok.starts_with("-isystem ") {
+        let rest: str = tok[9..tok.len()].clone()
+        return "-isystem ${shell_quote_token(rest.clone())}"
+    }
+    if tok.starts_with("-I ") {
+        let rest: str = tok[3..tok.len()].clone()
+        return "-I ${shell_quote_token(rest.clone())}"
+    }
     let d: [u8] = tok
     let need: bool = false
     let i: u64 = 0u64
