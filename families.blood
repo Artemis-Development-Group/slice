@@ -8453,6 +8453,19 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     }
     let edition: str = m.str_prop("edition", "2021")
     let opt_level: str = m.str_prop("opt_level", "2")
+    // Transitive crate resolution searches -L paths: include
+    // every extern dep's gen dir (unhashed Slice rlib names are
+    // found there) alongside the shipped toolchain lib dir.
+    {
+        let ldirs_seen: Map<str, bool> = Map.new<str, bool>()
+        for p in implicit.view_of() {
+            let d: str = dir_part(p.clone())
+            if d.len() > 0u64 && !ldirs_seen.contains(d.clone()) {
+                ldirs_seen.insert(d.clone(), true)
+                externs.push("-L ${ninja_escape(d.clone())}")
+            }
+        }
+    }
     // Transitive crate resolution (core/alloc under the built
     // std) searches -L paths for hash-suffixed rlibs: point it at
     // the shipped toolchain lib dir for this target.
