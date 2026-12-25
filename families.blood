@@ -4679,7 +4679,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     }
     let wholes_d: Vec<str> = dedup_strs(wholes.clone())
     if wholes_d.len() > 0 {
-        libflags.push("--whole-archive ${join_strs(escape_paths(wholes_d.view_of()), " ")} --no-whole-archive")
+        libflags.push("-Wl,--whole-archive ${join_strs(escape_paths(wholes_d.view_of()), " ")} -Wl,--no-whole-archive")
     }
     let libs_text: str = join_strs(dedup_strs(libflags), " ")
     if cpp_flags_list.len() > 0 || m.has_prop("cpp_std") {
