@@ -3276,6 +3276,12 @@ pub fn cxx_tool_for(c: Config, v: Variant) -> str {
 pub fn sysroot_flag(c: Config, v: Variant) -> str {
     if v.os == "android" && c.android_sysroot.len() > 0 {
         ninja_escape("--sysroot=${c.android_sysroot}")
+    } else if v.os == "windows" && c.top.len() > 0u64 {
+        // Soong cc/config/x86_windows_host.go: mingw sysroot at
+        // prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8/
+        // x86_64-w64-mingw32, with -isystem .../include.
+        let root: str = join_fs(c.top.clone(), "prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8/x86_64-w64-mingw32")
+        ninja_escape("--sysroot=$root -isystem ${root}/include")
     } else {
         ""
     }
