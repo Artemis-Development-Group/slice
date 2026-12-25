@@ -5101,6 +5101,44 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     stat
 }
 
+/// Archives absorbed into --whole-archive deps through their own
+/// whole_static_libs: their objects are already archived inside the
+/// parent whole archive, so linking them again as ordinary archives
+/// produces duplicate symbols (e.g. libc_dynamic_dispatch inside
+/// libc_common_shared defines memmove_resolver twice).
+priv fn cc_whole_absorbed_paths(g: Graph, inst: Instance, c: Config) -> Vec<str> {
+    let paths: Vec<str> = []
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    for name in inst.module.list_prop("whole_static_libs") {
+        match find_inst(g, inst.variant, name.clone(), c) {
+            .Some(didx) => collect_whole_absorbed(g, didx, c, mut paths, mut seen),
+            .None => (),
+        }
+    }
+    paths
+}
+
+priv fn collect_whole_absorbed(g: Graph, idx: u64, c: Config, mut paths: Vec<str>, mut seen: Map<u64, bool>) {
+    if seen.contains(idx) {
+        return
+    }
+    seen.insert(idx, true)
+    let inst: Instance = g.instances[idx]
+    for name in inst.module.list_prop("whole_static_libs") {
+        match find_inst(g, inst.variant, name.clone(), c) {
+            .Some(didx) => {
+                let dep: Instance = g.instances[didx]
+                let p: str = cc_static_path(c, dep)
+                if !paths.contains(p.clone()) {
+                    paths.push(p.clone())
+                }
+                collect_whole_absorbed(g, didx, c, mut paths, mut seen)
+            },
+            .None => (),
+        }
+    }
+}
+
 /// (shared inputs, static inputs, whole-archive inputs, -l flags,
 /// unknown-dep count). Cached per instance; stanza flavours use
 /// `cc_link_inputs_m_c` directly (uncached).
@@ -5328,9 +5366,10 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     // (libflags). Transitive static closures may also reach them as
     // ordinary archives; linking both copies causes duplicate symbols
     // (e.g. memmove_resolver in libc.so).
+    let absorbed: Vec<str> = cc_whole_absorbed_paths(g, inst, c)
     let final_static: Vec<str> = []
     for sp in dedup_strs(static_ins).view_of() {
-        if !wholes.contains(sp.clone()) {
+        if !wholes.contains(sp.clone()) && !absorbed.contains(sp.clone()) {
             final_static.push(sp.clone())
         }
     }
