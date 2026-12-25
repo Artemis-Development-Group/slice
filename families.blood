@@ -8003,12 +8003,24 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
             if vers.len() > 0u64 {
                 let ver_dir: str = join_fs(clang_lib.clone(), vers[vers.len() - 1u64].clone())
                 let ext: str = if shared { "so".clone() } else { "a".clone() }
-                let f: str = if inst.variant.os == "android" {
-                    join_fs(join_fs(ver_dir.clone(), "lib/linux"), "$lib_name-${llvm_arch_dir(inst.variant.arch.clone())}-android.$ext")
+                let linux_dir: str = join_fs(ver_dir.clone(), "lib/linux")
+                let host_dir: str = join_fs(ver_dir.clone(), "lib/${llvm_host_triple(c, inst.variant.arch.clone())}")
+                let cands: Vec<str> = []
+                if inst.variant.os == "android" {
+                    cands.push(join_fs(linux_dir.clone(), "$lib_name-${llvm_arch_dir(inst.variant.arch.clone())}-android.$ext"))
+                    cands.push(join_fs(linux_dir.clone(), "$lib_name-$ext"))
+                    cands.push(join_fs(join_fs(linux_dir.clone(), llvm_arch_dir(inst.variant.arch.clone())), "$lib_name-$ext"))
                 } else {
-                    join_fs(join_fs(ver_dir.clone(), "lib/${llvm_host_triple(c, inst.variant.arch.clone())}"), "$lib_name.$ext")
+                    cands.push(join_fs(host_dir.clone(), "$lib_name.$ext"))
                 }
-                if exists_f(f.clone()) {
+                let f: str = ""
+                for cand in cands.view_of() {
+                    if exists_f(cand.clone()) {
+                        f = cand.clone()
+                        break
+                    }
+                }
+                if f.len() > 0u64 {
                     let d: str = if shared {
                         cc_shared_path(c, inst)
                     } else {
