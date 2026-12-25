@@ -7869,12 +7869,17 @@ priv fn prebuilt_eff_dest(c: Config, inst: Instance, fields: Vec<Prop>, src: str
 priv fn clang_prebuilt_root(c: Config) -> str needs { std.sys.Fs } {
     let cc: str = c.cc.clone()
     if cc.ends_with("/bin/clang") || cc.ends_with("/bin/clang++") {
-        let root: str = dir_part(dir_part(cc.clone()).clone())
-        if root.len() > 0u64 {
-            if root.starts_with("/") {
-                return root.clone()
-            }
-            return join_fs(c.top.clone(), root.clone())
+        // make_vars tool paths are top-relative
+        // ("prebuilts/clang/host/.../bin/clang"), so prefix c.top
+        // before taking the two dirname components.
+        let cc_abs: str = if cc.starts_with("/") {
+            cc.clone()
+        } else {
+            join_fs(c.top.clone(), cc.clone())
+        }
+        let root: str = dir_part(dir_part(cc_abs.clone()).clone())
+        if root.len() > 0u64 && exists_f(join_fs(root.clone(), "lib/clang")) {
+            return root.clone()
         }
     }
     // Host prebuilt tag uses the 32-bit spelling (linux-x86).
