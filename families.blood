@@ -4905,6 +4905,19 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         cc_link_inputs_c(g, idx, c, mut cache)?
     }
     stat.partial += link_partial
+    // Whole-archive and by-path system libs are passed via `libs =`,
+    // so Ninja needs them as implicit deps to build them before the
+    // link edge runs.
+    for wp in wholes.view_of() {
+        if !link_implicit.contains(wp.clone()) {
+            link_implicit.push(wp.clone())
+        }
+    }
+    for sp in syslibs.view_of() {
+        if !sp.starts_with("-l") && !link_implicit.contains(sp.clone()) {
+            link_implicit.push(sp.clone())
+        }
+    }
     if m.has_prop("system_shared_libs") && m.list_prop("system_shared_libs").len() == 0u64 {
         let kept_ld: Vec<str> = []
         for lf in ld.view_of() {
