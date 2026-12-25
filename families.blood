@@ -5543,6 +5543,27 @@ priv fn system_lib_flag(name: str) -> str {
 /// callers count those as partial and omit them instead of
 /// fabricating a `-l<name>` flag the linker cannot satisfy.
 priv fn cc_link_dep(g: Graph, from: Instance, name: str, c: Config, mut shared_ins: Vec<str>, mut syslibs: Vec<str>) -> bool {
+    // On platform device builds, libc/libdl/libm are real modules in
+    // the graph (bionic libc, bionic/libdl), and must be linked by
+    // built path — e.g. libdl.so exports dlopen/android_dlopen_ext
+    // from libdl_static, which no -ldl syslib provides.
+    if from.variant.os == "android" && is_system_lib(name.clone()) {
+        match find_inst(g, from.variant, name.clone(), c) {
+            .Some(didx) => {
+                let dep: Instance = g.instances[didx]
+                let p: str = if dep.module.kind == "cc_library_static" || dep.module.kind == "cc_library_host_static" || dep.module.kind == "cc_prebuilt_library_static" {
+                    cc_static_path(c, dep)
+                } else {
+                    cc_shared_path(c, dep)
+                }
+                if !shared_ins.contains(p.clone()) {
+                    shared_ins.push(p)
+                }
+                return true
+            },
+            .None => (),
+        }
+    }
     // Dep lists may repeat a name (defaults merge); keep the
     // first occurrence only so link lines do not duplicate.
     if is_system_lib(name.clone()) {

@@ -488,7 +488,9 @@ priv fn target_key_matches(name: str, v: Variant, c: Config, host_branch: bool) 
         }
         return false
     }
-    if v.os == "android" && name == "android" {
+    // Soong android/arch.go: os.Bionic() covers Android and
+    // LinuxBionic, so `target.bionic` applies to device variants.
+    if v.os == "android" && (name == "android" || name == "bionic") {
         return true
     }
     let is64: bool = v.arch == "arm64" || v.arch == "x86_64" || v.arch == "riscv64"
