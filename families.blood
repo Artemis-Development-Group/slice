@@ -8505,7 +8505,7 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
             Fault { .. } => [],
         }
         for pe in pentries.view_of() {
-            if pe.name.clone().starts_with("libproc_macro-") && pe.name.clone().ends_with(".rlib") || pe.name.clone().ends_with(".so") {
+            if pe.name.clone().starts_with("libproc_macro-") && (pe.name.clone().ends_with(".rlib") || pe.name.clone().ends_with(".so")) {
                 let ppath: str = join_fs(pdir.clone(), pe.name.clone())
                 externs.push("--extern proc_macro=${ninja_escape(ppath.clone())}")
                 implicit.push(ppath.clone())
