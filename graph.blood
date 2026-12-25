@@ -3131,7 +3131,21 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
         // deps (rust/config Corelibs), else --sysroot=/dev/null
         // rustc invocations cannot resolve `core`.
         if m.kind.clone().starts_with("rust_") && m.bool_prop("no_stdlibs", false) {
-            for cn in ["libcore.rust_sysroot".clone(), "liballoc.rust_sysroot".clone(), "libcompiler_builtins.rust_sysroot".clone()] {
+            // Layered corelibs (rust.go): core needs only
+            // compiler_builtins; alloc needs core+builtins; other
+            // no_stdlibs modules get all three.
+            let corelibs: Vec<str> = []
+            if m.name.clone() == "libcore.rust_sysroot" {
+                corelibs.push("libcompiler_builtins.rust_sysroot".clone())
+            } else if m.name.clone() == "liballoc.rust_sysroot" {
+                corelibs.push("libcore.rust_sysroot".clone())
+                corelibs.push("libcompiler_builtins.rust_sysroot".clone())
+            } else {
+                for cn in ["libcore.rust_sysroot".clone(), "liballoc.rust_sysroot".clone(), "libcompiler_builtins.rust_sysroot".clone()] {
+                    corelibs.push(cn.clone())
+                }
+            }
+            for cn in corelibs.view_of() {
                 if cn.clone() != m.name.clone() && !out.contains(cn.clone()) && known.lookup(cn.clone()) is .Some(_) {
                     out.push(cn.clone())
                 }

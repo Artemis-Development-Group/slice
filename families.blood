@@ -8208,7 +8208,18 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
         }
     }
     if m.bool_prop("no_stdlibs", false) {
-        for cn in ["libcore.rust_sysroot".clone(), "liballoc.rust_sysroot".clone(), "libcompiler_builtins.rust_sysroot".clone()] {
+        let corelibs: Vec<str> = []
+        if m.name.clone() == "libcore.rust_sysroot" {
+            corelibs.push("libcompiler_builtins.rust_sysroot".clone())
+        } else if m.name.clone() == "liballoc.rust_sysroot" {
+            corelibs.push("libcore.rust_sysroot".clone())
+            corelibs.push("libcompiler_builtins.rust_sysroot".clone())
+        } else {
+            for cn in ["libcore.rust_sysroot".clone(), "liballoc.rust_sysroot".clone(), "libcompiler_builtins.rust_sysroot".clone()] {
+                corelibs.push(cn.clone())
+            }
+        }
+        for cn in corelibs.view_of() {
             if cn.clone() != m.name.clone() && !all_dep_names.contains(cn.clone()) {
                 all_dep_names.push(cn.clone())
             }
