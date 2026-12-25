@@ -4644,7 +4644,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         while ai2 < cflags_c.len() {
             if cflags_c[ai2].starts_with("--include=") {
                 let relh: str = cflags_c[ai2][10..cflags_c[ai2].len()].clone()
-                cflags_c[ai2] = "-include ${join_fs(m.dir, relh.clone())}"
+                cflags_c[ai2] = "-include${join_fs(m.dir, relh.clone())}"
             }
             ai2 += 1u64
         }
@@ -4652,7 +4652,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         while ai3 < cflags_cpp.len() {
             if cflags_cpp[ai3].starts_with("--include=") {
                 let relh: str = cflags_cpp[ai3][10..cflags_cpp[ai3].len()].clone()
-                cflags_cpp[ai3] = "-include ${join_fs(m.dir, relh.clone())}"
+                cflags_cpp[ai3] = "-include${join_fs(m.dir, relh.clone())}"
             }
             ai3 += 1u64
         }
