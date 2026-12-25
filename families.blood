@@ -4834,6 +4834,9 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         // -nodefaultlibs suppresses driver-added -ldl/-lc under
         // -nostdlib (platform links supply system libs by path).
         ld.push("-nodefaultlibs".clone())
+        if !ld.contains("-nostdlib".clone()) {
+            ld.push("-nostdlib".clone())
+        }
     }
     // Variant sanitize/LTO, STL ("none" -> -nostdlib++) and the
     // version_script/dynamic_list/linker_scripts/--no-undefined
