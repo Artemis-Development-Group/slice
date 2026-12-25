@@ -4637,6 +4637,26 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             }
         }
     }
+    // Soong cc compiler translates `--include=<rel>` module
+    // cflags into `-include <module-dir>/<rel>`.
+    {
+        let ai2: u64 = 0u64
+        while ai2 < cflags_c.len() {
+            if cflags_c[ai2].starts_with("--include=") {
+                let relh: str = cflags_c[ai2][10..cflags_c[ai2].len()].clone()
+                cflags_c[ai2] = "-include ${join_fs(m.dir, relh.clone())}"
+            }
+            ai2 += 1u64
+        }
+        let ai3: u64 = 0u64
+        while ai3 < cflags_cpp.len() {
+            if cflags_cpp[ai3].starts_with("--include=") {
+                let relh: str = cflags_cpp[ai3][10..cflags_cpp[ai3].len()].clone()
+                cflags_cpp[ai3] = "-include ${join_fs(m.dir, relh.clone())}"
+            }
+            ai3 += 1u64
+        }
+    }
     // Soong arm global arch flags (cc/config/arm_device.go):
     // arch-specific asm needs thumb/vfp/neon enabled.
     if inst.variant.arch == "arm" && inst.variant.os == "android" {
