@@ -4370,6 +4370,20 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         cflags_c.push(f.clone())
         cflags_cpp.push(f.clone())
     }
+    // Device compiles are platform-style (Soong): -nostdlibinc
+    // plus explicit bionic include dirs; an NDK --sysroot alone
+    // surfaces the wrong (API-frozen) headers.
+    if inst.variant.os == "android" {
+        cflags_c.push("-nostdlibinc".clone())
+        cflags_cpp.push("-nostdlibinc".clone())
+        for bdir in ["bionic/libc/include".clone(), "bionic/libc/kernel/uapi".clone(), "bionic/libc/async_safe/include".clone()] {
+            let bpath: str = join_fs(c.top.clone(), bdir.clone())
+            if exists_f(bpath.clone()) {
+                cflags_c.push("-I$bpath")
+                cflags_cpp.push("-I$bpath")
+            }
+        }
+    }
     // Device C++ compiles need the clang-prebuilt libc++ headers
     // explicitly (Soong passes -nostdlibinc + these -I paths; an
     // --sysroot alone does not surface the platform c++/v1 here).
