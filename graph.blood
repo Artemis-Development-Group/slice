@@ -3052,6 +3052,14 @@ priv fn collect_location_refs(s: str, known: Map<str, bool>, mut out: Vec<str>) 
 pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
     let out: Vec<str> = []
     for p in m.props {
+        // bionic bootstrap: libstdc++'s target.bionic.shared
+        // system_shared_libs: ["libc"] would cycle with libc's
+        // whole_static_libs libstdc++ (static) dep. Soong resolves
+        // these as distinct variants; the link line still includes
+        // the syslib by path.
+        if p.name == "system_shared_libs" && m.name == "libstdc++" {
+            continue
+        }
         // vintf_fragments entries are file paths unless they name
         // a known module (generated HAL manifest modules do);
         // the nested walk below handles them known-only.
