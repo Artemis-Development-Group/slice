@@ -4376,7 +4376,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     if inst.variant.os == "android" {
         cflags_c.push("-nostdlibinc".clone())
         cflags_cpp.push("-nostdlibinc".clone())
-        for bdir in ["bionic/libc/include".clone(), "bionic/libc/kernel/uapi".clone(), "bionic/libc/async_safe/include".clone()] {
+        for bdir in ["bionic/libc/include".clone(), "bionic/libc/kernel/uapi".clone(), "bionic/libc/kernel/android/uapi".clone(), "bionic/libc/async_safe/include".clone()] {
             let bpath: str = join_fs(c.top.clone(), bdir.clone())
             if exists_f(bpath.clone()) {
                 cflags_c.push("-I$bpath")
@@ -7551,6 +7551,8 @@ priv fn clang_prebuilt_root(c: Config) -> str needs { std.sys.Fs } {
         }
     }
     // Host prebuilt tag uses the 32-bit spelling (linux-x86).
+    // Among versioned dirs pick the greatest name (newest clang).
+    let best: str = ""
     let tags: Vec<str> = ["${c.host_os}-${c.host_arch}".clone(), "${c.host_os}-x86".clone()]
     for tag in tags.view_of() {
         let host_dir: str = join_fs(join_fs(join_fs(c.top.clone(), "prebuilts"), "clang/host"), tag.clone())
@@ -7562,13 +7564,13 @@ priv fn clang_prebuilt_root(c: Config) -> str needs { std.sys.Fs } {
         for e in entries {
             if e.kind is .Dir && e.name.starts_with("clang-") {
                 let cand: str = join_fs(host_dir.clone(), e.name.clone())
-                if exists_f(join_fs(cand.clone(), "android_libc++")) {
-                    return cand.clone()
+                if exists_f(join_fs(cand.clone(), "android_libc++")) && (best.len() == 0u64 || e.name.clone() > base_part(best.clone())) {
+                    best = cand.clone()
                 }
             }
         }
     }
-    ""
+    best.clone()
 }
 
 priv fn llvm_arch_dir(arch: str) -> str {
