@@ -5324,7 +5324,17 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     for pr in static_pairs.view_of() {
         static_ins.push(pr.1.clone())
     }
-    (shared_ins, dedup_strs(static_ins), wholes, dedup_strs(syslibs), partial)
+    // Whole-archive deps are linked only inside -Wl,--whole-archive
+    // (libflags). Transitive static closures may also reach them as
+    // ordinary archives; linking both copies causes duplicate symbols
+    // (e.g. memmove_resolver in libc.so).
+    let final_static: Vec<str> = []
+    for sp in dedup_strs(static_ins).view_of() {
+        if !wholes.contains(sp.clone()) {
+            final_static.push(sp.clone())
+        }
+    }
+    (shared_ins, final_static, wholes, dedup_strs(syslibs), partial)
 }
 
 /// Appends `(idx, path)` unless `idx` is already in `seen`
