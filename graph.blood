@@ -5385,6 +5385,37 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         }
     }
 
+    // `prefer: false` prebuilts are shadowed by a same-name source
+    // instance of the same variant (Soong prebuilt.go): drop the
+    // prebuilt from keep so it cannot claim the shared output
+    // paths and cause the emitter's whole-instance dup-skip to
+    // drop the source instance's unique outputs (e.g. liblog.a
+    // next to the prebuilt's liblog.so).
+    {
+        let si: u64 = 0u64
+        while si < instances.len() {
+            if keep[si] && (instances[si].module.kind.starts_with("cc_prebuilt") || instances[si].module.kind.starts_with("llvm_prebuilt")) && instances[si].module.bool_prop("prefer", true) == false {
+                let sj: u64 = 0u64
+                let shadowed: bool = false
+                while sj < instances.len() {
+                    if sj != si && instances[sj].base.clone() == instances[si].base.clone() && !instances[sj].module.kind.starts_with("cc_prebuilt") && !instances[sj].module.kind.starts_with("llvm_prebuilt") {
+                        let a: Variant = instances[si].variant.clone()
+                        let b: Variant = instances[sj].variant.clone()
+                        if a.os == b.os && a.arch == b.arch && a.image == b.image && a.sdk == b.sdk && a.sanitize == b.sanitize && a.lto == b.lto {
+                            shadowed = true
+                            break
+                        }
+                    }
+                    sj += 1u64
+                }
+                if shadowed {
+                    bool_replace_at(mut keep, si, false)
+                }
+            }
+            si += 1u64
+        }
+    }
+
     // Strict unknown-dep failures, deferred until the closure is
     // known: only reachable referrers fail a target-directed build
     // (--all / no-target builds fail on the first, as before);
