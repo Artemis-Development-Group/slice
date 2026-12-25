@@ -6,7 +6,7 @@ Items marked ✅ are implemented and tested; everything else is
 planned work, not vapour — the module/property model in `value.blood`
 was designed so each item slots in without restructuring.
 
-## Implemented in v0.1 (status as of 2026-12-23, rounds 7–9 in progress)
+## Implemented in v0.1 (status as of 2026-12-24, rounds 9–10 generation complete)
 
 - ✅ Blueprint (`.bp`) parser: modules, nested structs, lists, ints,
   bools, top-level variables with `+=`, `//` and `/* */` comments,
@@ -54,9 +54,7 @@ was designed so each item slots in without restructuring.
   broader deterministic `$(shell)` emulator (`find`/`ls`/`cat`/…)
   that never executes commands. These dex/R8/split paths are present
   but minimal — not yet validated for full Soong fidelity at scale.
-- ✅ Round 9 strict-mode series (`869d24d..494723f`, in progress;
-  lenient full-tree generation already works, strict generation is
-  being driven forward blocker-by-blocker — see Verification):
+- ✅ Round 9 strict-mode series (`869d24d..494723f`):
   package-scoped duplicate modules coexist (warning, not failure);
   `.bp` wins over a same-dir `Android.mk` translation; release-flag
   defaults seeded from `build/release/flag_declarations/*.textproto`;
@@ -74,6 +72,19 @@ was designed so each item slots in without restructuring.
   round 9: `java_sdk_library` stub companions,
   `sdk_<kind>_current_<base>` snapshots, `dump-oat-<image>` phonies);
   cycle errors now print the DFS path.
+- ✅ Rounds 9–10 completion (`d4afac2..9e7ab35`, ~40 further blockers):
+  strict full-tree generation rc=0 on artemisOS (no product) and on
+  the `artemis_gsi_a64` build tree; complete Kati delegation (bridge
+  staging under `<out>/soong/`, `OUT_DIR/TMPDIR/BUILD_DATETIME_FILE`
+  env, `.module_paths/Android.mk.list` + `AndroidProducts.mk.list`,
+  make-only delegation semantics, ancestor-dir delegation for
+  conditional subdir fragments, `release-config` staging,
+  `soong_api.zip`); combined manifest subninjas the Kati manifest;
+  autogen RRO companions; `rust_proc_macro`/`rust_bindgen` host
+  variants; `prefer:false` prebuilt shadowing; STL as a real graph
+  dep. Compile-at-scale is now the active front (blockers 82–106):
+  manifest parses under ninja, host `liblog.so` builds, device
+  `liblog` closure compiling/linking through the bionic bootstrap.
 
 ## Parity work remaining
 
@@ -124,9 +135,9 @@ Soong ~1.69M on the same tree), not absence. Remaining gaps:
 - `LOCAL_*` long tail: module tags/variant filtering, `LOCAL_MULTILIB`,
   partition placement (`LOCAL_VENDOR_MODULE` etc.), stem/suffix
   defaults per `BUILD_*` template, `LOCAL_EXPORT_*` transitivity.
-- Combined graph: `subninja`-merge Slice + Kati outputs into
-  `out/combined-<product>.ninja` like `core/ninja.mk` (today Kati runs
-  standalone; its outputs are not yet merged into Slice's manifest).
+- ✅ Combined graph: `subninja`-merge Slice + Kati outputs into
+  `out/combined-<product>.ninja` (Kati manifest subninja-ed from the
+  combined wrapper since `2d56982`).
 - NDK dialect prelude (`Application.mk`, `APP_*`, `import-module`).
 
 ### Generation/platform
@@ -139,40 +150,62 @@ Soong ~1.69M on the same tree), not absence. Remaining gaps:
   today discovery walks the tree every run (hashing is the cheap part).
 - Shared property arena: variant instances currently clone the module
   tree; a future pass should share immutable prop values.
-- Windows/macOS host toolchains in `Config.cc_target` (extend triples),
+- Windows/macOS host toolchains in `Config.cc_target` (mingw triples
+  landed; windows sysroot headers for cross compiles still open),
   `soong.environment.used`-style env tracking (today: whole-config
   fingerprint), `bpfmt`-equivalent formatter, `slice query` module-graph
   dumps, trace/metrics output.
 
 ### Verification against real AOSP
 
-Status (2026-12-23, rounds 7–9): `slice --lenient` generates the full
-artemisOS tree (15,643 `Android.bp`, 64 `Android.mk`, ~66,837 modules
-→ 70,212 instances, 499,835 edges, 7.7 GiB peak RSS; second run
-no-op). **Strict (non-lenient) full-tree generation is in progress**:
-round 9 fixed ~27 blockers one at a time (see Implemented above);
-the current known frontier is `apex_test` resolution from a
-`cc_genrule`, with the remaining blockers still unknown until probed.
-Compiled end-to-end so far are only leaf targets (`mkbootfs`,
-`fastboot`, `zlib_bench`, `mkbootimg`, and an Android arm64 `libz.so`
-vs the NDK sysroot) — compile-at-scale is **not yet done**, and
-full-image compilation is not done. Remaining against this tree:
+Status (2026-12-24): **strict full-tree generation is DONE** on two
+trees — rc=0 end-to-end including the Kati stage:
 
-- Finish strict-mode full-tree generation (one blocker at a time;
-  frontier: `apex_test` from `cc_genrule`), then driven stub-count /
-  edge-parity reduction (java largest) against Soong's manifest.
-- Compile at scale with the real sysroot/tools (thousands of edges),
-  fixing header propagation, genrule tools, and default-flag gaps as
-  they surface; profile glob expansion in `module_outputs`/`src_files`.
-- Diff Slice's `build.ninja` edge set against Soong's for the same
-  tree (same outputs, modulo ordering) — differ harness exists; the
-  ~1.69M-vs-~500k edge gap is concentrated in java/copy_prebuilt/
-  aidl/aconfig/license/cc_compile/kotlin/dex outputs.
-- Benchmark: clean generation time/RAM, null-run time, single-header
-  edit edge count (`ninja -d explain`), at 16 GiB budget. Historical,
-  measured 2026-12-23 on the pre-round-7 shallow subset (WSL2, cold
-  out/; superseded for generation by the full-tree lenient numbers
-  above): full generation
-  **4m11s wall, 31 MB peak RSS**; no-op second run **0.9s, 14 MB**.
-  Clean compiles: mkbootfs ~11s, fastboot ~2m16s (480 edges),
-  zlib_bench ~13s, libz (android) ~2.5s, mkbootimg ~2s.
+- artemisOS (no product): 15,643 `Android.bp`, 64 `Android.mk`;
+  1,583,976 build edges in Slice's manifest (24 GiB) + 415 MiB Kati
+  manifest; peak RSS 8.96 GiB; no-op second run 10.2s.
+- GSI build tree (`--product artemis_gsi_a64`): 1,578,685 edges,
+  26 GiB manifest + 553 MiB Kati manifest; peak RSS 9.04 GiB.
+
+Benchmarks (all under load — a concurrent siso build was running;
+`nice -n 10`, ~200–235% CPU — treat wall times as pessimistic;
+no clean idle-machine benchmark of current code exists yet):
+
+| Run | Wall | Peak RSS | Edges |
+|---|---|---|---|
+| Strict emit-all, artemisOS | 6m12s | 8.95 GiB | 1,583,976 |
+| Strict emit-all regression rerun | 6m25s | 8.96 GiB | (rc=0) |
+| Strict emit-all, GSI tree | 7m39s | 9.04 GiB | 1,578,685 |
+| No-op rerun (fingerprint hit) | 10.2s | — | — |
+| Lenient full-tree (earlier code) | 232s | 8.9 GiB | 1,152,401 |
+
+Module parity vs Soong (GSI tree, `module-info.json` names vs
+Soong shard `module_name=` tags): Slice 68,666 modules, Soong
+74,806, intersection 59,473 → **79.5% recall, 86.6% precision**.
+Only-Soong buckets: api-txt artifacts (5,470), vndk-versioned
+libs (3,718), `*_defaults` info entries (2,068), hidl-interface
+naming (645), stubs (558). Only-Slice: license modules (2,558),
+hidl/java companion naming (2,021) — much of both sides is
+synthesized-name scheme differences, so logical coverage is
+higher than the raw recall. Differ:
+`/tmp/opencode/diffharness2/diff3.py` (outputs in `out-gsi/`).
+
+Compile-at-scale (in progress, blockers 82–106 cleared): manifest
+parses under ninja; host `liblog.so` builds with tree clang;
+device `liblog` closure compiling/linking through the bionic
+bootstrap (implicit toolchain deps land as real graph deps;
+platform-style `-nostdlibinc` + bionic/clang includes;
+`androideabi10000` triples). Remaining against this tree:
+
+- Finish compile-at-scale: `liblog`/`libbase` closures, then
+  larger targets (apexd, java/framework subset), fixing emitter
+  gaps as they surface (genrule tools, rust links, python/sh,
+  header propagation).
+- Close the parity buckets above (api-txt synthesis, vndk
+  naming, hidl companion naming) toward 100% module parity;
+  then output-path-level diffing.
+- Cold-start independence: drop reliance on a prior Soong build's
+  `out/` (variables fallback, staged `release-config` binary).
+- Packaging/dist/image assembly (systemimage, super/vbmeta).
+- Clean idle-machine benchmark (generation + no-op + edit-rebuild
+  edge counts) at the 16 GiB budget.
