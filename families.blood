@@ -8189,7 +8189,7 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     // the stdlib crates (also breaks the core<->builtins
     // bootstrap cycle the way Soong's bootstrap externs do).
     // Counted partial: shipped flags may differ from a source build.
-    if kind.clone().starts_with("rust_toolchain_library") {
+    if kind.clone().starts_with("rust_toolchain_library") || kind.clone() == "rust_stdlib_prebuilt_host" {
         let shipped: str = toolchain_shipped_rlib(c, inst)
         if shipped.len() > 0u64 {
             let out0: str = rust_output(c, inst)
