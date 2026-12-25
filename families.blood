@@ -2758,6 +2758,37 @@ pub fn cc_has_stanza(m: Module, stanza: str) -> bool {
     m.struct_prop(stanza).len() > 0u64
 }
 
+/// Join compiler/linker flags for a shell command line,
+/// single-quoting tokens with shell metacharacters (macro
+/// defines like -DFOO=__attribute__((visibility("default")))
+/// otherwise break the shell parse).
+pub fn shell_join_flags(flags: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for f in flags.view_of() {
+        out.push(shell_quote_token(f.clone()))
+    }
+    join_strs(out, " ")
+}
+
+priv fn shell_quote_token(tok: str) -> str {
+    let d: [u8] = tok
+    let need: bool = false
+    let i: u64 = 0u64
+    while i < d.len() {
+        let ch: u8 = d[i]
+        if ch == 40u8 || ch == 41u8 || ch == 34u8 || ch == 39u8 || ch == 92u8 || ch == 36u8 || ch == 59u8 || ch == 124u8 || ch == 38u8 || ch == 60u8 || ch == 62u8 || ch == 32u8 || ch == 9u8 {
+            need = true
+            break
+        }
+        i += 1u64
+    }
+    if !need {
+        return tok.clone()
+    }
+    let inner: str = replace_all(tok.clone(), "'", "'\\''")
+    "'$inner'"
+}
+
 /// `-std=<c_std|cpp_std>` for a module: Soong defaults absent
 /// props to gnu23 (C) / gnu++20 (C++), "experimental" to the
 /// *2y* variants (cc/config global.go + compiler.go parse*Std).
@@ -4439,8 +4470,8 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     cflags_c = dedup_strs(cflags_c)
     cflags_cpp = dedup_strs(cflags_cpp)
     // Joined once per module instead of once per source edge.
-    let cflags_c_text: str = join_strs(cflags_c, " ")
-    let cflags_cpp_text: str = join_strs(cflags_cpp, " ")
+    let cflags_c_text: str = shell_join_flags(cflags_c)
+    let cflags_cpp_text: str = shell_join_flags(cflags_cpp)
     // Assembler flags for .S/.s sources (slice_cc_as, emit.blood):
     // module asflags/clang_asflags plus the include dirs the C
     // compiles get, so headers resolve the same way.
@@ -4471,7 +4502,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             }
         }
     }
-    let as_text: str = join_strs(dedup_strs(as_list), " ")
+    let as_text: str = shell_join_flags(dedup_strs(as_list))
     let gd: str = gen_dir(c, inst)
     let edge_cc: str = cc_tool_for(c, inst.variant)
     let edge_cxx: str = cxx_tool_for(c, inst.variant)
@@ -4669,7 +4700,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         cc_link_inputs_c(g, idx, c, mut cache)?
     }
     stat.partial += link_partial
-    let ld_text: str = join_strs(ld, " ")
+    let ld_text: str = shell_join_flags(ld)
     let libflags: Vec<str> = []
     libflags.push(join_strs(dedup_strs(syslibs), " "))
     if inst.variant.os == c.host_os {
