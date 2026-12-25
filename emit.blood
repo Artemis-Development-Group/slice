@@ -397,6 +397,9 @@ pub fn ninja_rules_text(c: Config) -> str {
     b.push_str("    depfile = \u{24}out.d\n")
     b.push_str("    deps = gcc\n")
     b.push_str("    restat = 1\n")
+    b.push_str("rule slice_sysprop_cpp\n")
+    b.push_str("    command = \u{24}sysprop --header-dir=\u{24}headerOutDir --public-header-dir=\u{24}publicOutDir --source-dir=\u{24}srcOutDir --include-name=\u{24}includeName \u{24}in\n")
+    b.push_str("    restat = 1\n")
     b.push_str("rule slice_cc_link_shared\n")
     b.push_str("    command = \u{24}cc --target=\u{24}cc_target \u{24}sysroot_flag -shared -o \u{24}out \u{24}in \u{24}ldflags \u{24}libs\n")
     b.push_str("    restat = 1\n")
@@ -644,7 +647,7 @@ pub fn ninja_rules_text(c: Config) -> str {
     // that is the output dir) precedes the command, restat=1.
     b.push_str("# slice_extra/tool rules: see emit.blood ninja_rules_text contract comment\n")
     b.push_str("rule slice_aidl\n")
-    b.push_str("    command = mkdir -p \u{24}outdir && \u{24}aidl \u{24}aidlflags --lang=\u{24}lang -o \u{24}outdir \u{24}in\n")
+    b.push_str("    command = mkdir -p \u{24}outdir && \u{24}aidl \u{24}aidlflags --lang=\u{24}lang -o \u{24}outdir \u{24}aidl_header \u{24}in\n")
     b.push_str("    restat = 1\n")
     b.push_str("rule slice_protoc\n")
     b.push_str("    command = mkdir -p \u{24}outdir && \u{24}protoc -I\u{24}srcdir --java_out=\u{24}outdir \u{24}protocflags \u{24}in\n")

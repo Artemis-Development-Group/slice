@@ -44,9 +44,9 @@ Android arm64 `libz.so` against the NDK sysroot, and the bionic
 
 Not yet complete — tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md):
 compile-at-scale is in progress (host `liblog.so` builds; device
-`libc.so` links through the bionic bootstrap; device `libm.so` is
-the current frontier, then `libbase` and larger closures — see the
-numbered blocker log); dexpreopt, R8, and aapt2 splits/overlays
+`libc.so` links through the bionic bootstrap; full targeted `liblog`
+and `libbase` closures build with Ninja; `apexd` is the next frontier
+— see the numbered blocker log); dexpreopt, R8, and aapt2 splits/overlays
 exist only in minimal form (round 8); full compilation of a
 complete Android image and packaging/image assembly are not yet
 done; plus assorted long-tail family details (api-txt synthesis,

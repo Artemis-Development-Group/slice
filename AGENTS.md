@@ -36,21 +36,23 @@ registry staging, combined wrapper subninjas the Kati manifest).
   `-nodefaultlibs -nostdlib`, `system_shared_libs: []` suppression,
   in-graph `libdl.so`, `target.bionic` conditionals, rust rlib
   closure + named `rust_alloc_shim` partial gap + platform
-  `libc++abi.a`). Current frontier: device `libm.so` link (armv7
-  `soft_ceil_floor` nested config under `arch.arm` is not applied,
-  so `libm_arm_soft_ceil_floor_sources` is missing and
-  `ceil`/`floor`/`fma` are undefined in the version script). Mini
-  fixtures + leaf targets (`mkbootfs`, `fastboot`, `zlib_bench`,
-  `mkbootimg`, arm64 `libz.so`) compile. Full-image compilation is
-  NOT yet done.
+  `libc++abi.a`). Full targeted `liblog` and `libbase` closures now
+  build with `ninja` rc=0 across all variants; `apexd` is the next
+  frontier (sysprop_library C++ backend, cc_library aidl sources,
+  symlink-discovery parity, AIDL companion variants, static closure,
+  `target.linux_*` for Android, `native_bridge` squashing).
+  Current `apexd` blocker: `rust_protobuf` (`libapex_manifest_rs`)
+  emits only license metadata, no rlib build edge. Mini fixtures +
+  leaf targets (`mkbootfs`, `fastboot`, `zlib_bench`, `mkbootimg`,
+  arm64 `libz.so`) compile. Full-image compilation is NOT yet done.
 - Handoff (2026-12-24): compile smoke loop is `slice --force
   --product artemis_gsi_a64 --top <GSI tree> liblog` (targeted,
   ~1–2 min) then `ninja -f out/combined-artemis_gsi_a64.ninja
   liblog` from the tree root (tools resolve from tree prebuilts;
-  no PATH setup needed). Frontier: finish `libm.so` (nested
-  `arch.arm.soft_ceil_floor` config), then `libbase`, then larger
-  targets (apexd, java subset). Swarm/subagents are allowed; if
-  used, user requires Hy4.1 flash Free on High model only.
+  no PATH setup needed). Frontier: `apexd` closure (next:
+  `rust_protobuf` emission, then generated/proto/rust deps), then
+  java subset. Swarm/subagents are allowed; if used, user requires
+  Hy4.1 flash Free on High model only.
 - Git: `origin` = Artemis-Development-Group/slice, commits authored
   as GuestyMC (git config already set). **Never commit
   `.slice-trial/`** (toolchains, reference clone, multi-GB trial
@@ -114,7 +116,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 | `mk.blood` | `Android.mk` evaluator (`define`/`eval`/`foreach`, restricted `$(shell)` emulator, `inherit-product`, `$(origin)`, `$(file)`) |
 | `emit.blood` | streaming Ninja writer, rules (incl. `slice_hidl`/`slice_cc_as`/`slice_strip`), DP glob matcher, escaping |
 | `families.blood` | per-family emitters (cc incl. stanzas/STL, java/android aapt2→javac→d8→signapk, apex, aidl/hidl, aconfig, rust, python, sh, prebuilt, genrule) + bridge outputs (`EmitCache` threaded through) |
-| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 22), parse cache |
+| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 23), parse cache |
 | `fsx.blood` | fault-converting fs wrappers |
 | `main.blood` logging | `-v` stage banners, `--log FILE` (buffered `Logger`; live tail is stderr/time.log) |
 | `docs/ARCHITECTURE.md` | design + incremental guarantees |

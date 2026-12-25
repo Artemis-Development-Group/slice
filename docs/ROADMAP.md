@@ -86,8 +86,11 @@ was designed so each item slots in without restructuring.
   manifest parses under ninja, host `liblog.so` builds, device
   `libc.so` links through the bionic bootstrap (whole-archive
   merging, `target.bionic`, rust rlib closure + named allocator-shim
-  partial gap, platform `libc++abi.a`), and device `libm.so` is the
-  current frontier (armv7 nested `soft_ceil_floor` arch config).
+  partial gap, platform `libc++abi.a`); `libm.so`, the full targeted
+  `liblog` and `libbase` closures build with `ninja` rc=0 across all
+  variants. `apexd` is the current frontier (AIDL/cc-aidl, sysprop,
+  discovery/symlink parity, static closure, target.linux/* squashing);
+  next blocker is `rust_protobuf` emission (`libapex_manifest_rs`).
 
 ## Parity work remaining
 
@@ -262,11 +265,14 @@ parses under ninja; host `liblog.so` builds with tree clang;
 device `libc.so` links through the bionic bootstrap (whole-archive
 object merging, `target.bionic` conditionals, in-graph `libdl.so`,
 rust rlib closure + named `rust_alloc_shim` partial gap +
-`libc++abi.a`); device `libm.so` link is next (armv7 nested
-`arch.arm.soft_ceil_floor` config missing its source filegroup).
-Remaining against this tree:
+`libc++abi.a`); targeted `libm.so`, `liblog` and `libbase` closures
+build with `ninja` rc=0. `apexd` closure is next: sysprop C++ backend,
+cc_library aidl sources, symlink-pruned discovery, AIDL cpp companion
+variants, static-closure root fix, `target.linux_*` for Android and
+`native_bridge` squashing are in; next blocker is `rust_protobuf`
+(`libapex_manifest_rs`) emission. Remaining against this tree:
 
-- Finish compile-at-scale: `libm.so`, `libbase` closure, then
+- Finish compile-at-scale: `apexd` closure (`rust_protobuf` etc), then
   larger targets (apexd, java/framework subset), fixing emitter
   gaps as they surface (genrule tools, rust links, python/sh,
   header propagation).

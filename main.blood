@@ -1253,13 +1253,17 @@ priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.s
             continue
         }
         let p: str = join_walk(top.clone(), name.clone())
-        let kind: std.sys.FileKind = if e.kind is .Symlink {
+        let is_link_top: bool = e.kind is .Symlink
+        let kind: std.sys.FileKind = if is_link_top {
             followed_kind(p.clone())
         } else {
             e.kind
         }
         match kind {
             .Dir => {
+                if is_link_top {
+                    continue
+                }
                 if normalize_path(p.clone()) == out_abs {
                     continue
                 }
@@ -1470,13 +1474,20 @@ priv fn walk_dir(dir: str, out_abs: str, depth: u64, mut visited: Map<str, bool>
             continue
         }
         let p: str = join_walk(dir, name)
-        let kind: std.sys.FileKind = if e.kind is .Symlink {
-            followed_kind(p)
+        let is_link: bool = e.kind is .Symlink
+        let kind: std.sys.FileKind = if is_link {
+            followed_kind(p.clone())
         } else {
             e.kind
         }
         match kind {
             .Dir => {
+                // Soong's finder has FollowSymlinks=false: symlinked
+                // dirs (e.g. XMP/third-party/zlib -> external/zlib)
+                // are not walked, avoiding duplicate module names.
+                if is_link {
+                    continue
+                }
                 if normalize_path(p) == out_abs {
                     continue
                 }

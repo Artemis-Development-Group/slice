@@ -997,7 +997,7 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
         // wrapper around the generated cpp sources; the `-source`
         // companion and the bare interface keep codegen outputs.
         if m.str_prop("_companion_backend", "") == "cpp" && !m.bool_prop("_companion_source", false) {
-            return [cc_shared_path(c, inst)]
+            return [cc_shared_path(c, inst), cc_static_path(c, inst)]
         }
         return aidl_interface_outputs_c(g, idx, c, mut cache)?
     }
@@ -1547,6 +1547,60 @@ priv fn hidl_interface_srcs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCach
         return all
     }
     out
+}
+
+/// Package path (`a/b/c`) parsed from an `.aidl` file's package
+/// declaration, or "" when absent.
+priv fn aidl_package_path(a: str) -> str needs { std.sys.Fs } {
+    let text: str = try {
+        read_text_f(a.clone())?
+    } catch {
+        Fault { .. } => "",
+    }
+    if text.len() == 0u64 {
+        return ""
+    }
+    match find_str(text.clone(), "package ".clone()) {
+        .Some(i) => {
+            let rest: str = text[(i + 8u64)..text.len()].clone()
+            match find_str(rest.clone(), ";".clone()) {
+                .Some(semi) => replace_all(trim(rest[0..semi].clone()), ".".clone(), "/".clone()),
+                .None => "",
+            }
+        },
+        .None => "",
+    }
+}
+
+/// Import root for an `.aidl` source: parse its `package a.b.c;`
+/// declaration and strip `/a/b/c/` from the file path.
+priv fn aidl_package_root(a: str) -> str needs { std.sys.Fs } {
+    let text: str = try {
+        read_text_f(a.clone())?
+    } catch {
+        Fault { .. } => "",
+    }
+    if text.len() == 0u64 {
+        return ""
+    }
+    match find_str(text.clone(), "package ".clone()) {
+        .Some(i) => {
+            let rest: str = text[(i + 8u64)..text.len()].clone()
+            match find_str(rest.clone(), ";".clone()) {
+                .Some(semi) => {
+                    let pkg: str = trim(rest[0..semi].clone())
+                    let pp: str = replace_all(pkg, ".".clone(), "/".clone())
+                    let suffix: str = "/$pp/".clone()
+                    match find_str(a.clone(), suffix.clone()) {
+                        .Some(idx) => a[0..idx].clone(),
+                        .None => "",
+                    }
+                },
+                .None => "",
+            }
+        },
+        .None => "",
+    }
 }
 
 /// True when the module enables HIDL C++ generation (`gen_cpp`,
@@ -3112,10 +3166,11 @@ priv fn cc_sanitize_flags(g: Graph, idx: u64, inst: Instance, m: Module) -> Vec<
     if names.len() == 0u64 {
         return []
     }
-    let out: Vec<str> = ["-fsanitize=${join_strs(names, ",")}"]
+    let joined_names: str = join_strs(names, ",")
+    let out: Vec<str> = ["-fsanitize=$joined_names"]
     // Soong cc/sanitize.go minimalRuntimeFlags for integer/undefined
     // (misc_undefined integer): link libclang_rt.ubsan_minimal.a.
-    if names.contains("integer".clone()) || names.contains("undefined".clone()) {
+    if joined_names.contains("integer") || joined_names.contains("undefined") {
         out.push("-fsanitize-minimal-runtime".clone())
         out.push("-fno-sanitize-trap=integer,undefined".clone())
         out.push("-fno-sanitize-recover=integer,undefined".clone())
@@ -3251,6 +3306,20 @@ priv fn cc_object_paths_d_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache,
     }
     let gd: str = gen_dir(c, inst)
     let outs: Vec<str> = []
+    // sysprop_library C++ backend: the compiled objects are those of
+    // the generated <stem>.sysprop.cpp under gen/sysprop, not the
+    // .sysprop source path.
+    if inst.module.has_prop("sysprop_srcs") {
+        for sp in inst.module.list_prop("sysprop_srcs") {
+            let stem: str = notdir_of(sp.clone())
+            let gcpp: str = "$gd/gen/sysprop/$stem.cpp"
+            let op: str = obj_path(c, inst, gcpp.clone())
+            if !outs.contains(op.clone()) {
+                outs.push(op)
+            }
+        }
+        return outs
+    }
     let (files, refs) = cc_compile_inputs_c(g, idx, c, mut cache)?
     for f in files {
         let rel: str = sanitize_rel(f)
@@ -3622,6 +3691,14 @@ priv fn collect_exported_c(g: Graph, dep_idx: u64, c: Config, mut dirs: Vec<str>
     if dep.module.kind == "cc_aconfig_library" {
         push_unique_map(mut dirs, mut dir_seen, "${gen_dir(c, dep)}/include")
     }
+    // cc_library aidl: export_aidl_headers re-exports gen/aidl.
+    if dep.module.has_prop("aidl") {
+        for af in dep.module.struct_prop("aidl") {
+            if af.name == "export_aidl_headers" && value_enabled(af.value.clone()) {
+                push_unique_map(mut dirs, mut dir_seen, "${gen_dir(c, dep)}/gen/aidl")
+            }
+        }
+    }
     for pat in dep.module.list_prop("extra_export_include_dirs_deps") {
         push_unique_map(mut dirs, mut dir_seen, extra_deps_dir(dep.module.dir, pat.clone()))
     }
@@ -3631,8 +3708,25 @@ priv fn collect_exported_c(g: Graph, dep_idx: u64, c: Config, mut dirs: Vec<str>
         }
     }
     for r in dep.module.list_prop("export_generated_headers") {
-        for o in ref_outputs_c(g, dep.variant, r.clone(), c, mut cache)? {
-            push_unique_map(mut dirs, mut dir_seen, dir_part(o.clone()))
+        let ref_mod2: str = if r.starts_with(":") { r[1..r.len()].clone() } else { r.clone() }
+        let resolved2: bool = false
+        if !ref_mod2.contains(":") {
+            match find_inst(g, dep.variant, ref_mod2, c) {
+                .Some(ridx2) => {
+                    if ridx2 != dep_idx {
+                        for d in exported_dirs_c(g, ridx2, c, mut cache)? {
+                            push_unique_map(mut dirs, mut dir_seen, d)
+                        }
+                    }
+                    resolved2 = true
+                },
+                .None => (),
+            }
+        }
+        if !resolved2 {
+            for o in ref_outputs_c(g, dep.variant, r.clone(), c, mut cache)? {
+                push_unique_map(mut dirs, mut dir_seen, dir_part(o.clone()))
+            }
         }
     }
     for key in ["export_header_lib_headers", "export_static_lib_headers", "export_shared_lib_headers"] {
@@ -3807,10 +3901,10 @@ priv fn include_flags_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> 
 
 priv fn include_flags_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
-    include_flags_compute_m_c(g, inst, inst.module, c, mut cache)?
+    include_flags_compute_m_c(g, idx, inst, inst.module, c, mut cache)?
 }
 
-priv fn include_flags_compute_m_c(g: Graph, inst: Instance, m: Module, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+priv fn include_flags_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
     let dirs: Vec<str> = []
     let dir_seen: Map<str, bool> = Map.new<str, bool>()
     for d in m.list_prop("local_include_dirs") {
@@ -3822,8 +3916,28 @@ priv fn include_flags_compute_m_c(g: Graph, inst: Instance, m: Module, c: Config
     // Own generated headers/sources live in the gen dir.
     for key in ["generated_headers", "generated_sources", "export_generated_headers"] {
         for r in m.list_prop(key) {
-            for o in ref_outputs_c(g, inst.variant, r.clone(), c, mut cache)? {
-                push_unique_map(mut dirs, mut dir_seen, dir_part(o.clone()))
+            // Module ref: use the generator's exported include dirs
+            // (genrule exports are relative to its gen dir, e.g.
+            // absl copies into my_include_dir/). Leaf output dirs
+            // must NOT be added: `-I.../absl/base/internal` would
+            // shadow system headers like <endian.h>.
+            let ref_mod: str = if r.starts_with(":") { r[1..r.len()].clone() } else { r.clone() }
+            let resolved: bool = false
+            if !ref_mod.contains(":") {
+                match find_inst(g, inst.variant, ref_mod, c) {
+                    .Some(ridx) => {
+                        for d in exported_dirs_c(g, ridx, c, mut cache)? {
+                            push_unique_map(mut dirs, mut dir_seen, d)
+                        }
+                        resolved = true
+                    },
+                    .None => (),
+                }
+            }
+            if !resolved {
+                for o in ref_outputs_c(g, inst.variant, r.clone(), c, mut cache)? {
+                    push_unique_map(mut dirs, mut dir_seen, dir_part(o.clone()))
+                }
             }
         }
     }
@@ -3847,7 +3961,11 @@ priv fn include_flags_compute_m_c(g: Graph, inst: Instance, m: Module, c: Config
         if name_list_contains(excl_headers.clone(), hname.clone()) {
             continue
         }
-        match find_inst(g, inst.variant, hname.clone(), c) {
+        let hidx_opt: Option<u64> = match find_inst_dep(g, idx, hname.clone(), c) {
+            .Some(hh) => .Some(hh),
+            .None => find_inst(g, inst.variant, hname.clone(), c),
+        }
+        match hidx_opt {
             .Some(hidx) => {
                 for d in exported_dirs_c(g, hidx, c, mut cache)? {
                     push_unique_map(mut dirs, mut dir_seen, d)
@@ -3862,6 +3980,12 @@ priv fn include_flags_compute_m_c(g: Graph, inst: Instance, m: Module, c: Config
     for d in m.list_prop("include_dirs") {
         push_unique_map(mut dirs, mut dir_seen, join_fs(c.top, d))
     }
+    // Soong cc/compiler.go: include_build_directory defaults true and
+    // adds `-I<module dir>` (angled includes of sibling headers like
+    // libbinder's FdTrigger.h).
+    if m.bool_prop("include_build_directory", true) && m.dir.len() > 0u64 {
+        push_unique_map(mut dirs, mut dir_seen, m.dir.clone())
+    }
     for key in ["header_libs", "shared_libs", "static_libs", "whole_static_libs"] {
         for dep_name in m.list_prop(key) {
             if key == "header_libs" && name_list_contains(excl_headers.clone(), dep_name.clone()) {
@@ -3873,7 +3997,11 @@ priv fn include_flags_compute_m_c(g: Graph, inst: Instance, m: Module, c: Config
             if (key == "static_libs" || key == "whole_static_libs") && name_list_contains(m.list_prop("exclude_static_libs"), dep_name.clone()) {
                 continue
             }
-            match find_inst(g, inst.variant, dep_name.clone(), c) {
+            let didx_opt: Option<u64> = match find_inst_dep(g, idx, dep_name.clone(), c) {
+                .Some(dd) => .Some(dd),
+                .None => find_inst(g, inst.variant, dep_name.clone(), c),
+            }
+            match didx_opt {
                 .Some(didx) => {
                     for d in exported_dirs_c(g, didx, c, mut cache)? {
                         push_unique_map(mut dirs, mut dir_seen, d)
@@ -4527,7 +4655,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     let inst: Instance = g.instances[idx]
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
     let incs: Vec<str> = if stanza_paths {
-        include_flags_compute_m_c(g, inst, m, c, mut cache)?
+        include_flags_compute_m_c(g, idx, inst, m, c, mut cache)?
     } else {
         include_flags_c(g, idx, c, mut cache)?
     }
@@ -4697,6 +4825,124 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     // variable and prefixed by the slice_cc_c/slice_cc_cpp rules
     // (see emit.blood). Keeping the 47 flags off every edge is
     // the single largest manifest-size saving.
+    // sysprop_library C++ backend: run Soong's sysprop_cpp tool
+    // (staged in the tree's out/host, like release-config) to
+    // generate `<stem>.sysprop.cpp` + headers, then compile them.
+    let sysprop_gen_cpps: Vec<str> = []
+    let sysprop_gen_headers: Vec<str> = []
+    if m.has_prop("sysprop_srcs") {
+        let gd_sp: str = gen_dir(c, inst)
+        let spdir: str = "$gd_sp/gen/sysprop".clone()
+        for sp in m.list_prop("sysprop_srcs") {
+            let spfile: str = join_fs(m.dir, sp.clone())
+            let stem: str = notdir_of(sp.clone())
+            let spcpp: str = "$spdir/$stem.cpp"
+            let sphdr: str = "$spdir/include/$stem.h"
+            let sppub: str = "$spdir/public/include/$stem.h"
+            write_edge(mut w, [spcpp.clone(), sphdr.clone(), sppub.clone()], "slice_sysprop_cpp", [spfile.clone()], [
+                Prop { name: "sysprop", value: .Str(join_fs(c.top.clone(), "out/host/linux-x86/bin/sysprop_cpp")) },
+                Prop { name: "headerOutDir", value: .Str("$spdir/include") },
+                Prop { name: "publicOutDir", value: .Str("$spdir/public/include") },
+                Prop { name: "srcOutDir", value: .Str(spdir.clone()) },
+                Prop { name: "includeName", value: .Str("$stem.h") },
+            ])?
+            stat.edges += 1u64
+            sysprop_gen_cpps.push(spcpp)
+            sysprop_gen_headers.push(sphdr)
+            sysprop_gen_headers.push(sppub)
+        }
+        cflags_c.push("-isystem $spdir/include")
+        cflags_c.push("-isystem $spdir/public/include")
+        cflags_cpp.push("-isystem $spdir/include")
+        cflags_cpp.push("-isystem $spdir/public/include")
+        if !cache.gap_partial.contains("sysprop_cpp_host_tool".clone()) {
+            cache.gap_partial.push("sysprop_cpp_host_tool".clone())
+        }
+    }
+    // cc_library `aidl:` sources (e.g. libbinder): compile .aidl
+    // files from srcs into gen/aidl/<rel>.cpp|.h via slice_aidl.
+    let aidl_gen_cpps: Vec<str> = []
+    let aidl_gen_headers: Vec<str> = []
+    if m.has_prop("aidl") {
+        let gd_ai: str = gen_dir(c, inst)
+        let aidl_dir: str = "$gd_ai/gen/aidl".clone()
+        let aidls: Vec<str> = []
+        for ent in m.list_prop("srcs") {
+            let cand: Vec<str> = if ent.starts_with(":") || ent.contains(":") {
+                ref_outputs_c(g, inst.variant, ent.clone(), c, mut cache)?
+            } else {
+                expand_pattern_c(m.dir, ent.clone(), mut cache)?
+            }
+            for f in cand.view_of() {
+                if f.ends_with(".aidl") && !aidls.contains(f.clone()) {
+                    aidls.push(f.clone())
+                }
+            }
+        }
+        if aidls.len() > 0u64 {
+            let ainc: Vec<str> = []
+            let afields: Vec<Prop> = m.struct_prop("aidl")
+            for af in afields.view_of() {
+                if af.name == "include_dirs" {
+                    for d in value_strings(af.value.clone()) {
+                        ainc.push(join_fs(c.top.clone(), d))
+                    }
+                } else if af.name == "local_include_dirs" {
+                    for d in value_strings(af.value.clone()) {
+                        ainc.push(join_fs(m.dir, d))
+                    }
+                }
+            }
+            // Import roots for aidl sources: derive from each file's
+            // `package` declaration so sibling imports resolve
+            // (e.g. frameworks/native/libs/binder/aidl,
+            // frameworks/base/core/java).
+            for a in aidls.view_of() {
+                let aroot: str = aidl_package_root(a.clone())
+                if aroot.len() > 0u64 && !ainc.contains(aroot.clone()) {
+                    ainc.push(aroot)
+                }
+            }
+            let aflags: str = include_flags_text(dedup_strs(ainc))
+            for a in aidls.view_of() {
+                // aidl tool writes package-relative paths; sources
+                // commonly sit under an `aidl/` root (libbinder's
+                // filegroup path: "aidl"). Strip that root.
+                let arel: str = aidl_rel(m, a.clone())
+                let pkgpath: str = aidl_package_path(a.clone())
+                let rel0: str = if pkgpath.len() > 0u64 {
+                    "$pkgpath/${notdir_of(a.clone())}".clone()
+                } else if a.contains("/aidl/") {
+                    let ai: u64 = find_str(a.clone(), "/aidl/".clone()) ?? 0u64
+                    a[(ai + 6u64)..a.len()].clone()
+                } else if a.starts_with("aidl/") {
+                    a[5..a.len()].clone()
+                } else {
+                    arel
+                }
+                let rel: str = strip_extension(rel0)
+                let acpp: str = "$aidl_dir/$rel.cpp"
+                let ahdr: str = "$aidl_dir/$rel.h"
+                write_edge(mut w, [acpp.clone(), ahdr.clone()], "slice_aidl", [a.clone()], [
+                    Prop { name: "aidlflags", value: .Str(aflags.clone()) },
+                    Prop { name: "lang", value: .Str("cpp") },
+                    Prop { name: "outdir", value: .Str(aidl_dir.clone()) },
+                    Prop { name: "aidl_header", value: .Str("--header_out=$aidl_dir".clone()) },
+                ])?
+                stat.edges += 1u64
+                if !aidl_gen_cpps.contains(acpp.clone()) {
+                    aidl_gen_cpps.push(acpp)
+                }
+                if !aidl_gen_headers.contains(ahdr.clone()) {
+                    aidl_gen_headers.push(ahdr)
+                }
+            }
+            cflags_cpp.push("-isystem $aidl_dir")
+            if !cache.gap_partial.contains("cc_aidl_cpp".clone()) {
+                cache.gap_partial.push("cc_aidl_cpp".clone())
+            }
+        }
+    }
     // Exact-duplicate flags (defaults merge, repeated -I/-D) are
     // dropped keeping first occurrence; order is otherwise kept.
     cflags_c = dedup_strs(cflags_c)
@@ -4806,6 +5052,18 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         cc_compile_inputs_m_c(g, inst, m, c, mut cache)?
     } else {
         cc_compile_inputs_c(g, idx, c, mut cache)?
+    }
+    for spc in sysprop_gen_cpps.view_of() {
+        files.push(spc.clone())
+    }
+    for sph in sysprop_gen_headers.view_of() {
+        refs.push(sph.clone())
+    }
+    for ac in aidl_gen_cpps.view_of() {
+        files.push(ac.clone())
+    }
+    for ah in aidl_gen_headers.view_of() {
+        refs.push(ah.clone())
     }
     let objs: Vec<str> = []
     let all_srcs: Vec<str> = files
@@ -5432,7 +5690,7 @@ priv fn collect_whole_objs_c(g: Graph, idx: u64, c: Config, mut out: Vec<str>, m
         }
     }
     for name in inst.module.list_prop("whole_static_libs") {
-        match find_inst(g, inst.variant, name.clone(), c) {
+        match find_inst_dep(g, idx, name.clone(), c) {
             .Some(didx) => out = collect_whole_objs_c(g, didx, c, mut out.clone(), mut seen, mut cache)?,
             .None => (),
         }
@@ -5452,11 +5710,11 @@ priv fn cc_whole_lib_path(c: Config, dep: Instance) -> str {
     cc_static_path(c, dep)
 }
 
-priv fn cc_whole_absorbed_paths(g: Graph, inst: Instance, m: Module, c: Config) -> Vec<str> {
+priv fn cc_whole_absorbed_paths(g: Graph, idx: u64, inst: Instance, m: Module, c: Config) -> Vec<str> {
     let paths: Vec<str> = []
     let seen: Map<u64, bool> = Map.new<u64, bool>()
     for name in m.list_prop("whole_static_libs") {
-        match find_inst(g, inst.variant, name.clone(), c) {
+        match find_inst_dep(g, idx, name.clone(), c) {
             .Some(didx) => {
                 let p: str = cc_whole_lib_path(c, g.instances[didx])
                 if !paths.contains(p.clone()) {
@@ -5477,7 +5735,7 @@ priv fn collect_whole_absorbed(g: Graph, idx: u64, c: Config, mut paths: Vec<str
     seen.insert(idx, true)
     let inst: Instance = g.instances[idx]
     for name in inst.module.list_prop("whole_static_libs") {
-        match find_inst(g, inst.variant, name.clone(), c) {
+        match find_inst_dep(g, idx, name.clone(), c) {
             .Some(didx) => {
                 let dep: Instance = g.instances[didx]
                 let p: str = cc_whole_lib_path(c, dep)
@@ -5531,7 +5789,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
             continue
         }
         seen_shared.insert(key0.clone(), true)
-        if !cc_link_dep(g, inst, name.clone(), c, mut shared_ins, mut syslibs) && !name.contains(":") {
+        if !cc_link_dep(g, idx, inst, name.clone(), c, mut shared_ins, mut syslibs) && !name.contains(":") {
             partial += 1u64
         }
     }
@@ -5549,7 +5807,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
         }
         seen_static.insert(key1.clone(), true)
         static_names.push(name.clone())
-        match find_inst(g, inst.variant, name.clone(), c) {
+        match find_inst_dep(g, idx, name.clone(), c) {
             .Some(didx) => {
                 let dep: Instance = g.instances[didx]
                 push_pair(mut static_pairs, mut pair_seen, didx, cc_static_path(c, dep))
@@ -5573,7 +5831,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
         }
         seen_whole.insert(key2.clone(), true)
         whole_names.push(name.clone())
-        match find_inst(g, inst.variant, name.clone(), c) {
+        match find_inst_dep(g, idx, name.clone(), c) {
             .Some(didx) => {
                 let dep: Instance = g.instances[didx]
                 let wp: str = cc_whole_lib_path(c, dep)
@@ -5612,7 +5870,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
         stl_raw.clone()
     }
     if stl == "libstdc++" {
-        if !cc_link_dep(g, inst, "libstdc++".clone(), c, mut shared_ins, mut syslibs) {
+        if !cc_link_dep(g, idx, inst, "libstdc++".clone(), c, mut shared_ins, mut syslibs) {
             partial += 1u64
         }
     } else if stl == "libc++_static" || stl == "c++_static" || stl == "ndk_libc++_static" {
@@ -5705,7 +5963,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     // the final rank sort makes merge order irrelevant.
     pair_seen.insert(idx, true)
     for name in static_names.view_of() {
-        match find_inst(g, inst.variant, name, c) {
+        match find_inst_dep(g, idx, name, c) {
             .Some(didx) => {
                 for pr in static_closure_c(g, didx, c, mut cache) {
                     push_pair(mut static_pairs, mut pair_seen, pr.0, pr.1.clone())
@@ -5715,7 +5973,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
         }
     }
     for name in whole_names.view_of() {
-        match find_inst(g, inst.variant, name, c) {
+        match find_inst_dep(g, idx, name, c) {
             .Some(didx) => {
                 for pr in static_closure_c(g, didx, c, mut cache) {
                     push_pair(mut static_pairs, mut pair_seen, pr.0, pr.1.clone())
@@ -5732,7 +5990,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     // parent archive's objects; keep them out of ordinary static
     // inputs (duplicate symbols) and out of --whole-archive. Rust
     // rlibs cannot be archived, so they still ride --whole-archive.
-    let absorbed: Vec<str> = cc_whole_absorbed_paths(g, inst, m, c)
+    let absorbed: Vec<str> = cc_whole_absorbed_paths(g, idx, inst, m, c)
     let extra_rlibs: Vec<str> = []
     for ap in absorbed.view_of() {
         if ap.ends_with(".rlib") && !wholes.contains(ap.clone()) {
@@ -5885,8 +6143,16 @@ priv fn collect_static_transitive(g: Graph, dep_idx: u64, c: Config, mut out: Ve
     if !kind.starts_with("cc_") {
         return
     }
-    for child in g.deps[dep_idx].view_of() {
-        collect_static_transitive(g, child, c, mut out, mut seen, mut pair_seen, mut cache)
+    // Follow only explicit `static_libs` dependencies (Soong
+    // staticLibs propagation). Walking raw graph deps would drag
+    // shared_libs and implicit system deps into the static archive
+    // closure (e.g. libc.a / liblog.a behind liblog.so), causing
+    // duplicate symbols and symbol-version errors.
+    for sname in dep.module.list_prop("static_libs") {
+        match find_inst_dep(g, dep_idx, sname.clone(), c) {
+            .Some(cidx) => collect_static_transitive(g, cidx, c, mut out, mut seen, mut pair_seen, mut cache),
+            .None => (),
+        }
     }
 }
 
@@ -5905,14 +6171,14 @@ priv fn system_lib_flag(name: str) -> str {
 /// when the name is unknown (not a system lib, not resolvable):
 /// callers count those as partial and omit them instead of
 /// fabricating a `-l<name>` flag the linker cannot satisfy.
-priv fn cc_link_dep(g: Graph, from: Instance, name: str, c: Config, mut shared_ins: Vec<str>, mut syslibs: Vec<str>) -> bool {
+priv fn cc_link_dep(g: Graph, from_idx: u64, from: Instance, name: str, c: Config, mut shared_ins: Vec<str>, mut syslibs: Vec<str>) -> bool {
     // On platform device builds, libc/libdl/libm are real modules in
     // the graph (bionic libc, bionic/libdl), and must be linked by
     // built path — e.g. libdl.so exports dlopen/android_dlopen_ext
     // from libdl_static, which no -ldl syslib provides.
     let prefer_graph_syslib: bool = is_system_lib(name.clone())
     if prefer_graph_syslib {
-        match find_inst(g, from.variant, name.clone(), c) {
+        match find_inst_dep(g, from_idx, name.clone(), c) {
             .Some(didx) => {
                 let dep: Instance = g.instances[didx]
                 let p: str = if dep.module.kind == "cc_library_static" || dep.module.kind == "cc_library_host_static" || dep.module.kind == "cc_prebuilt_library_static" {
@@ -5937,7 +6203,11 @@ priv fn cc_link_dep(g: Graph, from: Instance, name: str, c: Config, mut shared_i
         }
         return true
     }
-    match find_inst(g, from.variant, name.clone(), c) {
+    let didx_opt2: Option<u64> = match find_inst_dep(g, from_idx, name.clone(), c) {
+        .Some(dd) => .Some(dd),
+        .None => find_inst(g, from.variant, name.clone(), c),
+    }
+    match didx_opt2 {
         .Some(didx) => {
             let dep: Instance = g.instances[didx]
             let p: str = if dep.module.kind == "cc_library_static" || dep.module.kind == "cc_library_host_static" || dep.module.kind == "cc_prebuilt_library_static" {
@@ -7303,6 +7573,15 @@ priv fn emit_aidl_interface_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config,
         stat.edges += sstat.edges
         stat.unknown += sstat.unknown
         stat.partial += sstat.partial
+        // Soong's AIDL cpp wrapper is a cc_library: also emit the
+        // static archive for callers listing it in static_libs.
+        let cc_m2: Module = m.clone()
+        cc_m2.kind = "cc_library_static".clone()
+        cc_m2.set_prop("cflags".clone(), .List([.Str("-I${src_gd}/cpp".clone()), .Str("-I$src_gd".clone())]))
+        let sstat2: EmitStat = emit_cc_flavour_c(mut w, g, idx, c, mut cache, cc_m2, true, true)?
+        stat.edges += sstat2.edges
+        stat.unknown += sstat2.unknown
+        stat.partial += sstat2.partial
         return stat
     }
     let srcs: Vec<str> = aidl_interface_srcs_c(g, idx, c, mut cache)?
@@ -7318,6 +7597,7 @@ priv fn emit_aidl_interface_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config,
                         Prop { name: "aidlflags", value: .Str(flags.clone()) },
                         Prop { name: "lang", value: .Str("cpp") },
                         Prop { name: "outdir", value: .Str("$vd/cpp") },
+                        Prop { name: "aidl_header", value: .Str("--header_out=$vd/cpp".clone()) },
                     ])?
                     stat.edges += 1u64
                 }
@@ -7328,6 +7608,7 @@ priv fn emit_aidl_interface_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config,
                         Prop { name: "aidlflags", value: .Str(flags.clone()) },
                         Prop { name: "lang", value: .Str("ndk") },
                         Prop { name: "outdir", value: .Str("$vd/ndk") },
+                        Prop { name: "aidl_header", value: .Str("--header_out=$vd/ndk".clone()) },
                     ])?
                     stat.edges += 1u64
                 }
@@ -8224,7 +8505,20 @@ priv fn substitute_genrule_cmd_c(cmd: str, g: Graph, inst: Instance, inputs: [st
     } else {
         ""
     })
-    out = replace_all(out.clone(), "\u{24}\u{24}(in)", join_paths_ninja(inputs))
+    // Soong genrules run from the tree top with top-relative src
+    // paths (e.g. `cp --parents $(in) ...` then moves the
+    // top-relative subtree). Convert in-tree inputs accordingly;
+    // paths outside the tree (slice out dir) stay absolute.
+    let in_disp: Vec<str> = []
+    for inp in inputs {
+        let pre: str = "${c.top}/"
+        if c.top.len() > 0u64 && inp.starts_with(pre.clone()) {
+            in_disp.push(inp[pre.len()..inp.len()].clone())
+        } else {
+            in_disp.push(inp.clone())
+        }
+    }
+    out = replace_all(out.clone(), "\u{24}\u{24}(in)", join_paths_ninja(in_disp.view_of()))
     out = replace_all(out.clone(), "\u{24}\u{24}(out)", join_paths_ninja(outs))
     out = replace_all(out.clone(), "\u{24}\u{24}(genDir)", ninja_escape(gen_dir(c, inst)))
     replace_all(out.clone(), "\u{1}", dd.clone())

@@ -402,7 +402,7 @@ priv fn apply_conditional(mut m: Module, key: str, move fields: Vec<Prop>, v: Va
             // native_bridge_supported (berberis hello_world tests
             // are enabled ONLY there: enabled:false +
             // target.native_bridge.enabled:true).
-            let hit: bool = target_key_matches(fname.clone(), v, c, host_branch) || (fname == "native_bridge" && m.bool_prop("native_bridge_supported", false))
+            let hit: bool = target_key_matches(fname.clone(), v, c, host_branch)
             if hit {
                 if fval is .Struct(sub) {
                     merge_cond_fields(mut m, move sub, v, c)
@@ -484,6 +484,14 @@ priv fn target_key_matches(name: str, v: Variant, c: Config, host_branch: bool) 
     }
     if v.os == "linux" && name == "linux_glibc" {
         return true
+    }
+    // Soong OsType.Linux() is true for Android and LinuxBionic too, so
+    // `target.linux` and `target.linux_<arch>` apply to device
+    // variants (e.g. zlib's target.linux_arm cflags).
+    if v.os == "android" && !host_branch {
+        if name == "linux" || (name.len() == 6u64 + v.arch.len() && name.starts_with("linux_") && name.ends_with(v.arch)) {
+            return true
+        }
     }
     if host_branch {
         if name == "host" || (name.len() == 5u64 + v.os.len() && name.starts_with("host_") && name.ends_with(v.os)) {
@@ -4075,7 +4083,7 @@ priv fn is_prebuilt_api_dep(s: str) -> bool {
         }
         ai += 1u64
     }
-    if at >= s.len() || at == 0u64 {
+    if at >= s.len() || at == 0u64 || at + 5u64 > s.len() {
         return false
     }
     let rest: str = s[at + 5u64..s.len()].clone()
@@ -4843,6 +4851,21 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 if gkind == "rust_library" {
                     comp_module9.set_prop("sysprop_srcs".clone(), prop_value(instances[idx].module.clone(), "srcs"))
                     comp_module9.set_prop("crate_name".clone(), .Str(crate_name.clone()))
+                }
+                if gkind == "cc_library" {
+                    comp_module9.set_prop("sysprop_srcs".clone(), prop_value(instances[idx].module.clone(), "srcs"))
+                    if all_vs.len() > 0u64 {
+                        for cv in all_vs.view_of() {
+                            let cmod9: Module = comp_module9.clone()
+                            out.push(Instance {
+                                module: cmod9,
+                                variant: cv.clone(),
+                                base: gname.clone(),
+                                ns: instances[idx].ns.clone(),
+                            })
+                        }
+                        continue
+                    }
                 }
                 out.push(Instance {
                     module: comp_module9,

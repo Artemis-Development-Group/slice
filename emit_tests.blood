@@ -624,7 +624,7 @@ test "rules text defines extra tool rules using tool vars" {
     let text: str = ninja_rules_text(c)
     let d: str = "\u{24}"
     assert text.contains("rule slice_aidl\n")
-    assert text.contains("${d}aidl ${d}aidlflags --lang=${d}lang -o ${d}outdir ${d}in\n")
+    assert text.contains("${d}aidl ${d}aidlflags --lang=${d}lang -o ${d}outdir ${d}aidl_header ${d}in\n")
     assert text.contains("rule slice_protoc\n")
     assert text.contains("${d}protoc -I${d}srcdir --java_out=${d}outdir ${d}protocflags ${d}in\n")
     assert text.contains("rule slice_logtags\n")
