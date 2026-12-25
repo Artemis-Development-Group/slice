@@ -3127,6 +3127,16 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
                 }
             }
         }
+        // no_stdlibs rust modules get Soong's default corelibs as
+        // deps (rust/config Corelibs), else --sysroot=/dev/null
+        // rustc invocations cannot resolve `core`.
+        if m.kind.clone().starts_with("rust_") && m.bool_prop("no_stdlibs", false) {
+            for cn in ["libcore.rust_sysroot".clone(), "liballoc.rust_sysroot".clone(), "libcompiler_builtins.rust_sysroot".clone()] {
+                if !out.contains(cn.clone()) && known.lookup(cn.clone()) is .Some(_) {
+                    out.push(cn.clone())
+                }
+            }
+        }
         if linking && !shared_disabled {
             let sys_names: Vec<str> = []
             if m.has_prop("system_shared_libs") {

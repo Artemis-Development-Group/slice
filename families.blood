@@ -1933,6 +1933,13 @@ priv fn rust_root_g_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> (s
         }
     }
     let cr: str = m.str_prop("crate_root", "")
+    let cr: str = if cr.len() > 0 {
+        cr.clone()
+    } else {
+        // rust_toolchain_library*: crate root is toolchain-
+        // injected (toolchain_crate_root), resolved like crate_root.
+        m.str_prop("toolchain_crate_root", "")
+    }
     let root: str = ""
     if cr.len() > 0 {
         if cr.starts_with(":") || cr.contains(":") {
@@ -8194,8 +8201,21 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     let extern_seen: Map<str, bool> = Map.new<str, bool>()
     let implicit: Vec<str> = []
     let dep_keys: Vec<str> = ["rustlibs", "proc_macros", "rlibs", "stdlibs", "no_std_rlibs"]
+    let all_dep_names: Vec<str> = []
     for key in dep_keys.view_of() {
         for dep_name in m.list_prop(key) {
+            all_dep_names.push(dep_name.clone())
+        }
+    }
+    if m.bool_prop("no_stdlibs", false) {
+        for cn in ["libcore.rust_sysroot".clone(), "liballoc.rust_sysroot".clone(), "libcompiler_builtins.rust_sysroot".clone()] {
+            if !all_dep_names.contains(cn.clone()) {
+                all_dep_names.push(cn.clone())
+            }
+        }
+    }
+    for dep_name in all_dep_names.view_of() {
+        if true {
             match find_inst(g, inst.variant, rust_dep_name(dep_name.clone()), c) {
                 .Some(didx) => {
                     let dep: Instance = g.instances[didx]
