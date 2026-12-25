@@ -7947,6 +7947,29 @@ priv fn llvm_prebuilt_src_file(c: Config, inst: Instance, shared: bool) -> str n
     let fname_a: str = "${inst.base}.a"
     let cands: Vec<str> = []
     if inst.variant.os == "android" {
+        // llvm_prebuilt_library*: Android static libs live under
+        // lib/clang/<ver>/lib/linux/<arch>/<name>.a (or
+        // <name>-<arch>-android.a), not android_libc++/.
+        let clang_lib: str = join_fs(join_fs(root.clone(), "lib"), "clang")
+        let vers: Vec<str> = []
+        let ventries: Vec<std.sys.DirEntry> = try {
+            list_f(clang_lib.clone())?
+        } catch {
+            Fault { .. } => [],
+        }
+        for ve in ventries.view_of() {
+            if ve.kind is .Dir {
+                vers.push(ve.name.clone())
+            }
+        }
+        vers.sort()
+        if vers.len() > 0u64 {
+            let ld: str = join_fs(join_fs(join_fs(clang_lib.clone(), vers[vers.len() - 1u64].clone()), "lib"), "linux")
+            let ext: str = if shared { "so".clone() } else { "a".clone() }
+            let stem: str = "${inst.base}.$ext"
+            cands.push(join_fs(join_fs(ld.clone(), llvm_arch_dir(inst.variant.arch.clone())), stem.clone()))
+            cands.push(join_fs(ld.clone(), "${stem}-${llvm_arch_dir(inst.variant.arch.clone())}-android"))
+        }
         let dir: str = join_fs(join_fs(join_fs(join_fs(root.clone(), "android_libc++"), "platform"), llvm_arch_dir(inst.variant.arch.clone())), "lib")
         if shared {
             cands.push(join_fs(dir.clone(), fname_so.clone()))
