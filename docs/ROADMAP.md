@@ -156,6 +156,55 @@ Soong ~1.69M on the same tree), not absence. Remaining gaps:
   fingerprint), `bpfmt`-equivalent formatter, `slice query` module-graph
   dumps, trace/metrics output.
 
+
+### Known-gaps ledger (named, not silent)
+
+Principle: a gap is acceptable only if it is **named here with a
+count and a cause**. Silent skips are bugs. Slice already fails
+loudly where it can (strict dep errors, stub/partial counters in
+every run summary); this ledger is the remaining known list,
+measured on the GSI tree (2026-12-24):
+
+Module-name parity gaps (Soong-only names, 15,333):
+
+- api-txt artifacts (`framework-*.api.*`, 5,470): Slice does not
+  synthesize the `.api` txt modules Soong tags; logical coverage
+  exists via stubs companions under different names.
+- vndk-versioned libs (`*.vndk.30/31/32/33.*`, 3,718): naming
+  scheme differs (Slice `vndk-v31-<lib>.so-license` style vs
+  Soong `<lib>.vndk.31.<arch>`); same logical modules.
+- `*_defaults` info entries (2,068): Soong tags defaults modules
+  in shards; Slice's `module-info.json` omits defaults kinds.
+- hidl-interface (`*_interface`, 645) + stubs (558): companion
+  naming scheme differences (`<name>-java`/`-source` vs
+  `<name>_genc++_*`).
+- other (2,791): sepolicy compat tests, `*Defaults` groups,
+  misc singletons.
+
+Slice-only names (9,193), mostly naming-scheme mirrors of the
+above plus per-module license stubs (2,558) Soong names
+differently.
+
+Compile-at-scale failure log (blockers 82–115, all fixed):
+manifest `$`-escapes; prebuilt shared/static srcs; cross-host
+`target.host` disabling; implicit toolchain deps
+(`libc/libm/libdl`, crtbegin/crtend) + `prefer:false` shadowing;
+`llvm_prebuilt_*`/`libclang_rt_prebuilt_*` convention srcs;
+platform `-nostdlibinc` + bionic/clang includes (order matters:
+libc++ dirs before bionic C dirs, bionic as `-isystem`);
+`androideabi10000` triples; default `-std=gnu23/gnu++20`;
+`$(in)` excludes tool outputs; shell-quoting of flag tokens;
+`nocrt` modules skip graph crt inputs. Remaining known compile
+gaps are encounter-driven (next targets: `libbase` closure,
+then apexd/java subset); each new failure gets a numbered
+blocker commit and an entry here if it generalizes.
+
+Cold-start dependencies (named, to be removed): product
+variables fall back to a prior Soong build's
+`<top>/out/soong/*.variables`; `release-config` binary is staged
+from the tree's existing `out/` (needs a Go build of
+`cmd/release_config` or vendoring).
+
 ### Verification against real AOSP
 
 Status (2026-12-24): **strict full-tree generation is DONE** on two
