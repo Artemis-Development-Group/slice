@@ -3281,7 +3281,8 @@ pub fn sysroot_flag(c: Config, v: Variant) -> str {
         // prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8/
         // x86_64-w64-mingw32, with -isystem .../include.
         let root: str = join_fs(c.top.clone(), "prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8/x86_64-w64-mingw32")
-        ninja_escape("--sysroot=$root -isystem ${root}/include")
+        let cxx: str = "${root}/include/c++/4.8.3"
+        ninja_escape("--sysroot=$root -isystem ${root}/include -isystem $cxx -isystem ${cxx}/i686-w64-mingw32")
     } else {
         ""
     }
