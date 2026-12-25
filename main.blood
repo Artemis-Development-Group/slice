@@ -1237,7 +1237,11 @@ priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.s
     // absolute out dir itself): normalized once, compared against
     // each joined candidate path. Basename-only pruning at any depth
     // would silently skip real `out/` directories inside the tree.
-    let out_abs: str = normalize_path(join_fs(top, c.out_dir))
+    // Soong always excludes `<top>/out` from Android.bp discovery,
+    // even when Slice writes its own output elsewhere (e.g. an
+    // external drive): otherwise stale generated Android.bp files
+    // under out/ get scanned too.
+    let out_abs: str = normalize_path(join_fs(top.clone(), "out".clone()))
     // Parallel discovery: top-level entries are partitioned into
     // subtree roots walked concurrently (each with its own visited
     // set); results merge in deterministic root order and are

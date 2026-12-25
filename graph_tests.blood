@@ -984,6 +984,7 @@ test "find_inst prefers exact variant, then common, then host, then any" {
         warnings: [],
         rank: [0u64, 1u64, 2u64, 3u64],
         by_name: move by_name,
+        info_only: [],
     }
     let c: Config = test_config()
     assert gt_pick(g.clone(), gt_variant("android", "arm64"), "x", c.clone()) == 2u64

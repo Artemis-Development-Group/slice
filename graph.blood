@@ -44,6 +44,10 @@ pub struct Graph {
     pub warnings: Vec<str>,
     pub rank: Vec<u64>,
     pub by_name: Map<str, Vec<u64>>,
+    /// Module names that exist only in Soong's module-info/shard
+    /// tags (defaults modules, vndk_prebuilt_shared variant names)
+    /// and have no emitted instance in Slice.
+    pub info_only: Vec<str>,
 }
 
 pub struct DepChunk {
@@ -5153,6 +5157,23 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     for m in raw {
         known.insert(m.name.clone(), true)
     }
+    // Names Soong records in module-info/shard tags without giving
+    // Slice separate buildable instances: defaults modules and the
+    // per-arch VNDK prebuilt variant names.
+    let info_only: Vec<str> = []
+    for m in raw.view_of() {
+        let k: str = m.kind.clone()
+        if k.contains("defaults") || k.ends_with("_default") {
+            info_only.push(m.name.clone())
+        }
+        if k == "vndk_prebuilt_shared" {
+            let ver: str = m.str_prop("version", "")
+            let tarch: str = m.str_prop("target_arch", "")
+            if ver.len() > 0u64 && tarch.len() > 0u64 {
+                info_only.push("${m.name}.vndk.$ver.$tarch")
+            }
+        }
+    }
 
     let registry: Map<str, ConfigType> = build_soong_registry(raw)
     let warnings: Vec<str> = early_warnings
@@ -5689,6 +5710,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         warnings: move warnings,
         rank: move rank,
         by_name: move by_name,
+        info_only: move info_only,
     }
 }
 

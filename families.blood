@@ -11766,6 +11766,29 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
         }
         count += 1u64
     }
+    // Info-only names (defaults modules, vndk prebuilt variant tags):
+    // Soong reports them in module-info/shard tags without separate
+    // Slice instances.
+    let extra_names: Vec<str> = []
+    for en in g.info_only.view_of() {
+        if !base_seen.contains(en.clone()) && !extra_names.contains(en.clone()) {
+            extra_names.push(en.clone())
+        }
+    }
+    extra_names.sort()
+    for en in extra_names.view_of() {
+        if !first_entry {
+            w.buf.push_str(",\n")
+        }
+        first_entry = false
+        w.buf.push_str("{\"${json_escape(en.clone())}\": {")
+        let _ff2: bool = json_write_string_field(mut w, "module_name", en.clone(), true)
+        w.buf.push_str("}}")
+        if w.buf.len() >= FLUSH_AT {
+            NinjaWriter.flush(mut w)?
+        }
+        count += 1u64
+    }
     w.buf.push_str("]\n")
     count
 }
