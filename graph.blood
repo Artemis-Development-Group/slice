@@ -3152,6 +3152,12 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
                     out.push(cn.clone())
                 }
             }
+        } else if m.kind.clone().starts_with("rust_") && !m.has_prop("stdlibs") && !m.has_prop("no_std_rlibs") && !m.has_prop("no_stdlibs") {
+            // Default stdlib (rust.go adds libstd deps by default);
+            // required under --sysroot=/dev/null compiles.
+            if m.name.clone() != "libstd.rust_sysroot" && !out.contains("libstd.rust_sysroot".clone()) && known.lookup("libstd.rust_sysroot".clone()) is .Some(_) {
+                out.push("libstd.rust_sysroot".clone())
+            }
         }
         if linking && !shared_disabled {
             let sys_names: Vec<str> = []
