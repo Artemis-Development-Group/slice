@@ -3101,6 +3101,18 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
         // that exclusion at every nesting level.
         collect_nested_dep_refs(p.value.clone(), p.name.clone(), m.kind.clone(), known, mut out)
     }
+    // bionic bootstrap: filter the nested target.bionic.shared
+    // system_shared_libs libc ref as well (collect_nested_dep_refs
+    // walks nested structs), avoiding libc <-> libstdc++ cycle.
+    if m.name == "libstdc++" {
+        let kept: Vec<str> = []
+        for d in out.view_of() {
+            if d != "libc" && d != "libc.so" {
+                kept.push(d.clone())
+            }
+        }
+        out = kept
+    }
         // no_stdlibs rust modules get Soong's default corelibs as
         // deps (rust/config Corelibs), else --sysroot=/dev/null
         // rustc invocations cannot resolve `core`.
