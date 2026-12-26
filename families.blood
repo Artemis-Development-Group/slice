@@ -11781,10 +11781,50 @@ priv fn prebuilt_api_version_gt(a: str, b: str) -> bool {
 priv fn prebuilt_api_dir_version(adir: str, c: Config) -> str {
     let v: str = adir.clone()
     let v: str = if v.ends_with("-prefinalized") { v[0..(v.len() - 13u64)].clone() } else { v }
-    if v == "current" && c.platform_sdk_version.len() > 0u64 {
-        return c.platform_sdk_version.clone()
+    if v == "current" {
+        if c.platform_sdk_version.len() > 0u64 {
+            return c.platform_sdk_version.clone()
+        }
+        return "current".clone()
     }
-    v
+    // Soong ApiLevel.GetSdkVersion: if major >= 37 (FinalizedWithMinorVersion)
+    // or minor != 0, keep "major.minor"; otherwise drop trailing ".0".
+    let dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v.byte(i) == 46u8 {
+            dot = i.to_i64()
+        }
+        i += 1u64
+    }
+    if dot < 0i64 {
+        return v
+    }
+    let major_str: str = v[0..dot.to_u64()].clone()
+    let minor_str: str = v[(dot.to_u64() + 1u64)..v.len()].clone()
+    let major: i64 = 0i64
+    let ok: bool = major_str.len() > 0u64
+    let mi: u64 = 0u64
+    while mi < major_str.len() && ok {
+        let b: u8 = major_str.byte(mi)
+        if b < '0' || b > '9' { ok = false } else { major = major * 10i64 + (b - '0').to_i64() }
+        mi += 1u64
+    }
+    let minor: i64 = 0i64
+    let ok2: bool = minor_str.len() > 0u64
+    let mni: u64 = 0u64
+    while mni < minor_str.len() && ok2 {
+        let b: u8 = minor_str.byte(mni)
+        if b < '0' || b > '9' { ok2 = false } else { minor = minor * 10i64 + (b - '0').to_i64() }
+        mni += 1u64
+    }
+    if !ok || !ok2 {
+        return v
+    }
+    if major >= 37i64 || minor != 0i64 {
+        return v
+    }
+    major_str
 }
 
 /// Emits a `module-info.json` in Kati's shape (subset).
@@ -12082,7 +12122,7 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
                 for f0 in jfiles.view_of() {
                     let b0: str = base_part(f0.clone())
                     let module: str = strip_extension(b0.clone()).clone()
-                    extra_names.push("sdk_${scope}_${ver}_${module}")
+                    extra_names.push("${spec.name.clone()}_${scope}_${ver}_${module}")
                     if module == "core-for-system-modules" {
                         extra_names.push("sdk_${scope}_${ver}_system_modules")
                     }

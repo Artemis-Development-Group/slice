@@ -57,6 +57,7 @@ pub struct Graph {
 /// Slice records the spec so module-info can report the synthesized
 /// `.api.*` names.
 pub struct PrebuiltApiSpec {
+    pub name: str,
     pub dir: str,
     pub api_dirs: Vec<str>,
     pub extensions_dir: str,
@@ -4964,7 +4965,7 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
             // Dep-stripped clone: the impl library carries the
             // parent's own deps in Soong, but inheriting them here
             // would cycle through stubs companions.
-            if parent_kind == "java_sdk_library" {
+            if parent_kind == "java_sdk_library" && !instances[idx].module.bool_prop("api_only", false) {
                 let impl_base: str = "$parent_base.impl"
                 let tkey_impl: str = "${instances[idx].module.dir}\u{1}$impl_base"
                 if !taken.contains(tkey_impl.clone()) {
@@ -5238,6 +5239,11 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             info_only.push("${m.name}.ndk")
             info_only.push("${m.name}_denylist")
         }
+        // Soong's hidl_interface does NOT create a base cc_library for
+        // core packages (android.hidl.base@*, android.hidl.manager@*):
+        // isCorePackage() short-circuits shouldGenerateLibrary. Hide the
+        // parent instance from module-info so it isn't an extra.
+        // (handled by name-based skip in families.blood emitter)
         // Soong's xsd_config creates `<name>.docs` and
         // `<name>.docs.api.contribution`.
         if k == "xsd_config" {
@@ -5286,6 +5292,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             let sm: Module = m.clone()
             eval_selects(mut sm, Variant { os: "", arch: "" }, c)?
             prebuilt_apis.push(PrebuiltApiSpec {
+                name: sm.name.clone(),
                 dir: sm.dir.clone(),
                 api_dirs: sm.list_prop("api_dirs"),
                 extensions_dir: sm.str_prop("extensions_dir", ""),
