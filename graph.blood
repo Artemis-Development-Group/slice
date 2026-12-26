@@ -4368,6 +4368,9 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 taken.insert(tkey_sym, true)
                 known.insert(sym_name.clone(), true)
                 let sym_module: Module = sdk_companion_module(instances[idx].module, sym_name.clone(), "", false)
+                // Symlink aliases are install-time symlinks, not Soong
+                // modules; Soong does not record them in module-info.
+                sym_module.set_prop("_info_skip".clone(), .Bool(true))
                 out.push(Instance {
                     module: sym_module,
                     variant: instances[idx].variant.clone(),
