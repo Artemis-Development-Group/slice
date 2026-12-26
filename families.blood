@@ -11994,6 +11994,12 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
         if rep.base.contains("ndk_platform") {
             continue
         }
+        // VNDK prebuilt shared libs (android.frameworks.*@1.0 etc.) are
+        // reported by Soong only under their .vndk.<ver>.<arch> suffixed
+        // names (already in info_only); the bare instance is not.
+        if rm.kind == "vndk_prebuilt_shared" {
+            continue
+        }
         // HIDL core packages (android.hidl.base@*, android.hidl.manager@*)
         // do not get a base cc_library in Soong (isCorePackage); skip only
         // the bare base name, not the generated artifacts (_genc++, _hal,

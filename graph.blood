@@ -5251,8 +5251,9 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             info_only.push("${m.name}.docs.api.contribution")
         }
         // Soong's droidstubs creates `<name>.api.contribution`
-        // (java/droidstubs.go createApiContribution).
-        if k == "droidstubs" {
+        // (java/droidstubs.go createApiContribution), including
+        // soong_config variants such as non_updatable_exportable_droidstubs.
+        if k == "droidstubs" || k.ends_with("droidstubs") {
             info_only.push("${m.name}.api.contribution")
         }
         // Soong's java_sdk_library creates `<name>.xml`
