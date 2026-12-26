@@ -9,13 +9,13 @@ Efficiency problems, including but not limited to:
   An O(n^2) pattern that makes dependency edges grow quadratically
   Extra unneeded junk work
   Writing make text just so Kati can read it again instead of just building it itself
-  Building android.mk single-threaded no matter the -j count
+  Building Android.mk single-threaded no matter the -j count
   Slowness on a cold run, ~30 minutes on the same 5950X machine compared to Slice's ~2 minutes (!)
 
 ## More numbers for you (5950X, 32GB):
-• Peak RAM: Soong ~19.5GB, Slice ~9GB
-• Ninja output, same product: Soong 7.2GiB, Slice 3.3GiB
-• Parity: 99.79% of Soong's target names on sdk_phone64_x86_64
+- Peak RAM: Soong ~19.5GB, Slice ~9GB
+- Ninja output, same product: Soong 7.2GiB, Slice 3.3GiB
+- Parity: 99.79% of Soong's target names on sdk_phone64_x86_64
 
 What Soong gets right
 To be fair, Soong already dedupes order-only dependencies, shares global config variables, and writes big file contents to side files. It also handles the whole of AOSP, which is not easy.
