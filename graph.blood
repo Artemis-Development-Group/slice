@@ -48,6 +48,19 @@ pub struct Graph {
     /// tags (defaults modules, vndk_prebuilt_shared variant names)
     /// and have no emitted instance in Slice.
     pub info_only: Vec<str>,
+    /// `prebuilt_apis` meta-modules (SDK api-txt expansion).
+    pub prebuilt_apis: Vec<PrebuiltApiSpec>,
+}
+
+/// A `prebuilt_apis` meta-module: Soong expands it into one module
+/// per `<api_dir>/<scope>/api/<module>.txt` file (java/prebuilt_apis.go).
+/// Slice records the spec so module-info can report the synthesized
+/// `.api.*` names.
+pub struct PrebuiltApiSpec {
+    pub dir: str,
+    pub api_dirs: Vec<str>,
+    pub extensions_dir: str,
+    pub next_api_dir: str,
 }
 
 pub struct DepChunk {
@@ -5180,6 +5193,21 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             info_only.push("${m.name}_interface")
         }
     }
+    // prebuilt_apis specs: resolve their `select(release_flag(...))`
+    // props once here so the module-info pass can glob the api dirs.
+    let prebuilt_apis: Vec<PrebuiltApiSpec> = []
+    for m in raw.view_of() {
+        if m.kind == "prebuilt_apis" {
+            let sm: Module = m.clone()
+            eval_selects(mut sm, Variant { os: "", arch: "" }, c)?
+            prebuilt_apis.push(PrebuiltApiSpec {
+                dir: sm.dir.clone(),
+                api_dirs: sm.list_prop("api_dirs"),
+                extensions_dir: sm.str_prop("extensions_dir", ""),
+                next_api_dir: sm.str_prop("next_api_dir", ""),
+            })
+        }
+    }
 
     let registry: Map<str, ConfigType> = build_soong_registry(raw)
     let warnings: Vec<str> = early_warnings
@@ -5717,6 +5745,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         rank: move rank,
         by_name: move by_name,
         info_only: move info_only,
+        prebuilt_apis: move prebuilt_apis,
     }
 }
 

@@ -11556,6 +11556,55 @@ pub fn json_escape(s: str) -> str {
     bytes_to_str(b)
 }
 
+/// All-digits check for api version segments.
+priv fn prebuilt_api_all_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let d: [u8] = s
+    let i: u64 = 0u64
+    while i < d.len() {
+        if d[i] < '0' || d[i] > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Numeric-segment version compare (a > b), Soong ApiLevel ordering.
+priv fn prebuilt_api_version_gt(a: str, b: str) -> bool {
+    let ap: Vec<str> = split_on(a.clone(), ".")
+    let bp: Vec<str> = split_on(b.clone(), ".")
+    let n: u64 = if ap.len() < bp.len() { ap.len() } else { bp.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let x: str = ap[i].clone()
+        let y: str = bp[i].clone()
+        if x != y {
+            if prebuilt_api_all_digits(x.clone()) && prebuilt_api_all_digits(y.clone()) {
+                if x.len() != y.len() {
+                    return x.len() > y.len()
+                }
+                return x > y
+            }
+            return x > y
+        }
+        i += 1
+    }
+    a.len() > b.len()
+}
+
+/// `<api_dir>` -> sdk version string (Soong ApiLevel.GetSdkVersion()).
+priv fn prebuilt_api_dir_version(adir: str, c: Config) -> str {
+    let v: str = adir.clone()
+    let v: str = if v.ends_with("-prefinalized") { v[0..(v.len() - 13u64)].clone() } else { v }
+    if v == "current" && c.platform_sdk_version.len() > 0u64 {
+        return c.platform_sdk_version.clone()
+    }
+    v
+}
+
 /// Emits a `module-info.json` in Kati's shape (subset).
 pub fn emit_module_info(g: Graph, c: Config, path: str) -> u64 needs { std.sys.Fs } fails { Fault } {
     let cache: EmitCache = new_emit_cache()
@@ -11775,6 +11824,123 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
             extra_names.push(en.clone())
         }
     }
+    // prebuilt_apis: Soong synthesizes one module per SDK api-txt /
+    // jar file (java/prebuilt_apis.go); report the generated names so
+    // module-info matches Soong's registry.
+    let pb_scopes: Vec<str> = ["public", "system", "test", "core", "module-lib", "system-server"]
+    for spec in g.prebuilt_apis.view_of() {
+        let sbase: str = join_fs(c.top.clone(), spec.dir.clone())
+        let lm: Map<str, str> = Map.new<str, str>()
+        let lm_keys: Vec<str> = []
+        let lm_mod: Vec<str> = []
+        let lm_scope: Vec<str> = []
+        for adir in spec.api_dirs.view_of() {
+            let ver: str = prebuilt_api_dir_version(adir.clone(), c)
+            for scope in pb_scopes.view_of() {
+                let sdir: str = join_fs(join_fs(join_fs(sbase.clone(), adir.clone()), scope.clone()), "api")
+                let files: Vec<str> = expand_pattern(sdir.clone(), "*.txt")?
+                for f0 in files.view_of() {
+                    let b0: str = base_part(f0.clone())
+                    let module: str = strip_extension(b0.clone()).clone()
+                    extra_names.push("${module}.api.${scope}.${ver}")
+                    // Soong getLatest() skips incompatibility-tracking
+                    // modules; they get explicit latest names below.
+                    if module.ends_with("incompatibilities") {
+                        continue
+                    }
+                    let key: str = "${module}.${scope}"
+                    match lm.lookup(key.clone()) {
+                        .Some(cur) => {
+                            if prebuilt_api_version_gt(ver.clone(), cur) {
+                                lm.insert(key.clone(), ver.clone())
+                            }
+                        },
+                        .None => {
+                            lm.insert(key.clone(), ver.clone())
+                            lm_keys.push(key)
+                            lm_mod.push(module)
+                            lm_scope.push(scope.clone())
+                        },
+                    }
+                }
+                let jdir: str = join_fs(join_fs(sbase.clone(), adir.clone()), scope.clone())
+                let jfiles: Vec<str> = expand_pattern(jdir.clone(), "*.jar")?
+                for f0 in jfiles.view_of() {
+                    let b0: str = base_part(f0.clone())
+                    let module: str = strip_extension(b0.clone()).clone()
+                    extra_names.push("sdk_${scope}_${ver}_${module}")
+                    if module == "core-for-system-modules" {
+                        extra_names.push("sdk_${scope}_${ver}_system_modules")
+                    }
+                }
+            }
+        }
+        if spec.extensions_dir.len() > 0u64 {
+            let vdirs: Vec<str> = expand_pattern(join_fs(sbase.clone(), spec.extensions_dir.clone()), "*")?
+            for vd in vdirs.view_of() {
+                let ver: str = base_part(vd.clone())
+                for scope in pb_scopes.view_of() {
+                    let files: Vec<str> = expand_pattern(join_fs(join_fs(vd.clone(), scope.clone()), "api"), "*.txt")?
+                    for f0 in files.view_of() {
+                        let b0: str = base_part(f0.clone())
+                        let module: str = strip_extension(b0.clone()).clone()
+                        extra_names.push("${module}.api.${scope}.${ver}")
+                        if module.ends_with("incompatibilities") {
+                            continue
+                        }
+                        let key: str = "${module}.${scope}"
+                        match lm.lookup(key.clone()) {
+                            .Some(cur) => {
+                                if prebuilt_api_version_gt(ver.clone(), cur) {
+                                    lm.insert(key.clone(), ver.clone())
+                                }
+                            },
+                            .None => {
+                                lm.insert(key.clone(), ver.clone())
+                                lm_keys.push(key)
+                                lm_mod.push(module)
+                                lm_scope.push(scope.clone())
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        let li: u64 = 0u64
+        while li < lm_keys.len() {
+            let module: str = lm_mod[li].clone()
+            let scope: str = lm_scope[li].clone()
+            extra_names.push("${module}.api.${scope}.latest")
+            extra_names.push("${module}.api.${scope}.latest.extension_version")
+            extra_names.push("${module}-incompatibilities.api.${scope}.latest")
+            extra_names.push("${module}.api.combined.${scope}.latest")
+            li += 1u64
+        }
+        if spec.next_api_dir.len() > 0u64 {
+            for scope in pb_scopes.view_of() {
+                let files: Vec<str> = expand_pattern(join_fs(join_fs(join_fs(sbase.clone(), spec.next_api_dir.clone()), scope.clone()), "api"), "*incompatibilities.txt")?
+                for f0 in files.view_of() {
+                    let b0: str = base_part(f0.clone())
+                    let filename: str = strip_extension(b0.clone()).clone()
+                    let module: str = if filename.ends_with("-incompatibilities") {
+                        filename[0..(filename.len() - 17u64)].clone()
+                    } else {
+                        filename.clone()
+                    }
+                    extra_names.push("${module}-incompatibilities.api.${scope}.latest")
+                }
+            }
+        }
+    }
+    let dn: Vec<str> = []
+    let dseen: Map<str, bool> = Map.new<str, bool>()
+    for en in extra_names.view_of() {
+        if !dseen.contains(en.clone()) {
+            dseen.insert(en.clone(), true)
+            dn.push(en.clone())
+        }
+    }
+    extra_names = dn
     extra_names.sort()
     for en in extra_names.view_of() {
         if !first_entry {
