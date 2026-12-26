@@ -945,7 +945,7 @@ test "module outputs per family and variant" {
     assert gt_same_strs(jav_outs, ["out/slice/gen/common/javlib/javlib.jar"])
     let irust: u64 = gt_find_variant(g.clone(), "rlibtool", "android", "arm64") - 1u64
     let rust_outs: Vec<str> = provide { std.sys.MemFs } { module_outputs(g.clone(), irust, c.clone())? }
-    assert gt_same_strs(rust_outs, ["out/slice/gen/android_arm64/rlibtool/librlibtool.rlib"])
+    assert gt_same_strs(rust_outs, ["out/slice/gen/android_arm64/rlibtool/rlibtool.rlib"])
     let ipy: u64 = gt_find_variant(g.clone(), "pylib", "", "") - 1u64
     let py_outs: Vec<str> = provide { std.sys.MemFs } { module_outputs(g.clone(), ipy, c.clone())? }
     assert gt_same_strs(py_outs, ["out/slice/gen/common/pylib/pylib.zip"])

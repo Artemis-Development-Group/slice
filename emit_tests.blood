@@ -49,7 +49,11 @@ test "rust crate outputs and types" {
         variant: Variant { os: "linux", arch: "x86_64" },
         base: "my-lib",
     }
-    assert rust_output(c.clone(), inst.clone()) == "out/slice/gen/linux_x86_64/my-lib/libmy_lib.rlib"
+    // Soong (rust/library.go validateLibraryStem + getStemWithoutSuffix):
+    // the library output file is the module name (or `stem`) plus the
+    // extension — crate_name only feeds --extern and the lib<crate_name>
+    // prefix validation.
+    assert rust_output(c.clone(), inst.clone()) == "out/slice/gen/linux_x86_64/my-lib/my-lib.rlib"
     assert crate_type_of("rust_binary_host") == "bin"
     assert crate_type_of("rust_proc_macro") == "proc-macro"
     assert crate_type_of("rust_library_static") == "staticlib"
@@ -996,7 +1000,7 @@ test "rustlibs and proc_macros props reach the rustc edge externs" {
         let text: str = et_emit_graph_text(text_bp, "/build-rust-externs.ninja")?
         // The rustc edge for mainlib carries --extern entries for
         // both the rustlibs and the proc_macros prop values.
-        let ctx: str = et_edge_context(text.clone(), "libmainlib.rlib:")
+        let ctx: str = et_edge_context(text.clone(), "mainlib.rlib:")
         assert ctx.len() > 0u64
         assert ctx.contains("externs")
         assert ctx.contains("--extern rustdep")

@@ -1914,9 +1914,11 @@ pub fn rust_output(c: Config, inst: Instance) -> str {
     // Soong (rust/compiler.go getStem/getStemWithoutSuffix): the
     // file stem is the `stem` prop when set, else the module name,
     // plus the `suffix` prop; libraries then append their
-    // extension. The default library stem is `lib<crate_name>`
-    // (the module name with `-` -> `_`), which is what an unset
-    // stem validated against the crate name produces.
+    // extension. validateLibraryStem (rust/library.go) only checks
+    // that the filename starts with `lib<crate_name>` — the module
+    // name is conventionally `lib` + crate_name, but modules whose
+    // name differs (e.g. `libapex_manifest_rs` with crate_name
+    // `apex_manifest`) keep their own name in the output file.
     let stem: str = inst.module.str_prop("stem", "")
     let suffix: str = inst.module.str_prop("suffix", "")
     if ct == "bin" {
@@ -1930,7 +1932,7 @@ pub fn rust_output(c: Config, inst: Instance) -> str {
     let lib_stem: str = if stem.len() > 0 {
         stem.clone()
     } else {
-        "lib${crate_name_of(inst)}"
+        inst.base.clone()
     }
     if ct == "rlib" {
         return "$dir/$lib_stem$suffix.rlib"
@@ -9235,6 +9237,130 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
             }
         }
         (aconfig_rust_lib_path(c, inst), others)
+    } else if kind == "rust_protobuf" || kind == "rust_protobuf_host" {
+        // rust_protobuf (build/soong/rust/protobuf.go): the crate
+        // root is generated. protoc + protoc-gen-rs turn each
+        // `protos` entry into <name>.rs, `grpc_protos` additionally
+        // produce <name>_grpc.rs, and a `mod_<source_stem>.rs`
+        // re-export module becomes the crate root (WriteFileRule in
+        // Soong; here a printf genrule edge). The tools are
+        // Soong-built host binaries under <top>/out — the same
+        // staging contract as sysprop_cpp / release-config.
+        let gd_pb: str = gen_dir(c, inst)
+        let pb_stem: str = m.str_prop("source_stem", "")
+        let pb_flags: Vec<str> = []
+        for fl in m.list_prop("proto_flags") {
+            let f2: str = fl.clone()
+            // Tree-relative -I paths (e.g. "-I external/protobuf/src")
+            // anchor at the top so edges do not depend on ninja cwd.
+            if f2.starts_with("-I ") {
+                let rest: str = f2[3..f2.len()].clone()
+                if !rest.starts_with("/") {
+                    let anchored: str = "${c.top}/${rest}"
+                    pb_flags.push(anchored)
+                    continue
+                }
+            }
+            pb_flags.push(f2)
+        }
+        // header_libs contribute their exported include dirs to
+        // protoc (protobufDecorator: deps.depIncludePaths -> -I).
+        for hl in m.list_prop("header_libs") {
+            match rust_dep_instance(g, idx, inst, rust_dep_name(hl.clone()), c) {
+                .Some(hidx) => {
+                    let him: Module = g.instances[hidx].module.clone()
+                    for ed in him.list_prop("export_include_dirs") {
+                        let edf: str = join_fs(him.dir.clone(), ed.clone())
+                        pb_flags.push("-I${edf}")
+                    }
+                },
+                .None => (),
+            }
+        }
+        let grpc_tools: Vec<str> = m.list_prop("grpc_protos")
+        let has_grpc: bool = grpc_tools.len() > 0
+        if has_grpc {
+            let grpc_plugin: str = "${c.top}/out/host/linux-x86/bin/grpc_rust_plugin"
+            pb_flags.push("--grpc_out=${gd_pb}")
+            pb_flags.push("--plugin=protoc-gen-grpc=${grpc_plugin}")
+        }
+        let aprotoc: str = "${c.top}/out/host/linux-x86/bin/aprotoc"
+        let rs_plugin: str = "${c.top}/out/host/linux-x86/bin/protoc-gen-rs"
+        let dep_fixer: str = "${c.top}/out/host/linux-x86/bin/dep_fixer"
+        // Generated <name>.rs files (crate root mod file re-exports
+        // them); names must be unique across protos+grpc (Soong
+        // errors otherwise — the dedupe here mirrors the outputs).
+        let proto_rs: Vec<str> = []
+        let mod_lines: Vec<str> = ["// @Soong generated Source".clone()]
+        let seen_pb: Map<str, bool> = Map.new<str, bool>()
+        for (is_grpc, pats) in [(false, m.list_prop("protos")), (true, grpc_tools.clone())] {
+            let pb_files: Vec<str> = expand_patterns_c(m, pats, mut cache)?
+            for pf in pb_files.view_of() {
+                let b0: str = base_part(pf.clone())
+                let pname: str = strip_extension(b0.clone()).clone()
+                if seen_pb.contains(pname.clone()) {
+                    continue
+                }
+                seen_pb.insert(pname.clone(), true)
+                let rs_out: str = join_fs(gd_pb.clone(), "${pname}.rs")
+                let dep_out: str = join_fs(gd_pb.clone(), "${pname}.d")
+                let edge_flags: Vec<str> = ["--rs_out=:${gd_pb}".clone(), "--dependency_out=${dep_out}".clone()]
+                // android.ProtoRule: -I <proto file's dir> first.
+                let pdir: str = dir_part(pf.clone())
+                edge_flags.push("-I${pdir}")
+                for ef in pb_flags.view_of() {
+                    edge_flags.push(ef.clone())
+                }
+                let outs_pb: Vec<str> = [rs_out.clone(), dep_out.clone()]
+                if is_grpc {
+                    let grs_out: str = join_fs(gd_pb.clone(), "${pname}_grpc.rs")
+                    outs_pb.push(grs_out)
+                    mod_lines.push("pub mod ${pname};")
+                    mod_lines.push("pub mod ${pname}_grpc;")
+                } else {
+                    mod_lines.push("pub mod ${pname};")
+                }
+                write_edge(mut w, outs_pb, "slice_protoc_rs", [pf.clone()], [
+                    Prop { name: "aprotoc", value: .Str(aprotoc.clone()) },
+                    Prop { name: "plugin", value: .Str(rs_plugin.clone()) },
+                    Prop { name: "depfixer", value: .Str(dep_fixer.clone()) },
+                    Prop { name: "depfile", value: .Str(dep_out.clone()) },
+                    Prop { name: "outdir", value: .Str(gd_pb.clone()) },
+                    Prop { name: "protocflags", value: .Str(join_strs(edge_flags, " ")) },
+                ])?
+                stat.edges += 1u64
+                proto_rs.push(rs_out)
+            }
+        }
+        if has_grpc {
+            // Soong appends the protobuf well-known re-exports for
+            // grpc modules (genModFileContents).
+            mod_lines.push("pub mod empty {".clone())
+            mod_lines.push("    pub use protobuf::well_known_types::empty::Empty;".clone())
+            mod_lines.push("}".clone())
+            mod_lines.push("pub mod wrappers {".clone())
+            mod_lines.push("    pub use protobuf::well_known_types::wrappers::*;".clone())
+            mod_lines.push("}".clone())
+        }
+        let stem_pb: str = if pb_stem.len() > 0 {
+            pb_stem.clone()
+        } else if proto_rs.len() > 0 {
+            let b1: str = base_part(proto_rs[0].clone())
+            strip_extension(b1.clone()).clone()
+        } else {
+            inst.base.clone()
+        }
+        let modf: str = join_fs(gd_pb.clone(), "mod_${stem_pb}.rs")
+        // printf format string: `\n` stays literal in the ninja var
+        // (push_var_value only folds real CR/LF) and printf expands
+        // it — same contract as the java_binary_wrapper edge.
+        let mod_text: str = join_strs(mod_lines, "\\n")
+        let wcmd: str = "mkdir -p ${gd_pb} && printf '${mod_text}\\n' > ${modf}"
+        write_edge(mut w, [modf.clone()], "slice_genrule", [], [
+            Prop { name: "cmd", value: .Str(wcmd) },
+        ])?
+        stat.edges += 1u64
+        (modf, proto_rs)
     } else {
         rust_root_g_c(g, idx, c, mut cache)?
     }
@@ -9266,6 +9392,22 @@ priv fn emit_rust_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     for key in dep_keys.view_of() {
         for dep_name in m.list_prop(key) {
             all_dep_names.push(dep_name.clone())
+        }
+    }
+    // rust_protobuf source-provider deps (protobuf.go
+    // SourceProviderDeps): the generated code always needs the
+    // protobuf runtime crate; grpc protos additionally pull in
+    // grpcio/futures.
+    if kind == "rust_protobuf" || kind == "rust_protobuf_host" {
+        if !all_dep_names.contains("libprotobuf".clone()) {
+            all_dep_names.push("libprotobuf".clone())
+        }
+        if m.list_prop("grpc_protos").len() > 0u64 {
+            for gn in ["libgrpcio".clone(), "libfutures".clone()] {
+                if !all_dep_names.contains(gn.clone()) {
+                    all_dep_names.push(gn.clone())
+                }
+            }
         }
     }
     if m.bool_prop("no_stdlibs", false) {
