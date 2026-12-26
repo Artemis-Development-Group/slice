@@ -11954,6 +11954,15 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
         if rep.base.contains("ndk_platform") {
             continue
         }
+        // HIDL core packages (android.hidl.base@*, android.hidl.manager@*)
+        // do not get a base cc_library in Soong (isCorePackage); skip only
+        // the bare base name, not the generated artifacts (_genc++, _hal,
+        // -hidl-lint, -inheritance-hierarchy, -Vx.y-java, ...).
+        // only exact "android.hidl.base@X.Y" / "android.hidl.manager@X.Y"
+        // (no suffix like -hidl-lint, _genc++, _hal, -Vx.y-java)
+        if (rep.base.starts_with("android.hidl.base@") || rep.base.starts_with("android.hidl.manager@")) && !rep.base.contains("-") && !rep.base.contains("_") {
+            continue
+        }
         if !first_entry {
             w.buf.push_str(",\n")
         }
