@@ -11941,8 +11941,12 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
         let rep: Instance = g.instances[rep_idx]
         let rm: Module = rep.module
         // Soong does not emit license / package metadata modules into
-        // module-info.json / Android-<product>.mk.
+        // module-info.json / Android-<product>.mk, nor synthesized
+        // HIDL `.xml` / `-impl.xml` companions.
         if rm.kind == "license" || rm.kind == "license_kind" || rm.kind == "package" {
+            continue
+        }
+        if rm.str_prop("_companion_backend", "") == "xml" || rm.bool_prop("_info_skip", false) {
             continue
         }
         if !first_entry {

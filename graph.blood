@@ -4399,7 +4399,15 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
         }
         if !already_companion && parent_kind == "aidl_interface" {
             let backends: Vec<str> = aidl_enabled_backends(instances[idx].module)
+            // Unversioned `<name>-<backend>` / `<name>-<backend>-source`
+            // companions exist ONLY for `unstable: true` interfaces
+            // (nextVersion == "", so versionedName == "<name>"). Stable
+            // interfaces get only the versioned `-V<n>-<backend>` forms.
+            let aidl_unstable: bool = instances[idx].module.bool_prop("unstable", false)
             for backend in backends.clone() {
+                if !aidl_unstable {
+                    continue
+                }
                 let comp_base: str = "$parent_base-$backend"
                 if taken.contains(comp_base.clone()) {
                     continue
@@ -4476,8 +4484,12 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
             // generates `<name>-<backend>-source` for every enabled
             // backend; cc_library `srcs`/`generated_headers` and
             // aidl_library deps reference them, e.g. cronet's
-            // `tot_cronet_base_build_info_aidl-ndk-source`).
+            // `tot_cronet_base_build_info_aidl-ndk-source`). Only for
+            // unstable interfaces (unversioned form).
             for backend in backends.clone() {
+                if !aidl_unstable {
+                    continue
+                }
                 let src_base: str = "$parent_base-$backend-source"
                 if taken.contains(src_base.clone()) {
                     continue
@@ -4532,6 +4544,10 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     taken.insert(bare_base.clone(), true)
                     known.insert(bare_base.clone(), true)
                     let bare_module: Module = companion_module(instances[idx].module, bare_base.clone(), "", ver.clone(), false)
+                    // Soong has no bare `<name>-V<n>` module for
+                    // aidl_interface (only `-V<n>-<backend>` / `-source`);
+                    // keep the instance for dep resolution but hide it.
+                    bare_module.set_prop("_info_skip".clone(), .Bool(true))
                     out.push(Instance {
                         module: bare_module,
                         variant: instances[idx].variant.clone(),
@@ -4572,6 +4588,12 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 }
             }
         } else if !already_companion && parent_kind == "aconfig_declarations" {
+            // Soong does NOT auto-synthesize `-aconfig-{java,cc,rust}`
+            // companion modules from `aconfig_declarations`. The real
+            // names are declared in-tree (frameworks/base/AconfigFlags.bp,
+            // java_aconfig_library, ...). We still create the instances so
+            // that any dep referencing them resolves, but they must not
+            // surface in module-info (they are not Soong modules).
             let suffix_backends: Vec<(str, str)> = [
                 ("java".clone(), "java".clone()),
                 ("cc".clone(), "cc".clone()),
@@ -4585,6 +4607,7 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 taken.insert(comp_base3.clone(), true)
                 known.insert(comp_base3.clone(), true)
                 let comp_module3: Module = companion_module(instances[idx].module, comp_base3.clone(), sb.1.clone(), "", false)
+                comp_module3.set_prop("_info_skip".clone(), .Bool(true))
                 out.push(Instance {
                     module: comp_module3,
                     variant: instances[idx].variant.clone(),
@@ -4593,32 +4616,14 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 })
             }
         } else if !already_companion && parent_kind == "hidl_interface" {
-            let gen_cpp: bool = match explicit_bool_prop(instances[idx].module, "gen_cpp") {
+            let gen_java: bool = match explicit_bool_prop(instances[idx].module, "gen_java") {
                 .Some(b) => b,
                 .None => true,
             }
-            let hidl_backends: Vec<str> = if gen_cpp {
-                ["java".clone(), "cpp".clone()]
-            } else {
-                ["java".clone()]
-            }
-            for backend in hidl_backends {
-                let comp_base4: str = "$parent_base-$backend"
-                if taken.contains(comp_base4.clone()) {
-                    continue
-                }
-                taken.insert(comp_base4.clone(), true)
-                known.insert(comp_base4.clone(), true)
-                let comp_module4: Module = companion_module(instances[idx].module, comp_base4.clone(), backend.clone(), "", false)
-                out.push(Instance {
-                    module: comp_module4,
-                    variant: instances[idx].variant.clone(),
-                    base: comp_base4,
-                    ns: instances[idx].ns.clone(),
-                })
-            }
-            // Versioned-name forms: `pkg@X.Y` parents also generate
-            // `pkg-VX.Y-<backend>` (android.hidl.manager-V1.0-java).
+            // HIDL Java backend companions: versioned names from
+            // fqName.sanitizedString(): pkg-Vver-java (java library),
+            // pkg-Vver-java-shallow (shared), pkg-Vver-java_gen_java
+            // (source gen); gen_java defaults true.
             {
                 let atpos: u64 = {
                     let pb: [u8] = parent_base.clone()
@@ -4636,33 +4641,32 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 if atpos < parent_base.len() {
                     let vprefix: str = parent_base[0..atpos].clone()
                     let vver: str = parent_base[atpos + 1u64..parent_base.len()].clone()
-                    for backend in hidl_backends.clone() {
-                        let comp_base4v: str = "$vprefix-V$vver-$backend"
-                        let tkey4v: str = "${instances[idx].module.dir}\u{1}$comp_base4v"
-                        if taken.contains(tkey4v.clone()) {
-                            continue
+                    if gen_java {
+                        for (vname, vbackend) in [("$vprefix-V$vver-java".clone(), "java".clone()), ("$vprefix-V$vver-java-shallow".clone(), "java".clone()), ("$vprefix-V$vver-java_gen_java".clone(), "java".clone())] {
+                            let tkey4j: str = "${instances[idx].module.dir}\u{1}$vname"
+                            if !taken.contains(tkey4j.clone()) {
+                                taken.insert(tkey4j, true)
+                                known.insert(vname.clone(), true)
+                                let comp_module4j: Module = companion_module(instances[idx].module, vname.clone(), vbackend.clone(), vver.clone(), false)
+                                out.push(Instance {
+                                    module: comp_module4j,
+                                    variant: instances[idx].variant.clone(),
+                                    base: vname.clone(),
+                                    ns: instances[idx].ns.clone(),
+                                })
+                            }
                         }
-                        taken.insert(tkey4v, true)
-                        known.insert(comp_base4v.clone(), true)
-                        let comp_module4v: Module = companion_module(instances[idx].module, comp_base4v.clone(), backend.clone(), vver.clone(), false)
-                        out.push(Instance {
-                            module: comp_module4v,
-                            variant: instances[idx].variant.clone(),
-                            base: comp_base4v,
-                            ns: instances[idx].ns.clone(),
-                        })
                     }
-                    // Java backend companions: shallow shared lib,
-                    // generated-sources module, lint + inheritance
-                    // hierarchy modules (hidl_interface.go load hook).
-                    for (vname, vbackend) in [("${vprefix}-V${vver}-java-shallow".clone(), "java".clone()), ("${vprefix}-V${vver}-java_gen_java".clone(), "java".clone()), ("$parent_base-hidl-lint".clone(), "".clone()), ("$parent_base-inheritance-hierarchy".clone(), "".clone())] {
-                        let tkey4j: str = "${instances[idx].module.dir}\u{1}$vname"
-                        if !taken.contains(tkey4j.clone()) {
-                            taken.insert(tkey4j, true)
+                    // Lint + inheritance-hierarchy companions (unconditional
+                    // in hidl_interface.go; both are always created).
+                    for (vname, vbackend) in [("$parent_base-hidl-lint".clone(), "".clone()), ("$parent_base-inheritance-hierarchy".clone(), "".clone())] {
+                        let tkey4h: str = "${instances[idx].module.dir}\u{1}$vname"
+                        if !taken.contains(tkey4h.clone()) {
+                            taken.insert(tkey4h, true)
                             known.insert(vname.clone(), true)
-                            let comp_module4j: Module = companion_module(instances[idx].module, vname.clone(), vbackend.clone(), vver.clone(), false)
+                            let comp_module4h: Module = companion_module(instances[idx].module, vname.clone(), vbackend.clone(), vver.clone(), false)
                             out.push(Instance {
-                                module: comp_module4j,
+                                module: comp_module4h,
                                 variant: instances[idx].variant.clone(),
                                 base: vname.clone(),
                                 ns: instances[idx].ns.clone(),
@@ -4700,9 +4704,11 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 }
             }
             // Generated C++ header/source modules
-            // `<name>_genc++_headers` / `<name>_genc++_sources`
-            // (referenced by libhidlbase header_libs etc.).
-            for gen_suffix in ["_genc++_headers".clone(), "_genc++_sources".clone(), "_genc++".clone(), "_hal".clone()] {
+            // `<name>_genc++_headers` / `<name>_genc++` (fqName.go:
+            // headersName/sourcesName; `_hal` fileGroup from
+            // fileGroupName). `_genc++_sources` is NOT a module name in
+            // Soong (it's the rule name, not the module), so drop it.
+            for gen_suffix in ["_genc++_headers".clone(), "_genc++".clone(), "_hal".clone()] {
                 let comp_base4g: str = "$parent_base$gen_suffix"
                 let tkey4g: str = "${instances[idx].module.dir}\u{1}$comp_base4g"
                 if !taken.contains(tkey4g.clone()) {
@@ -4750,21 +4756,9 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     })
                 }
             }
-            if instances[idx].module.bool_prop("gen_java_constants", false) {
-                let comp_base4p: str = "$parent_base-java-constants"
-                let tkey4p: str = "${instances[idx].module.dir}\u{1}$comp_base4p"
-                if !taken.contains(tkey4p.clone()) {
-                    taken.insert(tkey4p, true)
-                    known.insert(comp_base4p.clone(), true)
-                    let comp_module4p: Module = companion_module(instances[idx].module, comp_base4p.clone(), "java-constants".clone(), "", false)
-                    out.push(Instance {
-                        module: comp_module4p,
-                        variant: instances[idx].variant.clone(),
-                        base: comp_base4p,
-                        ns: instances[idx].ns.clone(),
-                    })
-                }
-            }
+            // (The versioned `-Vx.y-java-constants[_gen_java]` companions
+            // above are the real Soong names; there is no unversioned
+            // `pkg@x.y-java-constants` module.)
         } else if !already_companion && parent_kind == "combined_apis" {
             // Load-hook generated modules (frameworks/base/api/api.go
             // createInternalModules): merged api txt genrules
@@ -4976,8 +4970,28 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     })
                 }
             }
+            let enabled_scopes: Vec<str> = []
+            for p in instances[idx].module.props.view_of() {
+                if p.name == "public" && aidl_backend_enabled(p.value.clone()) {
+                    enabled_scopes.push("public".clone())
+                } else if p.name == "system" && aidl_backend_enabled(p.value.clone()) {
+                    enabled_scopes.push("system".clone())
+                } else if p.name == "test" && aidl_backend_enabled(p.value.clone()) {
+                    enabled_scopes.push("test".clone())
+                } else if p.name == "module_lib" && aidl_backend_enabled(p.value.clone()) {
+                    enabled_scopes.push("module-lib".clone())
+                } else if p.name == "system_server" && aidl_backend_enabled(p.value.clone()) {
+                    enabled_scopes.push("system-server".clone())
+                }
+            }
+            if enabled_scopes.len() == 0u64 {
+                enabled_scopes.push("public".clone())
+                enabled_scopes.push("system".clone())
+                enabled_scopes.push("test".clone())
+            }
             let scope_defs: Vec<(str, str)> = [("public".clone(), "".clone()), ("system".clone(), ".system".clone()), ("test".clone(), ".test".clone()), ("module-lib".clone(), ".module_lib".clone()), ("system-server".clone(), ".system_server".clone())]
             for (scope_name, suffix) in scope_defs.clone() {
+                let is_en: bool = enabled_scopes.contains(scope_name.clone())
                 for exportable in [false, true] {
                     let mid: str = if exportable { ".stubs.exportable" } else { ".stubs" }
                     let comp_base5: str = "$parent_base$mid$suffix"
@@ -4992,6 +5006,9 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     taken.insert(tkey5, true)
                     known.insert(comp_base5.clone(), true)
                     let comp_module5: Module = sdk_companion_module(instances[idx].module, comp_base5.clone(), scope_name.clone(), exportable)
+                    if !is_en {
+                        comp_module5.set_prop("_info_skip".clone(), .Bool(true))
+                    }
                     out.push(Instance {
                         module: comp_module5,
                         variant: instances[idx].variant.clone(),
@@ -5011,6 +5028,9 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                             taken.insert(tkey_ft, true)
                             known.insert(ft_base.clone(), true)
                             let ft_module: Module = sdk_companion_module(instances[idx].module, ft_base.clone(), scope_name.clone(), false)
+                            if !is_en {
+                                ft_module.set_prop("_info_skip".clone(), .Bool(true))
+                            }
                             out.push(Instance {
                                 module: ft_module,
                                 variant: instances[idx].variant.clone(),
@@ -5025,6 +5045,9 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                         taken.insert(tkey_fs, true)
                         known.insert(fs_base.clone(), true)
                         let fs_module: Module = sdk_companion_module(instances[idx].module, fs_base.clone(), scope_name.clone(), exportable)
+                        if !is_en {
+                            fs_module.set_prop("_info_skip".clone(), .Bool(true))
+                        }
                         out.push(Instance {
                             module: fs_module,
                             variant: instances[idx].variant.clone(),
@@ -5047,6 +5070,14 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 taken.insert(tkey6, true)
                 known.insert(comp_base6.clone(), true)
                 let comp_module6: Module = sdk_companion_module(instances[idx].module, comp_base6.clone(), scope_name2.clone(), false)
+                // Only surface `sdk_<scope>_current_<base>` for scopes this
+                // java_sdk_library actually enables; the rest are not Soong
+                // modules for this library. (Jar-backed names are also
+                // emitted by the prebuilt_apis glob; enabled-scope ones that
+                // lack a jar are genuinely absent from Soong too.)
+                if !enabled_scopes.contains(scope_name2.clone()) {
+                    comp_module6.set_prop("_info_skip".clone(), .Bool(true))
+                }
                 out.push(Instance {
                     module: comp_module6,
                     variant: instances[idx].variant.clone(),
@@ -5755,15 +5786,31 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     }
 
     // Collect java_sdk_library per-scope `.stubs.source<suffix>` and
-    // `.stubs.source<suffix>.api.contribution` AFTER defaults, selects,
-    // and conditionals are merged so inherited scopes (system, test,
-    // module_lib, system_server) are visible.
+    // `.stubs.source<suffix>.api.contribution`, plus Soong's retained
+    // `prebuilt_<name>` names (android/prebuilt.go PrebuiltRenameMutator)
+    // when a prebuilt/import module shares its name with a source module.
+    // Runs AFTER defaults, selects, and conditionals are merged.
     {
+        let source_names: Map<str, bool> = Map.with_capacity(instances.len())
+        let si0: u64 = 0u64
+        while si0 < instances.len() {
+            let sk0: str = instances[si0].module.kind.clone()
+            let is_pb0: bool = sk0.contains("prebuilt") || sk0.ends_with("_import") || sk0.ends_with("_import_host")
+            if !is_pb0 {
+                source_names.insert(instances[si0].base.clone(), true)
+            }
+            si0 += 1u64
+        }
         let ii: u64 = 0u64
         while ii < instances.len() {
             let im: Module = instances[ii].module
-            if im.kind == "java_sdk_library" && !im.has_prop("_stub_scope") {
-                let bname: str = instances[ii].base.clone()
+            let bname: str = instances[ii].base.clone()
+            let ik: str = im.kind.clone()
+            let is_pb: bool = !im.has_prop("_stub_scope") && ik != "vndk_prebuilt_shared" && (ik.contains("prebuilt") || ik.ends_with("_import") || ik.ends_with("_import_host"))
+            if is_pb && !bname.starts_with("prebuilt_") && source_names.contains(bname.clone()) {
+                info_only.push("prebuilt_${bname}")
+            }
+            if (ik == "java_sdk_library" || ik == "java_sdk_library_import") && !im.has_prop("_stub_scope") {
                 let sdk_suffixes: Vec<str> = []
                 for p in im.props.view_of() {
                     if p.name == "public" && aidl_backend_enabled(p.value.clone()) {
@@ -5780,10 +5827,25 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 }
                 if sdk_suffixes.len() == 0u64 {
                     sdk_suffixes.push("".clone())
+                    sdk_suffixes.push(".system".clone())
+                    sdk_suffixes.push(".test".clone())
                 }
-                for sfx in sdk_suffixes.view_of() {
-                    info_only.push("${bname}.stubs.source${sfx}")
-                    info_only.push("${bname}.stubs.source${sfx}.api.contribution")
+                if ik == "java_sdk_library" {
+                    for sfx in sdk_suffixes.view_of() {
+                        info_only.push("${bname}.stubs.source${sfx}")
+                        info_only.push("${bname}.stubs.source${sfx}.api.contribution")
+                    }
+                }
+                if ik == "java_sdk_library_import" && !bname.starts_with("prebuilt_") && source_names.contains(bname.clone()) {
+                    for sfx in sdk_suffixes.view_of() {
+                        info_only.push("prebuilt_${bname}.stubs${sfx}")
+                        // module_sdk imports carry a bare `prebuilt_<name>.
+                        // stubs.source` too (prebuilts/sdk imports only have
+                        // the `.api.contribution` form); emit both and let the
+                        // prebuilt_apis/droidstubs dedupe handle overlap.
+                        info_only.push("prebuilt_${bname}.stubs.source${sfx}")
+                        info_only.push("prebuilt_${bname}.stubs.source${sfx}.api.contribution")
+                    }
                 }
             }
             ii += 1u64

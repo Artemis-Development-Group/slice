@@ -23,6 +23,34 @@ was designed so each item slots in without restructuring.
   `stubs.source` (278), `prebuilt_*` (252), `prebuilt_*.stubs*` (176),
   `other` (47), `wear-sdk*.api.*` (12), `compat_test` (8),
   `*-tradefed-gen` (8).
+- **Companion-synthesis parity campaign (artemisOS `sdk_phone64_x86_64`,
+  `SLICE_VERSION_NUM` 29, 2026-12-26)**: benchmarked against the 73,888
+  unique `module_name=` tags in the on-disk
+  `out/soong/build.sdk_phone64_x86_64.{0..9}.ninja` shards. Precision
+  **93.87% → 99.13%** (4,812 → 648 extra) at **99.79% recall** (157
+  missing), 0 duplicates, 74,379 `module-info.json` entries, cold gen
+  1m56s / 8.87 GiB peak RSS / 3.2 GiB `build.ninja` / 1,515,496 edges.
+  Soong-faithful fixes in `synthesize_companions` (`graph.blood`):
+  - `aconfig_declarations` no longer mints `-aconfig-{java,cc,rust}`
+    Soong modules (real ones are declared in-tree); instances kept for
+    dep resolution but `_info_skip` (~927 extras removed).
+  - AIDL: unversioned `-<backend>[-source]` companions only for
+    `unstable:true` interfaces; bare `-V<n>` `_info_skip`; versioned
+    `-V<n>-<backend>[-source]` + `cpp-analyzer` unchanged.
+  - HIDL: dropped unversioned `-cpp`/`-java`, `-Vx.y-cpp`,
+    `_genc++_sources`, and the wrong unversioned `pkg@x.y-java-constants`
+    (real name is `pkg-Vx.y-java-constants`); java companions
+    (`-Vx.y-java[-shallow|_gen_java]`) gated on `gen_java` (default
+    true); `-hidl-lint` / `-inheritance-hierarchy` / `_hal` / `_genc++`
+    / `_genc++_headers` / `-java-constants*` kept.
+  - `sdk_<scope>_current_<base>` limited to the library's enabled
+    scopes (jar-backed names also come from the `prebuilt_apis` glob).
+  Residual 648 extras / 157 missing are NOT companion bugs: stale
+  Dec-21 tree modules absent from the Dec-20 shards (Apollo/Browser/
+  Email/… + `__auto_generated_rro_*`), kati/toybox names with no Soong
+  shard tag, and product/variant-conditional `java_sdk_library` `.xml`
+  (sdkLibraryXml) / `sdk_<scope>_current_*` snapshots. Last mile needs
+  a refreshed Soong reference (regenerate, or remount `/dev/sda1`).
 
 - ✅ Blueprint (`.bp`) parser: modules, nested structs, lists, ints,
   bools, top-level variables with `+=`, `//` and `/* */` comments,

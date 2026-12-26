@@ -1406,7 +1406,7 @@ test "aidl cpp companion instance emits only the cpp backend, no java srcjar" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/pkg/com/example")?
         std.sys.write_text("/pkg/com/example/IFoo.aidl", "")?
-        let text_bp: str = "aidl_interface {\n    name: \"foo\",\n    srcs: [\"com/example/IFoo.aidl\"],\n    enabled_backends: [\"java\", \"cpp\"],\n}\n"
+        let text_bp: str = "aidl_interface {\n    name: \"foo\",\n    srcs: [\"com/example/IFoo.aidl\"],\n    unstable: true,\n    enabled_backends: [\"java\", \"cpp\"],\n}\n"
         let text: str = et_emit_graph_text(text_bp, "/build-aidl-companion.ninja")?
         // The -cpp companion generates C++ for the interface...
         assert text.contains("foo-cpp")

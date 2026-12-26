@@ -38,6 +38,23 @@ registry staging, combined wrapper subninjas the Kati manifest).
   1,097: `api.contribution` (316), `stubs.source` (278), `prebuilt_*`
   (252), `prebuilt_*.stubs*` (176), `other` (47), `wear-sdk*.api.*`
   (12), `compat_test` (8), `*-tradefed-gen` (8).
+- Module parity vs Soong (artemisOS `sdk_phone64_x86_64`, **actual
+  measured** against the 73,888 `module_name=` tags in
+  `out/soong/build.sdk_phone64_x86_64.{0..9}.ninja`): companion-
+  synthesis campaign (`SLICE_VERSION_NUM` 29) lifts **precision 93.87%
+  → 99.13%** (648 extra) at **99.79% recall** (157 missing), 0 dupes,
+  74,379 `module-info.json` entries, cold gen 1m56s / 8.87 GiB. Fixed
+  (Soong-faithful): aconfig `-aconfig-{java,cc,rust}` companions are no
+  longer Soong modules (`_info_skip`, ~927 gone); AIDL unversioned
+  `-<backend>[-source]` only for `unstable:true`, bare `-V<n>`
+  `_info_skip`; HIDL drops unversioned `-cpp`/`-java`, `-Vx.y-cpp`,
+  `_genc++_sources`, unversioned `-java-constants`, and gates java
+  companions on `gen_java`; `sdk_<scope>_current_*` limited to enabled
+  scopes. Residual extras are stale-reference Dec-21 tree modules
+  (Apollo/Browser/… + RROs), kati/toybox names with no Soong tag, and
+  product-conditional `java_sdk_library` `.xml` / `sdk_*` snapshots.
+  Benchmark reference is the stale Dec-20 shards; regenerate Soong
+  output (or remount `/dev/sda1` for GSI) before chasing the last mile.
 - Compile-at-scale in progress (blockers 82–186): manifest parses
   under ninja; host `liblog.so` builds; device `libc.so` links
   through the bionic bootstrap (whole_static_libs object merging,

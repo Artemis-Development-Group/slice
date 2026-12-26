@@ -29,6 +29,20 @@ Module-name parity vs Soong on the GSI tree is **98.53% actual recall**
 remaining — see [`docs/ROADMAP.md`](docs/ROADMAP.md) for the exact
 residual buckets).
 
+On the on-disk `sdk_phone64_x86_64` (artemisOS) tree — benchmarked
+against the 73,888 unique `module_name=` tags in
+`out/soong/build.sdk_phone64_x86_64.{0..9}.ninja` — the companion-
+synthesis campaign (aconfig / AIDL / HIDL / `sdk_<scope>_current_*`
+faithfulness, `SLICE_VERSION_NUM` 29) lifts precision from 93.87% to
+**99.13%** (648 extra) while holding **99.79% recall** (157 missing),
+0 duplicates, 74,379 `module-info.json` entries, cold gen **1m56s** at
+8.87 GiB peak RSS. The residual extra/missing buckets are dominated by
+(a) genuinely-new Dec-21 tree modules absent from the stale Dec-20
+shards (Apollo/Browser/Email/… + their RROs), (b) kati/toybox modules
+that have no Soong shard tag, and (c) product/variant-conditional
+`java_sdk_library` `.xml` / `sdk_<scope>_current_*` snapshots — see
+[`docs/ROADMAP.md`](docs/ROADMAP.md).
+
 Stage split on the `artemis_gsi_a64` cold gen (`slice-full-1mAEX2`):
 discovery 3.4s, load 0.6s, graph ready 58.7s, emit `build.ninja`
 (3.3 GiB) 53.5s, `Android-<product>.mk` + `module-info.json` (82,988

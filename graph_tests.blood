@@ -1976,19 +1976,24 @@ test "aconfig_declarations synthesizes -aconfig-java -aconfig-cc and -aconfig-ru
     assert gt_find(g.clone(), "myflags-aconfig-rust") > 0u64
 }
 
-test "hidl_interface synthesizes -java companion" {
+test "hidl_interface synthesizes versioned -java companions" {
     let text: str = "hidl_interface {\n    name: \"android.hardware.foo@1.0\",\n    srcs: [\"IFoo.hal\"],\n    languages: [\"cpp\"],\n}\n"
     let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
     let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
     assert gt_find(g.clone(), "android.hardware.foo@1.0") > 0u64
-    assert gt_find(g.clone(), "android.hardware.foo@1.0-java") > 0u64
+    // Soong names HIDL java companions from fqName.sanitizedString():
+    // pkg-V<maj>.<min>-java[-shallow|_gen_java], never an unversioned
+    // `pkg@x.y-java`.
+    assert gt_find(g.clone(), "android.hardware.foo-V1.0-java") > 0u64
+    assert gt_find(g.clone(), "android.hardware.foo-V1.0-java-shallow") > 0u64
+    assert gt_find(g.clone(), "android.hardware.foo-V1.0-java_gen_java") > 0u64
 }
 
-test "dep on hidl -java companion resolves" {
-    let text: str = "hidl_interface {\n    name: \"android.hardware.foo@1.0\",\n    srcs: [\"IFoo.hal\"],\n    languages: [\"cpp\"],\n}\njava_library {\n    name: \"hidljavaconsumer\",\n    srcs: [\"Foo.java\"],\n    libs: [\":android.hardware.foo@1.0-java\"],\n}\n"
+test "dep on hidl versioned -java companion resolves" {
+    let text: str = "hidl_interface {\n    name: \"android.hardware.foo@1.0\",\n    srcs: [\"IFoo.hal\"],\n    languages: [\"cpp\"],\n}\njava_library {\n    name: \"hidljavaconsumer\",\n    srcs: [\"Foo.java\"],\n    libs: [\":android.hardware.foo-V1.0-java\"],\n}\n"
     let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
     let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
-    let icomp: u64 = gt_find(g.clone(), "android.hardware.foo@1.0-java")
+    let icomp: u64 = gt_find(g.clone(), "android.hardware.foo-V1.0-java")
     let icons: u64 = gt_find(g.clone(), "hidljavaconsumer") - 1u64
     assert icomp > 0u64
     assert g.deps[icons].contains(icomp - 1u64)
