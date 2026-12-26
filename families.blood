@@ -11949,6 +11949,11 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
         if rm.str_prop("_companion_backend", "") == "xml" || rm.bool_prop("_info_skip", false) {
             continue
         }
+        // VNDK prebuilt snapshots (*-ndk_platform) are never recorded in
+        // Soong module-info; skip them regardless of _info_skip.
+        if rep.base.contains("ndk_platform") {
+            continue
+        }
         if !first_entry {
             w.buf.push_str(",\n")
         }

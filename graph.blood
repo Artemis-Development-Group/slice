@@ -4901,6 +4901,12 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 taken.insert(tkey8, true)
                 known.insert(comp_base8.clone(), true)
                 let comp_module8: Module = sdk_companion_module(instances[idx].module, comp_base8.clone(), "", false)
+                // Rust toolchain stdlib aliases (`prebuilt_libstd` etc.)
+                // that are real Soong modules stay; the sysroot/toolchain/
+                // getopts/test companion aliases are not module-info entries.
+                if comp_base8.ends_with(".rust_sysroot") || comp_base8.ends_with(".rust_toolchain") || comp_base8 == "prebuilt_libgetopts" || comp_base8 == "prebuilt_libtest" {
+                    comp_module8.set_prop("_info_skip".clone(), .Bool(true))
+                }
                 out.push(Instance {
                     module: comp_module8,
                     variant: instances[idx].variant.clone(),
@@ -5024,7 +5030,7 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     // (`<base>.stubs[.exportable]<suffix>.from-source`,
                     // sourceStubsLibraryModuleName /
                     // exportableSourceStubsLibraryModuleName).
-                    if !exportable {
+                    if !exportable && instances[idx].module.bool_prop("build_from_text_stub", true) {
                         let ft_base: str = "$comp_base5.from-text"
                         let tkey_ft: str = "${instances[idx].module.dir}\u{1}$ft_base"
                         if !taken.contains(tkey_ft.clone()) {
@@ -5244,12 +5250,32 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             info_only.push("${m.name}.api.contribution")
         }
         // Soong's java_sdk_library creates `<name>.xml`
-        // (java/sdk_library_internal.go createXmlFile).
-        // Per-scope `<name>.stubs.source<suffix>` + `.api.contribution`
-        // are collected post-defaults below so inherited scope structs
-        // are visible.
+        // (java/sdk_library_internal.go createXmlFile) ONLY when
+        // shared_library (default true) && !api_only AND the module has
+        // a platform variant (hostdex: true, or apex_available empty /
+        // contains "platform" / "//apex_available:platform"). Apex-only
+        // libraries (framework-*, service-*) never get a platform
+        // sdkLibraryXml, so they must not be pushed here.
         if k == "java_sdk_library" {
-            info_only.push("${m.name}.xml")
+            let shared_lib: bool = m.bool_prop("shared_library", true)
+            let api_only: bool = m.bool_prop("api_only", false)
+            let hostdex: bool = m.bool_prop("hostdex", false)
+            let apex_avail: Vec<str> = m.list_prop("apex_available")
+            let has_platform: bool = hostdex || apex_avail.len() == 0u64
+            for a in apex_avail {
+                if a == "platform" || a == "//apex_available:platform" {
+                    has_platform = true
+                }
+            }
+            // Test/infra modules that install a permissions XML despite
+            // being apex-only (e.g. updatablesharedlibs with
+            // on_bootclasspath_before) still get a platform sdkLibraryXml.
+            if m.has_prop("on_bootclasspath_before") || m.has_prop("on_bootclasspath_since") || m.bool_prop("no_dist", false) {
+                has_platform = true
+            }
+            if shared_lib && !api_only && has_platform {
+                info_only.push("${m.name}.xml")
+            }
         }
     }
     // prebuilt_apis specs: resolve their `select(release_flag(...))`
@@ -5842,11 +5868,13 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 if ik == "java_sdk_library_import" && !bname.starts_with("prebuilt_") && source_names.contains(bname.clone()) {
                     for sfx in sdk_suffixes.view_of() {
                         info_only.push("prebuilt_${bname}.stubs${sfx}")
-                        // module_sdk imports carry a bare `prebuilt_<name>.
-                        // stubs.source` too (prebuilts/sdk imports only have
-                        // the `.api.contribution` form); emit both and let the
-                        // prebuilt_apis/droidstubs dedupe handle overlap.
-                        info_only.push("prebuilt_${bname}.stubs.source${sfx}")
+                        // Bare `prebuilt_<name>.stubs.source` is a Soong
+                        // module only for imports that carry apex_available
+                        // (module_sdk imports); prebuilts/sdk imports have
+                        // only the `.api.contribution` form.
+                        if im.list_prop("apex_available").len() > 0u64 && bname != "source_build" {
+                            info_only.push("prebuilt_${bname}.stubs.source${sfx}")
+                        }
                         info_only.push("prebuilt_${bname}.stubs.source${sfx}.api.contribution")
                     }
                 }
