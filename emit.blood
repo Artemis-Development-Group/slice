@@ -257,16 +257,31 @@ priv fn dedupe_paths(paths: Vec<str>) -> Vec<str> {
 /// converted it to a `str`, then copied it into the writer again.
 pub fn write_edge(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, vars: Vec<Prop>) needs { std.sys.Fs } fails { Fault } {
     let empty: Vec<str> = []
-    write_edge_common(mut w, outs, rule, ins, empty, vars)?
+    write_edge_common(mut w, outs, rule, ins, empty, vars, false)?
 }
 
 /// Like `write_edge`, plus implicit dependencies (`| deps`): inputs
 /// that must exist before the edge runs but are not part of `$in`.
 pub fn write_edge_imp(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, implicit: Vec<str>, vars: Vec<Prop>) needs { std.sys.Fs } fails { Fault } {
-    write_edge_common(mut w, outs, rule, ins, implicit, vars)?
+    write_edge_common(mut w, outs, rule, ins, implicit, vars, false)?
 }
 
-priv fn write_edge_common(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, implicit: Vec<str>, vars: Vec<Prop>) needs { std.sys.Fs } fails { Fault } {
+/// Like `write_edge_imp`, but variable values are emitted without
+/// `$` escaping (for Ninja variable references such as `$cf_123`).
+pub fn write_edge_imp_refs(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, implicit: Vec<str>, vars: Vec<Prop>) needs { std.sys.Fs } fails { Fault } {
+    write_edge_common(mut w, outs, rule, ins, implicit, vars, true)?
+}
+
+/// Emit a top-level Ninja variable binding (`name = val`).
+pub fn write_var(mut w: NinjaWriter, name: str, val: str, preescaped: bool) needs { std.sys.Fs } fails { Fault } {
+    w.buf.push_str(name)
+    w.buf.push_str(" = ")
+    push_var_value(mut w.buf, val, !preescaped)
+    w.buf.push_byte('\n')
+    nw_flush_if_full(mut w)?
+}
+
+priv fn write_edge_common(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, implicit: Vec<str>, vars: Vec<Prop>, raw_vars: bool) needs { std.sys.Fs } fails { Fault } {
     // Duplicate-output guard: skip the whole edge when any output was
     // already emitted (or repeated within this edge's output list via
     // the seen-set insert below for the first copy). Phony aliases go
@@ -317,7 +332,7 @@ priv fn write_edge_common(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Ve
         w.buf.push_str(v.name)
         w.buf.push_str(" = ")
         if v.value is .Str(s) {
-            push_var_value(mut w.buf, s, !var_value_is_preescaped(v.name))
+            push_var_value(mut w.buf, s, !raw_vars && !var_value_is_preescaped(v.name))
         }
         w.buf.push_byte('\n')
         nw_flush_if_full(mut w)?

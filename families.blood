@@ -5112,6 +5112,24 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     }
     let has_cpp: bool = false
     let own_rels: Map<str, bool> = Map.new<str, bool>()
+    let cv_pfx: str = if stanza_paths && !is_static_flavour {
+        "cv_${idx}d"
+    } else {
+        "cv_${idx}s"
+    }
+    let cv_emitted: bool = false
+    let cv_c_emitted: bool = false
+    let cv_cpp_emitted: bool = false
+    let cv_as_emitted: bool = false
+    // Hoist generated-header implicit deps behind a single phony
+    // target per module instance so large header sets aren't
+    // repeated on every .c/.cpp/.S compile edge.
+    let gen_imp: Vec<str> = []
+    if gen_headers.len() > 1u64 {
+        gen_imp.push("$gd/.gen_deps_${cv_pfx}")
+    } else if gen_headers.len() == 1u64 {
+        gen_imp.push(gen_headers[0].clone())
+    }
     for src in all_srcs {
         let is_cpp: bool = is_cpp_source(src)
         if !(src.ends_with(".c") || is_cpp || src.ends_with(".s") || src.ends_with(".S")) {
@@ -5127,6 +5145,16 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             continue
         }
         own_rels.insert(rel.clone(), true)
+        if !cv_emitted {
+            write_var(mut w, "${cv_pfx}_t", cc_target.clone(), false)?
+            write_var(mut w, "${cv_pfx}_sr", edge_sysroot.clone(), true)?
+            write_var(mut w, "${cv_pfx}_c", edge_cc.clone(), false)?
+            write_var(mut w, "${cv_pfx}_x", edge_cxx.clone(), false)?
+            if gen_headers.len() > 1u64 {
+                write_edge(mut w, ["$gd/.gen_deps_${cv_pfx}"], "phony", gen_headers.clone(), [])?
+            }
+            cv_emitted = true
+        }
         let obj_dir: str = if stanza_paths && !is_static_flavour {
             "$gd/obj-shared"
         } else {
@@ -5134,24 +5162,36 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         }
         let obj: str = "$obj_dir/${rel}.o"
         let is_asm: bool = src.ends_with(".s") || src.ends_with(".S")
-        let (rule, flags_text): (str, str) = if is_asm {
-            ("slice_cc_as", as_text.clone())
+        let (rule, flag_ref): (str, str) = if is_asm {
+            if !cv_as_emitted {
+                write_var(mut w, "${cv_pfx}_fa", as_text.clone(), false)?
+                cv_as_emitted = true
+            }
+            ("slice_cc_as", "\u{24}${cv_pfx}_fa")
         } else if is_cpp {
-            ("slice_cc_cpp", cflags_cpp_text.clone())
+            if !cv_cpp_emitted {
+                write_var(mut w, "${cv_pfx}_fp", cflags_cpp_text.clone(), false)?
+                cv_cpp_emitted = true
+            }
+            ("slice_cc_cpp", "\u{24}${cv_pfx}_fp")
         } else {
-            ("slice_cc_c", cflags_c_text.clone())
+            if !cv_c_emitted {
+                write_var(mut w, "${cv_pfx}_fc", cflags_c_text.clone(), false)?
+                cv_c_emitted = true
+            }
+            ("slice_cc_c", "\u{24}${cv_pfx}_fc")
         }
         let flag_var: str = if is_asm {
             "asflags"
         } else {
             "cflags"
         }
-        write_edge_imp(mut w, [obj.clone()], rule, [src.clone()], gen_headers.clone(), [
-            Prop { name: "cc_target", value: .Str(cc_target.clone()) },
-            Prop { name: "sysroot_flag", value: .Str(edge_sysroot.clone()) },
-            Prop { name: "cc", value: .Str(edge_cc.clone()) },
-            Prop { name: "cxx", value: .Str(edge_cxx.clone()) },
-            Prop { name: flag_var, value: .Str(flags_text) },
+        write_edge_imp_refs(mut w, [obj.clone()], rule, [src.clone()], gen_imp.clone(), [
+            Prop { name: "cc_target", value: .Str("\u{24}${cv_pfx}_t") },
+            Prop { name: "sysroot_flag", value: .Str("\u{24}${cv_pfx}_sr") },
+            Prop { name: "cc", value: .Str("\u{24}${cv_pfx}_c") },
+            Prop { name: "cxx", value: .Str("\u{24}${cv_pfx}_x") },
+            Prop { name: flag_var, value: .Str(flag_ref) },
         ])?
         objs.push(obj)
         stat.edges += 1u64
@@ -12077,7 +12117,7 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
     let dn: Vec<str> = []
     let dseen: Map<str, bool> = Map.new<str, bool>()
     for en in extra_names.view_of() {
-        if !dseen.contains(en.clone()) {
+        if !base_seen.contains(en.clone()) && !dseen.contains(en.clone()) {
             dseen.insert(en.clone(), true)
             dn.push(en.clone())
         }

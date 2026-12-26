@@ -5192,6 +5192,51 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         if k == "aidl_interface" || k == "hidl_interface" {
             info_only.push("${m.name}_interface")
         }
+        // Soong's ndk_library creates `<name>.ndk` (cc/ndk_library.go)
+        // and an artless_denylist `<name>_denylist` (cc/artless_denylist.go).
+        if k == "ndk_library" {
+            info_only.push("${m.name}.ndk")
+            info_only.push("${m.name}_denylist")
+        }
+        // Soong's xsd_config creates `<name>.docs` and
+        // `<name>.docs.api.contribution`.
+        if k == "xsd_config" {
+            info_only.push("${m.name}.docs")
+            info_only.push("${m.name}.docs.api.contribution")
+        }
+        // Soong's droidstubs creates `<name>.api.contribution`
+        // (java/droidstubs.go createApiContribution).
+        if k == "droidstubs" {
+            info_only.push("${m.name}.api.contribution")
+        }
+        // Soong's java_sdk_library creates `<name>.xml`
+        // (java/sdk_library_internal.go createXmlFile) and per-scope
+        // `<name>.stubs.source<suffix>` + `.api.contribution`
+        // (java/sdk_library.go stubsSourceModuleName).
+        if k == "java_sdk_library" {
+            info_only.push("${m.name}.xml")
+            let sdk_suffixes: Vec<str> = []
+            for p in m.props.view_of() {
+                if p.name == "public" && aidl_backend_enabled(p.value.clone()) {
+                    if !sdk_suffixes.contains("".clone()) { sdk_suffixes.push("".clone()) }
+                } else if p.name == "system" && aidl_backend_enabled(p.value.clone()) {
+                    if !sdk_suffixes.contains(".system".clone()) { sdk_suffixes.push(".system".clone()) }
+                } else if p.name == "test" && aidl_backend_enabled(p.value.clone()) {
+                    if !sdk_suffixes.contains(".test".clone()) { sdk_suffixes.push(".test".clone()) }
+                } else if p.name == "module_lib" && aidl_backend_enabled(p.value.clone()) {
+                    if !sdk_suffixes.contains(".module_lib".clone()) { sdk_suffixes.push(".module_lib".clone()) }
+                } else if p.name == "system_server" && aidl_backend_enabled(p.value.clone()) {
+                    if !sdk_suffixes.contains(".system_server".clone()) { sdk_suffixes.push(".system_server".clone()) }
+                }
+            }
+            if sdk_suffixes.len() == 0u64 {
+                sdk_suffixes.push("".clone())
+            }
+            for sfx in sdk_suffixes.view_of() {
+                info_only.push("${m.name}.stubs.source${sfx}")
+                info_only.push("${m.name}.stubs.source${sfx}.api.contribution")
+            }
+        }
     }
     // prebuilt_apis specs: resolve their `select(release_flag(...))`
     // props once here so the module-info pass can glob the api dirs.
