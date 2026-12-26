@@ -5173,6 +5173,12 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 info_only.push("${m.name}.vndk.$ver.$tarch")
             }
         }
+        // Soong tags aidl/hidl interfaces with a `<name>_interface`
+        // module-info entry (the interface's own tag, distinct from
+        // the base module name).
+        if k == "aidl_interface" || k == "hidl_interface" {
+            info_only.push("${m.name}_interface")
+        }
     }
 
     let registry: Map<str, ConfigType> = build_soong_registry(raw)
