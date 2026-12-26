@@ -17,10 +17,10 @@ Efficiency problems, including but not limited to:
 - Ninja output, same product: Soong 7.2GiB, Slice 3.3GiB
 - Parity: 99.79% of Soong's target names on sdk_phone64_x86_64
 
-What Soong gets right
+### What Soong gets right
 To be fair, Soong already dedupes order-only dependencies, shares global config variables, and writes big file contents to side files. It also handles the whole of AOSP, which is not easy.
 
-What Slice can't do (yet)
+### What Slice can't do (yet)
 Slice is experimental. It is still missing some target names and generates some extra ones. 
 
 ninja is fine though it did nothing wrong
