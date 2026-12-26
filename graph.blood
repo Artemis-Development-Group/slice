@@ -5210,32 +5210,12 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             info_only.push("${m.name}.api.contribution")
         }
         // Soong's java_sdk_library creates `<name>.xml`
-        // (java/sdk_library_internal.go createXmlFile) and per-scope
-        // `<name>.stubs.source<suffix>` + `.api.contribution`
-        // (java/sdk_library.go stubsSourceModuleName).
+        // (java/sdk_library_internal.go createXmlFile).
+        // Per-scope `<name>.stubs.source<suffix>` + `.api.contribution`
+        // are collected post-defaults below so inherited scope structs
+        // are visible.
         if k == "java_sdk_library" {
             info_only.push("${m.name}.xml")
-            let sdk_suffixes: Vec<str> = []
-            for p in m.props.view_of() {
-                if p.name == "public" && aidl_backend_enabled(p.value.clone()) {
-                    if !sdk_suffixes.contains("".clone()) { sdk_suffixes.push("".clone()) }
-                } else if p.name == "system" && aidl_backend_enabled(p.value.clone()) {
-                    if !sdk_suffixes.contains(".system".clone()) { sdk_suffixes.push(".system".clone()) }
-                } else if p.name == "test" && aidl_backend_enabled(p.value.clone()) {
-                    if !sdk_suffixes.contains(".test".clone()) { sdk_suffixes.push(".test".clone()) }
-                } else if p.name == "module_lib" && aidl_backend_enabled(p.value.clone()) {
-                    if !sdk_suffixes.contains(".module_lib".clone()) { sdk_suffixes.push(".module_lib".clone()) }
-                } else if p.name == "system_server" && aidl_backend_enabled(p.value.clone()) {
-                    if !sdk_suffixes.contains(".system_server".clone()) { sdk_suffixes.push(".system_server".clone()) }
-                }
-            }
-            if sdk_suffixes.len() == 0u64 {
-                sdk_suffixes.push("".clone())
-            }
-            for sfx in sdk_suffixes.view_of() {
-                info_only.push("${m.name}.stubs.source${sfx}")
-                info_only.push("${m.name}.stubs.source${sfx}.api.contribution")
-            }
         }
     }
     // prebuilt_apis specs: resolve their `select(release_flag(...))`
@@ -5771,6 +5751,42 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 warnings.push(msg2)
             }
             du += 1
+        }
+    }
+
+    // Collect java_sdk_library per-scope `.stubs.source<suffix>` and
+    // `.stubs.source<suffix>.api.contribution` AFTER defaults, selects,
+    // and conditionals are merged so inherited scopes (system, test,
+    // module_lib, system_server) are visible.
+    {
+        let ii: u64 = 0u64
+        while ii < instances.len() {
+            let im: Module = instances[ii].module
+            if im.kind == "java_sdk_library" && !im.has_prop("_stub_scope") {
+                let bname: str = instances[ii].base.clone()
+                let sdk_suffixes: Vec<str> = []
+                for p in im.props.view_of() {
+                    if p.name == "public" && aidl_backend_enabled(p.value.clone()) {
+                        if !sdk_suffixes.contains("".clone()) { sdk_suffixes.push("".clone()) }
+                    } else if p.name == "system" && aidl_backend_enabled(p.value.clone()) {
+                        if !sdk_suffixes.contains(".system".clone()) { sdk_suffixes.push(".system".clone()) }
+                    } else if p.name == "test" && aidl_backend_enabled(p.value.clone()) {
+                        if !sdk_suffixes.contains(".test".clone()) { sdk_suffixes.push(".test".clone()) }
+                    } else if p.name == "module_lib" && aidl_backend_enabled(p.value.clone()) {
+                        if !sdk_suffixes.contains(".module_lib".clone()) { sdk_suffixes.push(".module_lib".clone()) }
+                    } else if p.name == "system_server" && aidl_backend_enabled(p.value.clone()) {
+                        if !sdk_suffixes.contains(".system_server".clone()) { sdk_suffixes.push(".system_server".clone()) }
+                    }
+                }
+                if sdk_suffixes.len() == 0u64 {
+                    sdk_suffixes.push("".clone())
+                }
+                for sfx in sdk_suffixes.view_of() {
+                    info_only.push("${bname}.stubs.source${sfx}")
+                    info_only.push("${bname}.stubs.source${sfx}.api.contribution")
+                }
+            }
+            ii += 1u64
         }
     }
 

@@ -11940,6 +11940,11 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
         }
         let rep: Instance = g.instances[rep_idx]
         let rm: Module = rep.module
+        // Soong does not emit license / package metadata modules into
+        // module-info.json / Android-<product>.mk.
+        if rm.kind == "license" || rm.kind == "license_kind" || rm.kind == "package" {
+            continue
+        }
         if !first_entry {
             w.buf.push_str(",\n")
         }
@@ -12114,7 +12119,7 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
                     let b0: str = base_part(f0.clone())
                     let filename: str = strip_extension(b0.clone()).clone()
                     let module: str = if filename.ends_with("-incompatibilities") {
-                        filename[0..(filename.len() - 17u64)].clone()
+                        filename[0..(filename.len() - 18u64)].clone()
                     } else {
                         filename.clone()
                     }
