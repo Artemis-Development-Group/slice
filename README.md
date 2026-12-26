@@ -14,16 +14,27 @@ The goal is feature parity with Soong while being faster and fitting in
 Slice is at **v0.1** and is developed against Blood **0.0.23**
 (`blood check` clean, **283 `blood test` cases passing**). Strict
 (non-lenient) full-tree generation is **complete** on two trees
-(artemisOS and an `artemis_gsi_a64` build tree): 15,643
-`Android.bp` files, ~67k modules → ~147k instances incl. synthesized
-companions, ~1.58M Ninja edges, **~9 GiB peak RSS** — well inside
-the 16 GiB goal — plus a full Kati manifest for the mk-only modules
-and the Soong-compat outputs (`build-<product>.ninja`,
-`soong/build.ninja`, `combined<suffix>.ninja`, `Android-<product>.mk`,
-`make_vars`, `module-info.json`) that `m`, Kati, and atest expect.
-Module-name parity vs Soong on the GSI tree is 97.9% predicted
-recall / 88.8% precision after the module-info synthesis campaign
-(see `docs/ROADMAP.md` for the residual buckets).
+(artemisOS and an `artemis_gsi_a64` build tree): 15,703
+`Android.bp` / 68 `Android.mk` files, 72,631 modules → 149,834
+instances incl. synthesized companions, 1,585,200 Ninja edges in a
+**3.3 GiB `build.ninja`** (down from 27 GiB; ~half of Soong's
+6.11–7.2 GiB shards), generated **cold in 2m01s** at **8.52 GiB peak
+RSS** — well inside the 16 GiB goal — plus a full Kati manifest for
+the mk-only modules and the Soong-compat outputs
+(`build-<product>.ninja`, `soong/build.ninja`, `combined<suffix>.ninja`,
+`Android-<product>.mk`, `make_vars`, `module-info.json`) that `m`,
+Kati, and atest expect.
+Module-name parity vs Soong on the GSI tree is **98.53% actual recall**
+(73,664 / 74,761 names, **88.76% precision**, 0 duplicates, 1,097
+remaining — see [`docs/ROADMAP.md`](docs/ROADMAP.md) for the exact
+residual buckets).
+
+Stage split on the `artemis_gsi_a64` cold gen (`slice-full-1mAEX2`):
+discovery 3.4s, load 0.6s, graph ready 58.7s, emit `build.ninja`
+(3.3 GiB) 53.5s, `Android-<product>.mk` + `module-info.json` (82,988
+entries, 266 MiB) + wrappers 4.9s → **2m01.11s total** (down from
+9m58.96s / 27 GiB before hoisting cc flags + `gen_headers` phony
+grouping and fixing the O(N²) `module-info.json` scan).
 
 Implemented: the Blueprint parser (vars, `select()`, additive
 expressions), defaults/conditionals/`soong_config` resolution,

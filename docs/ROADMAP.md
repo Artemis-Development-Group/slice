@@ -6,7 +6,23 @@ Items marked ✅ are implemented and tested; everything else is
 planned work, not vapour — the module/property model in `value.blood`
 was designed so each item slots in without restructuring.
 
-## Implemented in v0.1 (status as of 2026-12-24, rounds 9–10 generation complete)
+## Implemented in v0.1 (status as of 2026-12-25, 2m01s cold gen & 98.53% actual recall)
+
+- **GSI full-tree benchmark (`artemis_gsi_a64`, `slice-full-1mAEX2`)**:
+  **2m01.11s** cold gen, **8.52 GiB peak RSS**, **3.3 GiB `build.ninja`**
+  (1,585,200 edges; down from 27 GiB / 9m58.96s via hoisted per-module
+  cc flags, `gen_headers` phony grouping, and O(N) `by_base` indexing in
+  `emit_module_info_inner`). Stage split: discovery 3.4s, load 0.6s,
+  graph 58.7s, emit `build.ninja` 53.5s, make-stubs + `module-info.json`
+  (82,988 entries, 266 MiB) + wrappers 4.9s.
+- **Actual module-name parity vs Soong (GSI)**: **73,664 / 74,761 =
+  98.53% recall, 88.76% precision** (0 duplicates; 1,097 remaining in
+  `/tmp/opencode/gap_actual.txt`), up from 79.5% recall / 86.6% precision.
+  Cleared to 0 remaining: `.ndk`, `_denylist`, `.docs`, `.xml`,
+  `droidstubs.api.contribution`. Remaining: `api.contribution` (316),
+  `stubs.source` (278), `prebuilt_*` (252), `prebuilt_*.stubs*` (176),
+  `other` (47), `wear-sdk*.api.*` (12), `compat_test` (8),
+  `*-tradefed-gen` (8).
 
 - ✅ Blueprint (`.bp`) parser: modules, nested structs, lists, ints,
   bools, top-level variables with `+=`, `//` and `/* */` comments,

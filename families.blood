@@ -11860,21 +11860,31 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
     // omitted when empty.
     w.buf.push_str("[")
     let bases: Vec<str> = []
-    let base_seen: Map<str, bool> = Map.new<str, bool>()
+    let by_base: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
     for idx in 0..g.instances.len() {
         if !g.keep[idx] {
             continue
         }
         let bname: str = g.instances[idx].base.clone()
-        if !base_seen.contains(bname.clone()) {
-            base_seen.insert(bname.clone(), true)
-            bases.push(bname)
+        match by_base.lookup(bname.clone()) {
+            .Some(list) => {
+                list.push(idx)
+                by_base.insert(bname, list)
+            },
+            .None => {
+                by_base.insert(bname.clone(), [idx])
+                bases.push(bname)
+            },
         }
     }
     bases.sort()
     let count: u64 = 0u64
     let first_entry: bool = true
     for base in bases.view_of() {
+        let base_idxs: Vec<u64> = match by_base.lookup(base.clone()) {
+            .Some(list) => list,
+            .None => continue,
+        }
         // Aggregate every kept variant instance of this name.
         let rep_idx: u64 = 0u64
         let have_rep: bool = false
@@ -11884,10 +11894,7 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
         let host_deps: Vec<str> = []
         let target_deps: Vec<str> = []
         let all_deps: Vec<str> = []
-        for idx2 in 0..g.instances.len() {
-            if !g.keep[idx2] || g.instances[idx2].base != base.clone() {
-                continue
-            }
+        for idx2 in base_idxs {
             if !have_rep {
                 rep_idx = idx2
                 have_rep = true
@@ -12001,8 +12008,10 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
     // Soong reports them in module-info/shard tags without separate
     // Slice instances.
     let extra_names: Vec<str> = []
+    let extra_seen: Map<str, bool> = Map.new<str, bool>()
     for en in g.info_only.view_of() {
-        if !base_seen.contains(en.clone()) && !extra_names.contains(en.clone()) {
+        if !by_base.contains(en.clone()) && !extra_seen.contains(en.clone()) {
+            extra_seen.insert(en.clone(), true)
             extra_names.push(en.clone())
         }
     }
@@ -12117,7 +12126,7 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
     let dn: Vec<str> = []
     let dseen: Map<str, bool> = Map.new<str, bool>()
     for en in extra_names.view_of() {
-        if !base_seen.contains(en.clone()) && !dseen.contains(en.clone()) {
+        if !by_base.contains(en.clone()) && !dseen.contains(en.clone()) {
             dseen.insert(en.clone(), true)
             dn.push(en.clone())
         }

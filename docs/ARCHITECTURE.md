@@ -56,6 +56,14 @@ Soong's Go process holds a reflected struct tree per module, builds a
 
 - stores one flat `Vec<Module>` of owned values (no GC, no reflection);
 - streams Ninja output in 1 MiB chunks, never holding the whole file;
+- hoists per-module cc flags (`cv_<idx>{s|d}_*`) and groups repeated
+  generated-header implicit deps behind a single per-module `phony`
+  target (`$gd/.gen_deps_${cv_pfx}`), keeping the full-tree
+  `artemis_gsi_a64` `build.ninja` at **3.3 GiB** (down from 27 GiB;
+  ~half of Soong's 6.11–7.2 GiB shards);
+- indexes `emit_module_info_inner` by base name (`by_base: Map<str, Vec<u64>>`)
+  so bridge + `module-info.json` (82,988 entries, 266 MiB) + wrappers
+  finish in **4.9s** (total cold gen **2m01.11s**, **8.52 GiB peak RSS**);
 - only *emits* the dependency closure of the requested targets
   (parsing is still whole-tree — names must resolve — but emission,
   the expensive half, is scoped);

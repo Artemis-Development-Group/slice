@@ -18,18 +18,26 @@ here). Kati delegation is fully working (bridges staged under
 registry staging, combined wrapper subninjas the Kati manifest).
 
 - `blood check` passes; **283 tests pass** (native).
-- Strict full-tree (artemisOS, 15,691 `Android.bp`, 64 `Android.mk`,
-  71,383 modules → 147,116 instances, 1,535,468 edges + 413 MiB Kati
-  manifest): 6m12s wall under load, **8.95 GiB peak RSS**; GSI tree
-  7m39s / 9.04 GiB / 1,578,685 edges. No-op rerun 10.2s. Stage split
-  (idle run): discovery ~8s, load ~1s, graph ~49s, emit ~84s,
-  Kati+writeback the rest. Do not trust timings taken while a
-  real Soong/siso build is running — the machine swaps/freezes.
-- Module parity vs Soong (GSI): 59,473/74,806 modules = **79.5%
-  recall, 86.6% precision** (differ at
-  `/tmp/opencode/diffharness2/diff3.py`, outputs `out-gsi/`).
-  Biggest gaps: api-txt synthesis (5,470), vndk-versioned naming
-  (3,718), `*_defaults` info entries (2,068), hidl companion naming.
+- Full-tree GSI cold gen (`slice-full-1mAEX2`, `--force --lenient
+  --product artemis_gsi_a64 -j 32`, 15,703 `Android.bp`, 68 `Android.mk`,
+  72,631 modules → 149,834 instances, 1,585,200 edges): **2m01.11s wall**,
+  **8.52 GiB peak RSS**, **3.3 GiB `build.ninja`** (down from 27 GiB /
+  9m59s before cc flag hoisting, `gen_headers` phony grouping, and O(N²)
+  `by_base` indexing in `emit_module_info_inner`). Stage split:
+  discovery 3.4s, load 0.6s, graph 58.7s, emit `build.ninja` 53.5s,
+  make-stubs + `module-info.json` (82,988 entries, 266 MiB) + wrappers
+  4.9s. Prior strict full-tree runs: artemisOS 6m12s / 8.95 GiB /
+  1,535,468 edges + 413 MiB Kati manifest; GSI 7m39s / 9.04 GiB /
+  1,578,685 edges. No-op rerun 10.2s. Do not trust timings taken while
+  a real Soong/siso build is running — the machine swaps/freezes.
+- Module parity vs Soong (GSI, **actual measured**): **73,664 / 74,761 =
+  98.53% recall, 88.76% precision** (82,988 unique entries, 0 dupes;
+  1,097 missing in `/tmp/opencode/gap_actual.txt`), up from 79.5% recall
+  / 86.6% precision. `.ndk`, `_denylist`, `.docs`, `.xml`, and
+  `droidstubs.api.contribution` are all at **0 remaining**. Remaining
+  1,097: `api.contribution` (316), `stubs.source` (278), `prebuilt_*`
+  (252), `prebuilt_*.stubs*` (176), `other` (47), `wear-sdk*.api.*`
+  (12), `compat_test` (8), `*-tradefed-gen` (8).
 - Compile-at-scale in progress (blockers 82–186): manifest parses
   under ninja; host `liblog.so` builds; device `libc.so` links
   through the bionic bootstrap (whole_static_libs object merging,
@@ -129,7 +137,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 | `mk.blood` | `Android.mk` evaluator (`define`/`eval`/`foreach`, restricted `$(shell)` emulator, `inherit-product`, `$(origin)`, `$(file)`) |
 | `emit.blood` | streaming Ninja writer, rules (incl. `slice_hidl`/`slice_cc_as`/`slice_strip`), DP glob matcher, escaping |
 | `families.blood` | per-family emitters (cc incl. stanzas/STL, java/android aapt2→javac→d8→signapk, apex, aidl/hidl, aconfig, rust, python, sh, prebuilt, genrule) + bridge outputs (`EmitCache` threaded through) |
-| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 23), parse cache |
+| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 24), parse cache |
 | `fsx.blood` | fault-converting fs wrappers |
 | `main.blood` logging | `-v` stage banners, `--log FILE` (buffered `Logger`; live tail is stderr/time.log) |
 | `docs/ARCHITECTURE.md` | design + incremental guarantees |
