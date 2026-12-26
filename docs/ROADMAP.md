@@ -89,8 +89,13 @@ was designed so each item slots in without restructuring.
   partial gap, platform `libc++abi.a`); `libm.so`, the full targeted
   `liblog` and `libbase` closures build with `ninja` rc=0 across all
   variants. `apexd` is the current frontier (AIDL/cc-aidl, sysprop,
-  discovery/symlink parity, static closure, target.linux/* squashing);
-  next blocker is `rust_protobuf` emission (`libapex_manifest_rs`).
+  discovery/symlink parity, static closure, target.linux/* squashing,
+  `rust_protobuf` codegen). `rust_protobuf` now emits real edges
+  (protoc + protoc-gen-rs -> `mod_<source_stem>.rs` -> rlib; tools
+  staged from `<top>/out/host`) and rust library output filenames
+  follow Soong's exact stem rule; next blocker is cc-side proto
+  codegen (`protoc --cpp_out` + `export_proto_headers` propagation
+  for `stats-log-api-gen`/`libstats_proto_host`).
 
 ## Parity work remaining
 
@@ -250,17 +255,21 @@ no clean idle-machine benchmark of current code exists yet):
 | Lenient full-tree (earlier code) | 232s | 8.9 GiB | 1,152,401 |
 
 Module parity vs Soong (GSI tree, `module-info.json` names vs
-Soong shard `module_name=` tags): Slice 68,666 modules, Soong
-74,806, intersection 59,473 → **79.5% recall, 86.6% precision**.
-Only-Soong buckets: api-txt artifacts (5,470), vndk-versioned
-libs (3,718), `*_defaults` info entries (2,068), hidl-interface
-naming (645), stubs (558). Only-Slice: license modules (2,558),
-hidl/java companion naming (2,021) — much of both sides is
-synthesized-name scheme differences, so logical coverage is
-higher than the raw recall. Differ:
+Soong shard `module_name=` tags): baseline Slice 68,666 modules,
+Soong 74,761 → 79.5% recall / 86.6% precision. The module-info
+synthesis campaign (defaults modules +3,030, vndk variant names
++3,718, `<name>_interface` +637, `prebuilt_apis` `.api.*`/`sdk_*`
+names) lifts predicted recall to **97.92%** (73,203/74,761),
+precision 88.78%; residual gap 1,558 names (api-residual 581,
+`prebuilt_` renames 542, stubs-source 225, docs 77, ndk/denylist/
+xml/compat/tradefed/product ~100, other 40 — listed in
+`/tmp/opencode/gap2.txt`). The residual buckets are faithful-
+emitter work (droidstubs/sdk_library/prebuilt-rename logic), not
+info-only guessing: data-driven suffix rules measured ~580–1,365
+false positives each. Differ:
 `/tmp/opencode/diffharness2/diff3.py` (outputs in `out-gsi/`).
 
-Compile-at-scale (in progress, blockers 82–186 cleared): manifest
+Compile-at-scale (in progress, blockers 82–187 cleared): manifest
 parses under ninja; host `liblog.so` builds with tree clang;
 device `libc.so` links through the bionic bootstrap (whole-archive
 object merging, `target.bionic` conditionals, in-graph `libdl.so`,
@@ -269,11 +278,13 @@ rust rlib closure + named `rust_alloc_shim` partial gap +
 build with `ninja` rc=0. `apexd` closure is next: sysprop C++ backend,
 cc_library aidl sources, symlink-pruned discovery, AIDL cpp companion
 variants, static-closure root fix, `target.linux_*` for Android and
-`native_bridge` squashing are in; next blocker is `rust_protobuf`
-(`libapex_manifest_rs`) emission. Remaining against this tree:
+`native_bridge` squashing are in; `rust_protobuf` codegen (protoc +
+protoc-gen-rs -> mod stem -> rlib, Soong-exact output naming) landed;
+next blocker is cc-side proto codegen (`protoc --cpp_out` +
+`export_proto_headers`). Remaining against this tree:
 
-- Finish compile-at-scale: `apexd` closure (`rust_protobuf` etc), then
-  larger targets (apexd, java/framework subset), fixing emitter
+- Finish compile-at-scale: `apexd` closure (cc proto codegen etc),
+  then larger targets (apexd, java/framework subset), fixing emitter
   gaps as they surface (genrule tools, rust links, python/sh,
   header propagation).
 - Close the parity buckets above (api-txt synthesis, vndk

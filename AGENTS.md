@@ -7,7 +7,7 @@ v0.0.23; also builds on 0.0.22). It parses `Android.bp` (+ a native
 Ninja manifest. Goals: 100% Soong parity, faster than Soong,
 <16 GiB RAM.
 
-## Status (2026-12-24, strict generation DONE; compile-at-scale in progress)
+## Status (2026-12-25, strict generation DONE; compile-at-scale in progress)
 
 Strict full-tree generation is complete on two trees (artemisOS
 no-product, and the `artemis_gsi_a64` build tree at
@@ -40,17 +40,28 @@ registry staging, combined wrapper subninjas the Kati manifest).
   build with `ninja` rc=0 across all variants; `apexd` is the next
   frontier (sysprop_library C++ backend, cc_library aidl sources,
   symlink-discovery parity, AIDL companion variants, static closure,
-  `target.linux_*` for Android, `native_bridge` squashing).
-  Current `apexd` blocker: `rust_protobuf` (`libapex_manifest_rs`)
-  emits only license metadata, no rlib build edge. Mini fixtures +
+  `target.linux_*` for Android, `native_bridge` squashing,
+  `rust_protobuf` codegen).
+  `rust_protobuf` now emits real edges (protoc + protoc-gen-rs ->
+  `mod_<source_stem>.rs` -> rlib; grpc + header_libs/proto_flags
+  supported; tools staged from `<top>/out/host`, same contract as
+  sysprop_cpp), and rust library output filenames follow Soong's
+  exact stem rule (`libapex_manifest_rs.rlib`, not `lib<crate_name>`).
+  Current `apexd` blocker: cc-side proto codegen — host
+  `stats-log-api-gen` (a `tools:` dep of an apexd genrule) needs
+  `protoc --cpp_out` for `libstats_proto_host`'s `.proto` srcs with
+  `export_proto_headers`; Slice has no cc proto support yet (only
+  java `--java_out` and the new rust `--rs_out`). Mini fixtures +
   leaf targets (`mkbootfs`, `fastboot`, `zlib_bench`, `mkbootimg`,
   arm64 `libz.so`) compile. Full-image compilation is NOT yet done.
 - Handoff (2026-12-24): compile smoke loop is `slice --force
   --product artemis_gsi_a64 --top <GSI tree> liblog` (targeted,
   ~1–2 min) then `ninja -f out/combined-artemis_gsi_a64.ninja
   liblog` from the tree root (tools resolve from tree prebuilts;
-  no PATH setup needed). Frontier: `apexd` closure (next:
-  `rust_protobuf` emission, then generated/proto/rust deps), then
+  no PATH setup needed). Frontier: `apexd` closure (`rust_protobuf`
+  landed; next: cc-side proto codegen — `protoc --cpp_out` +
+  `export_proto_headers` propagation for `stats-log-api-gen` /
+  `libstats_proto_host` — then generated/proto/rust deps), then
   java subset. Swarm/subagents are allowed; if used, user requires
   Hy4.1 flash Free on High model only.
 - Git: `origin` = Artemis-Development-Group/slice, commits authored
@@ -93,7 +104,9 @@ Manifest diffs vs Soong on the same tree use the streaming differ in
 `/tmp/opencode/diffharness2/diff3.py` (outputs in `out-gsi/`).
 Canonical manifest is `<out>/slice/build.ninja` (1.58M edges on
 artemisOS); Soong's combined shards carry ~2.07M outputs — module
-parity is the meaningful metric today (79.5% recall, see Status).
+parity is the meaningful metric today (97.9% predicted recall after
+the module-info synthesis campaign, see Status; residual 1,558 names
+listed in `/tmp/opencode/gap2.txt`).
 
 Notes: `--lenient` downgrades unknown-module/duplicate errors to
 warnings (needed on partial trees). `--force` regenerates even when
@@ -165,9 +178,11 @@ fix the top blocker, repeat:
    (rc=0 on artemisOS + GSI tree, incl. Kati stage). Regression-check
    with a strict probe after generator changes.
 2. Compile at scale with the real sysroot/tools — in progress
-   (blockers 82–186 cleared; bionic bootstrap linking is the
-   current frontier: `libc.so` links, `libm.so` is next). Keep
-   fix-one-blocker-at-a-time: targeted
+   (blockers 82–187 cleared; bionic bootstrap links, `rust_protobuf`
+   codegen + Soong-exact rust output naming landed; the `apexd`
+   closure is the current frontier — next blocker: cc-side proto
+   codegen, `protoc --cpp_out` + `export_proto_headers` propagation).
+   Keep fix-one-blocker-at-a-time: targeted
    gen + `ninja <target>` on the GSI tree, then larger closures.
 3. Edge-parity gaps vs Soong: api-txt synthesis, vndk naming,
    hidl companion naming, java (largest), copy_prebuilt, aidl,

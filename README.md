@@ -21,8 +21,9 @@ the 16 GiB goal — plus a full Kati manifest for the mk-only modules
 and the Soong-compat outputs (`build-<product>.ninja`,
 `soong/build.ninja`, `combined<suffix>.ninja`, `Android-<product>.mk`,
 `make_vars`, `module-info.json`) that `m`, Kati, and atest expect.
-Module-name parity vs Soong on the GSI tree is 79.5% recall /
-86.6% precision (see `docs/ROADMAP.md`).
+Module-name parity vs Soong on the GSI tree is 97.9% predicted
+recall / 88.8% precision after the module-info synthesis campaign
+(see `docs/ROADMAP.md` for the residual buckets).
 
 Implemented: the Blueprint parser (vars, `select()`, additive
 expressions), defaults/conditionals/`soong_config` resolution,
