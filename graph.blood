@@ -5763,7 +5763,14 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 t3 += 1
             }
             if !found {
-                fail Fault { msg: "unknown target `$target`" }
+                if c.lenient {
+                    // Product filtering: some product-package entries are
+                    // synthesized modules (sepolicy .cil, copy files, etc.)
+                    // or modules not present in this tree; skip them.
+                    ()
+                } else {
+                    fail Fault { msg: "unknown target `$target`" }
+                }
             }
         }
     }
