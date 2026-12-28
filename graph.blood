@@ -2223,6 +2223,13 @@ priv fn expand_module_instances(move base: Module, c: Config, all_variants: Vec<
     let config_kind: str = base.kind.clone()
     base.kind = effective_module_kind(base.kind.clone(), base.dir.clone(), registry)
     let out: Vec<Instance> = []
+    if base.kind == "cc_fuzz" && base.has_prop("fuzzing_frameworks") {
+        let framework: str = select_product_var_typed(c, "fuzzing_framework").str_or("")
+        let selected: str = if framework == "" { "libfuzzer" } else { framework.clone() }
+        for f in base.struct_prop("fuzzing_frameworks") {
+            if f.name == selected && f.value is .Bool(false) { return out }
+        }
+    }
     let vs: Vec<Variant> = variants_for(base, c, all_variants, hostv, registry)
     let has_sdk_split: bool = false
     for vv in vs.clone() {
@@ -2600,6 +2607,10 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
     let out: Vec<Variant> = []
     let etf_kind: str = effective_module_kind(m.kind.clone(), m.dir.clone(), registry)
     let is_cc: bool = is_cc_kind(etf_kind.clone())
+    if etf_kind == "python_test_host" {
+        out.push(hostv.clone())
+        return out
+    }
     if m.kind.contains("_host") && m.bool_prop("host_supported", true) && explicit_bool_prop(m, "device_supported").is_none() {
         // Host-only kinds get a variant per configured host OS
         // (linux/windows/darwin cross), not just the primary host:
@@ -2640,6 +2651,7 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
     // `enabled: false` + `arch: {arm64: {enabled: true}}`) need
     // per-arch variants or the arch-less instance stays disabled
     // and drops. Detect any arch sub-struct enabling itself.
+    let device_prebuilt: bool = etf_kind == "prebuilt_etc" || etf_kind == "prebuilt_renderscript_bitcode"
     let arch_enabled_somewhere: bool = {
         let mut_found: bool = false
         for cond_key in ["arch".clone(), "target".clone()] {
@@ -2651,7 +2663,7 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
                                 if sf.name == "enabled" {
                                     match sf.value.clone() {
                                         .Bool(b) => {
-                                            if b {
+                                            if b || device_prebuilt {
                                                 mut_found = true
                                             }
                                         },
@@ -2667,7 +2679,7 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
         }
         mut_found
     }
-    if !is_cc && !arch_enabled_somewhere && !etf_kind.starts_with("rust_") && etf_kind != "apex_vndk" && etf_kind != "prebuilt_apex" {
+    if !is_cc && !arch_enabled_somewhere && !(device_prebuilt && m.has_prop("compile_multilib")) && !etf_kind.starts_with("rust_") && etf_kind != "apex_vndk" && etf_kind != "prebuilt_apex" {
         out.push(Variant { os: "", arch: "" })
         return out
     }
@@ -4377,6 +4389,9 @@ priv fn synthesize_demanded(instances: Vec<Instance>, mut known: Map<str, bool>,
         taken.insert(aname.clone(), true)
         known.insert(aname.clone(), true)
         let acomp: Module = sdk_companion_module(instances[aparent].module, aname.clone(), "", false)
+        // APEX-qualified dependency aliases resolve to the original
+        // cc module and do not have their own module_name tag.
+        acomp.set_prop("_info_skip".clone(), .Bool(true))
         out.push(Instance {
             module: acomp,
             variant: instances[aparent].variant.clone(),
@@ -5113,6 +5128,8 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 known.insert(comp_base7.clone(), true)
                 let comp_module7: Module = sdk_companion_module(instances[idx].module, comp_base7.clone(), "", false)
                 comp_module7.kind = "phony".clone()
+                // A Ninja alias is not an independent Soong module.
+                comp_module7.set_prop("_info_skip".clone(), .Bool(true))
                 out.push(Instance {
                     module: comp_module7,
                     variant: instances[idx].variant.clone(),
@@ -5183,7 +5200,7 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     taken.insert(tkey5, true)
                     known.insert(comp_base5.clone(), true)
                     let comp_module5: Module = sdk_companion_module(instances[idx].module, comp_base5.clone(), scope_name.clone(), exportable)
-                    if !is_en {
+                    if !is_en || (exportable && parent_kind == "java_sdk_library_import") {
                         comp_module5.set_prop("_info_skip".clone(), .Bool(true))
                     }
                     out.push(Instance {
@@ -5361,12 +5378,19 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     // Slice separate buildable instances: defaults modules and the
     // per-arch VNDK prebuilt variant names.
     let info_only: Vec<str> = []
-    // These source/prebuilt pairs have Soong module-info names even
-    // when Slice drops their special host or bootclasspath variants.
+    // PrebuiltRenameMutator runs before disabled source variants are
+    // dropped. Retain the decorated name for a host-only cc prebuilt
+    // even when its source has no enabled variant on this host.
+    let declared_cc_sources: Map<str, bool> = Map.new<str, bool>()
+    for src in raw.view_of() {
+        if src.kind.starts_with("cc_") && !src.kind.contains("prebuilt") && !src.from_mk {
+            declared_cc_sources.insert(src.name.clone(), true)
+        }
+    }
     for rm2 in raw.view_of() {
         let rkind2: str = rm2.kind.clone()
         let rprebuilt2: bool = rkind2.contains("prebuilt") || rkind2.ends_with("_import") || rkind2.ends_with("_import_host")
-        if rprebuilt2 && (rm2.name == "py3-headers" || rm2.name == "py3-launcher-static" || rm2.name == "py3-launcher-autorun-static" || rm2.name == "com.android.nfcservices-bootclasspath-fragment") {
+        if rprebuilt2 && rm2.name == "com.android.nfcservices-bootclasspath-fragment" {
             info_only.push("prebuilt_${rm2.name}")
         }
     }
@@ -5492,6 +5516,24 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     }
 
     let registry: Map<str, ConfigType> = build_soong_registry(raw)
+    // Resolve product-selected defaults before freezing templates. A
+    // wrapper may have an arbitrary name and select another defaults
+    // module, so waiting for the consumer's variant pass loses the chain.
+    for ri in 0..raw.len() {
+        if raw[ri].kind == "llvm_host_defaults" && !c.pvar_on("llvm_build_host_tools") {
+            raw[ri].set_prop("enabled".clone(), .Bool(false))
+        }
+        if raw[ri].has_prop("soong_config_variables") {
+            let underlying: str = effective_module_kind(raw[ri].kind.clone(), raw[ri].dir.clone(), registry)
+            if is_defaults_kind(underlying.clone()) && !is_defaults_kind(raw[ri].kind.clone()) {
+                apply_soong_config(mut raw[ri], Variant { os: "", arch: "" }, registry, c)
+                let resolved: Module = raw[ri].clone()
+                eval_selects(mut resolved, Variant { os: "", arch: "" }, c)?
+                if resolved.bool_prop("enabled", true) { info_only.push(resolved.name.clone()) }
+                raw[ri].kind = underlying
+            }
+        }
+    }
     let warnings: Vec<str> = early_warnings
     let warning_seen: Map<str, bool> = Map.with_capacity(warnings.len())
     for w in warnings {
@@ -6150,6 +6192,10 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                     }
                 }
             }
+            if ik.starts_with("cc_prebuilt_") && !im.bool_prop("device_supported", true) && declared_cc_sources.contains(bname.clone()) && !source_names.contains(bname.clone()) {
+                info_only.push("prebuilt_${bname}")
+                instances[ii].module.set_prop("_info_skip".clone(), .Bool(true))
+            }
             ii += 1u64
         }
     }
@@ -6174,6 +6220,13 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         info_only: move info_only,
         prebuilt_apis: move prebuilt_apis,
     }
+}
+
+pub fn implicit_host_variant(inst: Instance, c: Config) -> bool {
+    if inst.variant.os == "" || inst.variant.os == c.target_os { return false }
+    let kind: str = inst.module.kind.clone()
+    if kind.contains("_host") || !(kind.starts_with("cc_") || kind == "rust_library" || kind == "rust_bindgen") { return false }
+    !inst.module.bool_prop("host_supported", false) && !inst.module.bool_prop("host", false) && inst.module.bool_prop("device_supported", true)
 }
 
 priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_key_dir: Map<str, u64>, by_fullname: Map<str, u64>, ns_defs: Map<str, Vec<str>>, known: Map<str, bool>, c: Config, hostv: Variant, start: u64, end: u64) -> DepChunk {
@@ -6253,6 +6306,10 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
                         // Soong's cvd-host-package.go filters every dep
                         // through OtherModuleExists (dangling refs like
                         // cvdremote are silently skipped there).
+                        ()
+                    } else if implicit_host_variant(instances[k], c) && known.contains(dname.clone()) && instances[k].module.list_prop("required").contains(dname.clone()) {
+                        // A fallback host has no install step in Soong. Its
+                        // arch-specific required files may be disabled on device.
                         ()
                     } else if instances[k].variant.os.len() > 0u64 && instances[k].variant.os != c.target_os && !(instances[k].variant.os == c.host_os && instances[k].variant.arch == c.host_arch) && known.lookup(dname.clone()) is .Some(_) {
                         // Host-secondary/cross variant (linux_x86,

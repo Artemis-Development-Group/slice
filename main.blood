@@ -535,7 +535,29 @@ priv fn apply_opts(mut c: Config, opts: Options) {
     ()
 }
 
+priv fn env_lower(value: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let ch: u8 = value.byte(i)
+        buf.push_byte(if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch })
+    }
+    bytes_to_str(buf)
+}
+
 priv fn apply_env(mut c: Config) needs { std.sys.Env } fails { Fault } {
+    // These load-hook inputs also participate in Config.canonical().
+    match std.sys.Env.var("LLVM_BUILD_HOST_TOOLS") {
+        .Some(raw_value) => {
+            let v: str = env_lower(raw_value)
+            let on: bool = v == "true" || v == "1" || v == "yes" || v == "y" || v == "on"
+            c.product_variables.push(Prop { name: "llvm_build_host_tools", value: .Bool(on) })
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("FUZZ_FRAMEWORK") {
+        .Some(v) => c.product_variables.push(Prop { name: "fuzzing_framework", value: .Str(env_lower(v)) }),
+        .None => (),
+    }
     match std.sys.Env.var("SLICE_ANDROID_SYSROOT") {
         .Some(v) => {
             if c.android_sysroot.len() == 0 && v.len() > 0 {

@@ -8,16 +8,44 @@ was designed so each item slots in without restructuring.
 
 ## Module-name coverage on 2026-12-28
 
-The GSI comparison against all ten December 27 Soong shards found
-74,778 matches, zero missing names and 285 extras among 75,063 Slice
-names (100% recall, 99.62% precision). This measures the module index
-before Kati delegation. The last SDK comparison used December 24 shards
-and found zero missing names and 72 extras (100% recall, 99.90% precision).
-Both GSI probes produced the same name sets. The strict Kati run failed
-with 3,437 partition-link errors, up from 2,163 in the prior saved run.
+Both products reached **100% precision and 100% recall** for unique module
+names. Neither index had missing or extra names.
+
+| Product | Soong shards | Matched | Slice mode |
+| --- | --- | ---: | --- |
+| `artemis_gsi_a64` | December 27 | 74,778 / 74,778 | Strict graph |
+| `sdk_phone64_x86_64` | December 28 | 75,112 / 75,112 | Lenient, Kati off |
+
+The fresh SDK reference includes 17 names absent from the December 24
+shards. Slice now accounts for host opt-in, device architecture, product
+partition settings, selected defaults and source/prebuilt naming. It keeps
+synthetic dependency aliases out of the index.
+
+This measures the index before Kati delegation. GSI emitted 1,373,495
+Ninja edges and then stopped at `bootable/deprecated-ota/updater/Android.mk`
+line 108 because Kati was unavailable on PATH. SDK still reports unresolved
+`libclang_rt.builtins-exported` dependencies. Variant and edge parity remain
+open. The previous strict Kati run failed with 3,437 partition-link errors.
 Of these, 1,428 named `libc++` and 1,085 named `libc++demangle`. Check
 how Make adds STL dependencies to native vendor stubs. The older
 measurements below are historical baselines.
+
+To repeat the name comparison, set `SOONG` to the reference Soong output
+directory, `PRODUCT` to the product name and `OUT` to Slice's output directory.
+Use a reference generated from the same sources and product configuration.
+In Bash, the first `comm` lists missing names and the second lists extras.
+
+```bash
+set -eo pipefail
+export LC_ALL=C
+work=$(mktemp -d)
+rg -j1 --no-filename -o 'module_name=[^; ]+' "$SOONG"/build."$PRODUCT".{0..9}.ninja |
+  cut -d= -f2- | sort -u > "$work/soong"
+jq -r '.[] | keys[]' "$OUT/slice/module-info.json" | sort -u > "$work/slice"
+wc -l "$work/soong" "$work/slice"
+comm -23 "$work/soong" "$work/slice"
+comm -13 "$work/soong" "$work/slice"
+```
 
 ## Implemented in v0.1 (status as of 2026-12-25, 2m01s cold gen & 98.53% actual recall)
 

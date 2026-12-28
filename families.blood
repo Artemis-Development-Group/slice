@@ -12197,6 +12197,11 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
             // source liblog, disabled-scope sdk_* companions vs the
             // prebuilt_apis jar name) must not drop the whole entry.
             let ik2: str = inst2.module.kind.clone()
+            // Slice keeps implicit host variants for dependency fallback.
+            // Soong's host-and-device factories require a host opt-in.
+            if implicit_host_variant(inst2, c) { continue }
+            // gen_notice build actions belong to the singleton.
+            if ik2 == "gen_notice" { continue }
             if ik2 == "license" || ik2 == "license_kind" || ik2 == "package" || ik2 == "vndk_prebuilt_shared" {
                 continue
             }
@@ -12471,19 +12476,44 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
     // prebuilt_etc modules (prebuilt_etc_modules_gen.go).
     {
         let gen_prefix: str = if c.product.len() > 0u64 { c.product.clone() } else { "soong".clone() }
-        let gen_always: Vec<str> = ["system_image".clone(), "product_image".clone(), "device".clone(), "android_info.prop".clone(), "system_ext_image".clone(), "vendor_image".clone(), "userdata_image".clone(), "vendor_boot_image".clone(), "vendor_boot-test-harness_image".clone(), "recovery-prop.default".clone(), "vendor-build.prop".clone()]
-        for sfx in gen_always {
-            extra_names.push("${gen_prefix}_generated_${sfx}")
+        // Folded product/system_ext directories have no separate image.
+        let generated: Vec<str> = ["device".clone(), "android_info.prop".clone(), "recovery-prop.default".clone()]
+        if fsgen_pvar_on(c, "use_soong_system_image") {
+            generated.push("system_filelist_check_image".clone())
+        } else {
+            generated.push("system_image".clone())
         }
-        // fsgen creates this only when Soong is configured to use a
-        // product-defined system image.
-        if fsgen_pvar_str(c, "product_soong_defined_system_image".clone()).len() > 0u64 {
-            extra_names.push("${gen_prefix}_generated_system_filelist_check_image")
-        }
-        if fsgen_pvar_on(c, "building_ramdisk_image".clone()) {
-            for sfx in ["ramdisk_image".clone(), "debug_ramdisk_image".clone(), "test_harness_ramdisk_image".clone(), "vendor_ramdisk_image".clone(), "vendor_ramdisk-debug_image".clone(), "vendor_ramdisk-test-harness_image".clone(), "vendor_ramdisk-kernel-modules".clone(), "vendor_ramdisk-debug-kernel-modules".clone(), "vendor_ramdisk-test-harness-kernel-modules".clone(), "dtb_img_filegroup".clone()] {
-                extra_names.push("${gen_prefix}_generated_${sfx}")
+        for part in ["product".clone(), "system_ext".clone()] {
+            if fsgen_pvar_str(c, "${part}_path") == part {
+                generated.push("${part}_image")
             }
+        }
+        if fsgen_pvar_on(c, "building_vendor_image") && fsgen_pvar_str(c, "vendor_path") == "vendor" {
+            generated.push("vendor_image".clone())
+            generated.push("vendor-build.prop".clone())
+        }
+        if fsgen_pvar_on(c, "building_userdata_image") && fsgen_pvar_str(c, "userdata_path") == "data" {
+            generated.push("userdata_image".clone())
+        }
+        if fsgen_pvar_on(c, "building_ramdisk_image") {
+            generated.push("ramdisk_image".clone())
+        }
+        if fsgen_pvar_on(c, "building_vendor_boot_image") {
+            for sfx in ["vendor_boot_image".clone(), "vendor_ramdisk_image".clone(), "vendor_ramdisk-kernel-modules".clone(), "dtb_img_filegroup".clone()] {
+                generated.push(sfx.clone())
+            }
+        }
+        if fsgen_pvar_on(c, "building_debug_vendor_boot_image") || fsgen_pvar_on(c, "building_debug_boot_image") {
+            generated.push("debug_ramdisk_image".clone())
+            generated.push("test_harness_ramdisk_image".clone())
+        }
+        if fsgen_pvar_on(c, "building_debug_vendor_boot_image") {
+            for sfx in ["vendor_boot-test-harness_image".clone(), "vendor_ramdisk-debug_image".clone(), "vendor_ramdisk-test-harness_image".clone(), "vendor_ramdisk-debug-kernel-modules".clone(), "vendor_ramdisk-test-harness-kernel-modules".clone()] {
+                generated.push(sfx.clone())
+            }
+        }
+        for sfx in generated {
+            extra_names.push("${gen_prefix}_generated_${sfx}")
         }
         if fsgen_pvar_on(c, "building_vbmeta_image".clone()) {
             extra_names.push("${gen_prefix}_generated_vbmeta_image")

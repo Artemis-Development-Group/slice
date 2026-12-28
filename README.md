@@ -12,7 +12,7 @@ The goal is feature parity with Soong while being faster and fitting in
 ## Status
 
 Slice is at **v0.1** and is developed against Blood **0.0.25**
-(`blood check` clean, **291 `blood test` cases passing**). Strict
+(`blood check` clean, **296 `blood test` cases passing**). Strict
 (non-lenient) full-tree Slice graph and Ninja emission have been
 reached on two trees (artemisOS and an `artemis_gsi_a64` build tree);
 the current GSI Kati bridge is being checked against partition link
@@ -26,14 +26,17 @@ the mk-only modules and the Soong-compat outputs
 (`build-<product>.ninja`, `soong/build.ninja`, `combined<suffix>.ninja`,
 `Android-<product>.mk`, `make_vars`, `module-info.json`) that `m`,
 Kati, and atest expect.
-On December 28, Slice matched **74,778 of 74,778 GSI module names**
-from the December 27 Soong shards (**100% recall**, **99.62% precision**).
-Slice emitted 75,063 unique names, including 285 extras. This comparison
-uses the Slice index written before Kati delegation. It measures names
-only and does not establish variant, build-edge or compile parity.
 
-The last SDK comparison against December 24 shards matched 75,095 of
-75,095 names (**100% recall**, **99.90% precision**, 72 extras).
+On December 28, 2026, Slice reached **100% module-name precision and recall**
+on both measured products. The GSI index matched all **74,778** names in
+the December 27 Soong shards. The SDK index matched all **75,112** names
+in freshly generated December 28 shards. Neither comparison had extra or
+missing names. See the [comparison procedure](docs/ROADMAP.md).
+
+The GSI run used strict graph resolution and wrote its index before stopping
+on unsupported Make syntax without Kati. The SDK run used `--lenient`.
+Variant coverage, Ninja edge parity and full-image builds remain open.
+
 Earlier artemisOS benchmark figures remain in the
 handoff notes in [`AGENTS.md`](AGENTS.md).
 
@@ -86,7 +89,7 @@ blood build slice.main -o slice
 ```
 
 > Blood is pre-alpha and changes quickly. Slice is verified against
-> the Blood 0.0.25 API (291/291 tests pass).
+> the Blood 0.0.25 API (296/296 tests pass).
 
 ## Using Slice
 

@@ -7,19 +7,19 @@ v0.0.25). It parses `Android.bp` (+ a native
 Ninja manifest. Goals: 100% Soong parity, faster than Soong,
 <16 GiB RAM.
 
-## Status (2026-12-27, strict generation DONE; parity and compile-at-scale in progress)
+## Status (2026-12-28, module names, Kati and compilation)
 
-Strict full-tree generation is complete on two trees (artemisOS
+Strict full-tree generation previously passed on two trees (artemisOS
 no-product, and the `artemis_gsi_a64` build tree at
 `/run/media/guesty/ArtemisBuild/.../tree`), ~186 numbered blockers
 fixed in total (see `git log`; HEAD moves fast — do not pin a hash
-here). Kati delegation is fully working (bridges staged under
+here). Kati delegation is implemented (bridges staged under
 `<out>/soong/`, make-only delegation list, `AndroidProducts.mk`
 registry staging, combined wrapper subninjas the Kati manifest).
 
 - Blood **0.0.25** is now the pinned toolchain; `blood check` passes,
-  **291 tests pass** (native), and `blood build slice.main -o slice`
-  succeeds. `SLICE_VERSION_NUM` is 54.
+  **296 tests pass** (native), and `blood build slice.main -o slice`
+  succeeds. `SLICE_VERSION_NUM` is 55.
 - Full-tree GSI cold gen (`slice-full-1mAEX2`, `--force --lenient
   --product artemis_gsi_a64 -j 32`, 15,703 `Android.bp`, 68 `Android.mk`,
   72,631 modules → 149,834 instances, 1,585,200 edges): **2m01.11s wall**,
@@ -32,22 +32,19 @@ registry staging, combined wrapper subninjas the Kati manifest).
   1,535,468 edges + 413 MiB Kati manifest; GSI 7m39s / 9.04 GiB /
   1,578,685 edges. No-op rerun 10.2s. Do not trust timings taken while
   a real Soong/siso build is running — the machine swaps/freezes.
-- GSI module names (2026-12-28, December 27 Soong shards):
-  **74,778 / 74,778 matched** (100% recall). Slice emitted 75,063
-  unique names, **99.62% precision** (285 extras). The index is
-  available before Kati runs. The December 28 strict GSI run with
-  `--kati on` failed with 3,437 partition-link errors (2,163 in the prior
-  saved run). Inspect native Make stubs and implicit STL dependencies
-  before treating the older end-to-end strict results as current.
-- Module parity vs mounted Soong shards (SDK, actual measured
-  2026-12-27): **75,095 / 75,095 names matched** (100% recall);
-  Slice emits 75,167 names, so precision is **99.90%** (72 extras).
-  Cold generation took 1m55.06s, peak RSS 8.60 GiB, 1,514,743 edges.
-  The SDK reference predates source edits. Compare the keys in Slice's
-  `module-info.json` against unique `module_name=` tags in the ten
-  `out/soong/build.{product}.{0..9}.ninja` shards. Do not delete extras
-  solely to match a stale reference. An earlier GSI manifest built `liblog` through Ninja (2,975 steps);
-  the immediate rerun reports no work.
+- Module names on December 28, 2026 achieved **100% precision and recall**
+  on both products. GSI matched all 74,778 December 27 Soong names and
+  SDK matched all 75,112 December 28 names. Both set differences were
+  empty. Compare the keys of each object in Slice's `module-info.json`
+  array with the unique `module_name=` tags in all ten product shards.
+  Regenerate stale references before diagnosing extras.
+- Strict GSI graph resolution and Ninja emission passed. The run wrote
+  its index before stopping on unsupported Make syntax without Kati.
+  The prior `--kati on` run failed with 3,437 partition-link errors.
+  Inspect native Make stubs and implicit STL dependencies. SDK used
+  `--lenient --kati off` and still warns about missing dependencies.
+  An earlier GSI manifest built `liblog` through Ninja (2,975 steps)
+  and the immediate rerun reported no work.
 - Compile-at-scale in progress (blockers 82–186): manifest parses
   under ninja; host `liblog.so` builds; device `libc.so` links
   through the bionic bootstrap (whole_static_libs object merging,
@@ -119,9 +116,8 @@ Manifest diffs vs Soong on the same tree use the streaming differ in
 `/tmp/opencode/diffharness2/diff3.py` (outputs in `out-gsi/`).
 Canonical manifest is `<out>/slice/build.ninja` (1.58M edges on
 artemisOS); Soong's combined shards carry ~2.07M outputs — module
-parity is the meaningful metric today (97.9% predicted recall after
-the module-info synthesis campaign, see Status; residual 1,558 names
-listed in `/tmp/opencode/gap2.txt`).
+names are tracked separately from edges and variants. See
+`docs/ROADMAP.md` for the comparison procedure.
 
 Notes: `--lenient` downgrades unknown-module/duplicate errors to
 warnings (needed on partial trees). `--force` regenerates even when
@@ -144,7 +140,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 | `mk.blood` | `Android.mk` evaluator (`define`/`eval`/`foreach`, restricted `$(shell)` emulator, `inherit-product`, `$(origin)`, `$(file)`) |
 | `emit.blood` | streaming Ninja writer, rules (incl. `slice_hidl`/`slice_cc_as`/`slice_strip`), DP glob matcher, escaping |
 | `families.blood` | per-family emitters (cc incl. stanzas/STL, java/android aapt2→javac→d8→signapk, apex, aidl/hidl, aconfig, rust, python, sh, prebuilt, genrule) + bridge outputs (`EmitCache` threaded through) |
-| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 54), parse cache |
+| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 55), parse cache |
 | `fsx.blood` | fault-converting fs wrappers |
 | `main.blood` logging | `-v` stage banners, `--log FILE` (buffered `Logger`; live tail is stderr/time.log) |
 | `docs/ARCHITECTURE.md` | design + incremental guarantees |

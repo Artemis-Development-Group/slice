@@ -973,7 +973,9 @@ priv fn apply_partition_vars_extract(mut c: Config, v: Value) {
                                 match part.value.clone() {
                                     .Struct(pfields) => {
                                         for qf in pfields {
-                                            if qf.name == "BoardAvbKeyPath" {
+                                            if qf.name == "BuildingImage" {
+                                                set_product_var(mut c, "building_${part.name}_image", qf.value.clone())
+                                            } else if qf.name == "BoardAvbKeyPath" {
                                                 match qf.value.clone() {
                                                     .Str(s) => avb_paths_append(mut c, s.clone()),
                                                     _ => (),

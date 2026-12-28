@@ -1767,3 +1767,92 @@ test "staged aconfig and aprotoc resolve without overriding configured tools" {
         assert c.protoc == "/other/protoc"
     }
 }
+
+priv fn et_module_index(bp: str, c: Config) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(bp), "Android.bp", "pkg")?
+    let g: Graph = build_graph(move mods, c, [], true)?
+    let _count: u64 = emit_module_info(g, c, "/module-info.json")?
+    read_text_f("/module-info.json")?
+}
+
+test "module index distinguishes fallback hosts from opted-in hosts" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        c.target_arch = "arm"
+        c.device_arches = ["arm"]
+        let index: str = et_module_index("cc_binary { name: \"device64\", compile_multilib: \"64\" }\ncc_binary { name: \"alsohost\", compile_multilib: \"64\", host_supported: true }\ncc_binary_host { name: \"tool\" }\nprebuilt_etc { name: \"otherarch\", target: { android_arm: { enabled: false } } }\nprebuilt_etc { name: \"thisarch\", arch: { arm64: { enabled: false } }, src: \"a\" }", c)?
+        assert index.contains("\"alsohost\":")
+        assert index.contains("\"tool\":")
+        assert index.contains("\"thisarch\":")
+        assert !index.contains("\"device64\":")
+        assert !index.contains("\"otherarch\":")
+    }
+}
+
+test "module index keeps dependency aliases and singleton actions out of module names" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        c.target_arch = "arm"
+        c.device_arches = ["arm"]
+        let index: str = et_module_index("gen_notice { name: \"noticefile\" }\ndex_bootjars { name: \"bootjars\" }\njava_sdk_library_import { name: \"imported\", public: { jars: [\"api.jar\"] } }\ncc_library_headers { name: \"headers\", enabled: false }\ncc_prebuilt_library_headers { name: \"headers\", host_supported: true, device_supported: false }", c)?
+        assert index.contains("\"bootjars\":")
+        assert index.contains("\"imported.stubs\":")
+        assert index.contains("\"prebuilt_headers\":")
+        assert !index.contains("\"noticefile\":")
+        assert !index.contains("\"dump-oat-boot\":")
+        assert !index.contains("\"imported.stubs.exportable\":")
+        assert !index.contains("\"headers\":")
+    }
+}
+
+test "module index respects tool defaults and selected fuzzer" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        c.target_arch = "arm"
+        c.device_arches = ["arm"]
+        let index: str = et_module_index("llvm_host_defaults { name: \"tool_defaults\" }\ncc_binary_host { name: \"clangtool\", defaults: [\"tool_defaults\"] }\ncc_fuzz { name: \"aflonly\", fuzzing_frameworks: { libfuzzer: false, afl: true } }\ncc_fuzz { name: \"regular\" }", c)?
+        assert index.contains("\"regular\":")
+        assert !index.contains("\"clangtool\":")
+        assert !index.contains("\"aflonly\":")
+    }
+}
+
+test "fsgen uses product paths and boot partition flags" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        c.target_arch = "arm"
+        c.device_arches = ["arm"]
+        c.product = "demo"
+        c.apply_json(.Struct([
+            Prop { name: "UseSoongSystemImage", value: .Bool(true) },
+            Prop { name: "ProductPath", value: .Str("system/product") },
+            Prop { name: "SystemExtPath", value: .Str("system_ext") },
+            Prop { name: "PartitionVarsForSoongMigrationOnlyDoNotUse", value: .Struct([
+                Prop { name: "BuildingRamdiskImage", value: .Bool(true) },
+                Prop { name: "PartitionQualifiedVariables", value: .Struct([
+                    Prop { name: "vendor_boot", value: .Struct([Prop { name: "BuildingImage", value: .Bool(true) }]) },
+                ]) },
+            ]) },
+        ]))
+        let index: str = et_module_index("phony { name: \"productfiles\" }", c)?
+        assert index.contains("\"demo_generated_system_filelist_check_image\":")
+        assert index.contains("\"demo_generated_system_ext_image\":")
+        assert index.contains("\"demo_generated_vendor_boot_image\":")
+        assert index.contains("\"demo_generated_ramdisk_image\":")
+        assert !index.contains("\"demo_generated_system_image\":")
+        assert !index.contains("\"demo_generated_product_image\":")
+        assert !index.contains("\"demo_generated_debug_ramdisk_image\":")
+        assert !index.contains("\"demo_generated_vendor_image\":")
+    }
+}
+
+test "implicit host install requirements can be disabled on device" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        c.target_arch = "arm"
+        c.device_arches = ["arm"]
+        let index: str = et_module_index("cc_library_shared { name: \"driver\", arch: { x86_64: { required: [\"runtime.bc\"] } } }\nprebuilt_renderscript_bitcode { name: \"runtime.bc\", arch: { arm: { enabled: false }, x86_64: { src: \"runtime.bc\" } } }", c)?
+        assert index.contains("\"driver\":")
+        assert !index.contains("\"runtime.bc\":")
+    }
+}
