@@ -148,6 +148,40 @@ test "soong_config variables apply by namespace" {
     assert !flags.contains("-DGENERIC")
 }
 
+test "soong_config custom kind enables its base module before kind normalization" {
+    let ctype: Module = mod1("soong_config_module_type", "gsi_se_policy_cil", "pkg")
+    ctype = with_prop(ctype, "module_type", .Str("se_policy_cil"))
+    ctype = with_prop(ctype, "config_namespace", .Str("ANDROID"))
+    ctype = with_prop(ctype, "bool_variables", strs_value(["INSTALL_DEBUG_POLICY_TO_SYSTEM_EXT"]))
+    ctype = with_prop(ctype, "properties", strs_value(["enabled", "installable"]))
+    let enable: Vec<Prop> = [
+        Prop { name: "enabled", value: .Bool(true) },
+        Prop { name: "installable", value: .Bool(true) },
+    ]
+    let variables: Vec<Prop> = [Prop { name: "INSTALL_DEBUG_POLICY_TO_SYSTEM_EXT", value: .Struct(enable) }]
+    let policy: Module = mod1("gsi_se_policy_cil", "policy", "pkg")
+    policy = with_prop(policy, "enabled", .Bool(false))
+    policy = with_prop(policy, "installable", .Bool(false))
+    policy = with_prop(policy, "soong_config_variables", .Struct(variables))
+    let cfg: Config = test_config()
+    cfg.product_variables = [Prop { name: "soong_config.ANDROID.INSTALL_DEBUG_POLICY_TO_SYSTEM_EXT", value: .Bool(true) }]
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [ctype, policy], cfg, [], true)? }
+    assert g.instances.len() == 1u64
+    assert g.instances[0].base == "policy"
+    assert g.instances[0].module.kind == "se_policy_cil"
+    assert g.instances[0].module.bool_prop("enabled", false)
+    assert g.instances[0].module.bool_prop("installable", false)
+}
+
+test "native bridge deps are dormant without a configured bridge arch" {
+    let pkg: Module = mod1("ndk_translation_package", "bridge_package", "pkg")
+    pkg = with_prop(pkg, "native_bridge_deps", strs_value(["bridge_only_test"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [pkg], test_config(), [], true)? }
+    assert g.instances.len() == 1u64
+    assert g.deps.len() == 1u64
+    assert g.deps[0].len() == 0u64
+}
+
 test "tuple select any bindings substitute condition values" {
     let text: str = "genrule {\n    name: \"g\",\n    out: [\"out.txt\"],\n    cmd: select((\n        soong_config_variable(\"sdk\", \"PLATFORM_SDK_VERSION\"),\n        soong_config_variable(\"sdk\", \"PLATFORM_VERSION_CODENAME\"),\n    ), {\n        (any @ sdk_ver, any @ codename): \"echo \" + sdk_ver + \" \" + codename,\n        (default, default): \"false\",\n    }),\n}\n"
     let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
@@ -2309,7 +2343,7 @@ test "round9 dep names strip impl and stub suffixes" {
     assert g.deps[itool].contains(idev)
 }
 
-test "round9 java_sdk_library synthesizes stubs and sdk-current companions" {
+test "round9 java_sdk_library synthesizes stubs and demanded sdk-current companions" {
     let text: str = "java_library {\n    name: \"otherlib_r9\",\n    srcs: [\"Other.java\"],\n}\njava_sdk_library {\n    name: \"minisdk_r9\",\n    srcs: [\"Mini.java\"],\n    stub_only_libs: [\"otherlib_r9\"],\n}\njava_sdk_library_import {\n    name: \"imp_r9\",\n    jars: [\"imp.jar\"],\n}\njava_library {\n    name: \"sdkconsumer_r9\",\n    srcs: [\"Cons.java\"],\n    libs: [\":minisdk_r9.stubs.module_lib\", \":minisdk_r9.stubs\", \":minisdk_r9.stubs.exportable.system_server\", \":sdk_module-lib_current_minisdk_r9\", \":sdk_public_current_minisdk_r9\", \":imp_r9.stubs.module_lib\"],\n}\n"
     let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
     let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
@@ -2321,13 +2355,14 @@ test "round9 java_sdk_library synthesizes stubs and sdk-current companions" {
     assert gt_find(g.clone(), "minisdk_r9.stubs.system_server") > 0u64
     assert gt_find(g.clone(), "minisdk_r9.stubs.exportable") > 0u64
     assert gt_find(g.clone(), "minisdk_r9.stubs.exportable.module_lib") > 0u64
-    // Snapshot companions named sdk_<kind>_current_<base>.
+    // Current SDK snapshots come from prebuilt_apis jars or a real
+    // dependency demand; an in-tree sdk library alone does not create them.
     assert gt_find(g.clone(), "sdk_public_current_minisdk_r9") > 0u64
     assert gt_find(g.clone(), "sdk_module-lib_current_minisdk_r9") > 0u64
-    assert gt_find(g.clone(), "sdk_system_current_minisdk_r9") > 0u64
+    assert gt_find(g.clone(), "sdk_system_current_minisdk_r9") == 0u64
     // Import parents synthesize stubs companions too.
     assert gt_find(g.clone(), "imp_r9.stubs.module_lib") > 0u64
-    assert gt_find(g.clone(), "sdk_public_current_imp_r9") > 0u64
+    assert gt_find(g.clone(), "sdk_public_current_imp_r9") == 0u64
     // Scope/exportable markers on the clones; inherited dep props
     // (stub_only_libs) are stripped so clones cannot cycle.
     let iml: u64 = gt_find(g.clone(), "minisdk_r9.stubs.module_lib") - 1u64
@@ -2405,7 +2440,12 @@ test "round9 synth sdk level android companions resolve" {
     // the platform sdk libraries the snapshots are taken of.
     let text: str = "java_sdk_library {\n    name: \"android\",\n    srcs: [\"Api.java\"],\n}\njava_sdk_library {\n    name: \"android-non-updatable\",\n    srcs: [\"Api2.java\"],\n}\njava_library {\n    name: \"sdkandroidconsumer_r9\",\n    srcs: [\"Cons.java\"],\n    libs: [\"sdk_system_current_android\", \"sdk_public_30_android.test.base\", \"sdk_public_30_android.test.runner\", \"sdk_public_34_android.test.base\", \"sdk_public_34_android.test.runner\"],\n}\n"
     let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    assert is_sdk_android_dep("sdk_system_current_android")
+    assert is_sdk_android_dep("sdk_public_30_android.test.base")
     let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    assert gt_find(g.clone(), "android") > 0u64
+    let raw_consumer: u64 = gt_find(g.clone(), "sdkandroidconsumer_r9") - 1u64
+    assert dep_names(g.instances[raw_consumer].module, gt_known_map(["android".clone(), "sdkandroidconsumer_r9".clone()])).contains("sdk_system_current_android")
     assert gt_find(g.clone(), "sdk_system_current_android") > 0u64
     assert gt_find(g.clone(), "sdk_public_30_android.test.base") > 0u64
     assert gt_find(g.clone(), "sdk_public_30_android.test.runner") > 0u64
@@ -2415,6 +2455,14 @@ test "round9 synth sdk level android companions resolve" {
     assert g.deps[icons].contains(gt_find(g.clone(), "sdk_system_current_android") - 1u64)
     assert g.deps[icons].contains(gt_find(g.clone(), "sdk_public_30_android.test.base") - 1u64)
     assert g.deps[icons].contains(gt_find(g.clone(), "sdk_public_34_android.test.runner") - 1u64)
+}
+
+test "round9 sdk library XML follows inherited shared_library" {
+    let text: str = "java_defaults {\n    name: \"not_shared_r9_defaults\",\n    shared_library: false,\n}\njava_sdk_library {\n    name: \"not_shared_r9\",\n    defaults: [\"not_shared_r9_defaults\"],\n    hostdex: true,\n    apex_available: [\"com.android.test\"],\n}\njava_sdk_library {\n    name: \"shared_r9\",\n    hostdex: true,\n    apex_available: [\"com.android.test\"],\n}\n"
+    let mods: Vec<Module> = parse_bp(std.bytes.of_str(text), "Android.bp", "pkg")?
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move mods, test_config(), [], true)? }
+    assert !g.info_only.contains("not_shared_r9.xml")
+    assert g.info_only.contains("shared_r9.xml")
 }
 
 test "round9 synth apex-suffixed module.apex companion resolves" {
@@ -2439,3 +2487,47 @@ test "round9 synth apex-suffixed module.apex companion resolves" {
 }
 
 
+
+test "cc proto selects and reexports the runtime only for schema producers" {
+    let group: Module = with_prop(mod1("filegroup", "schemas", "pkg"), "srcs", strs_value(["x.proto"]))
+    let runtime: Module = mod1("cc_library", "libprotobuf-cpp-full", "pkg")
+    let props: Value = .Struct([Prop { name: "type", value: .Str("full") }, Prop { name: "static", value: .Bool(true) }])
+    let lib: Module = with_prop(mod1("cc_library_static", "libschema", "pkg"), "proto", props.clone())
+    lib = with_prop(lib, "srcs", strs_value([":schemas"]))
+    let other: Module = with_prop(mod1("cc_binary", "other", "pkg"), "proto", props.clone())
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [group, runtime, lib, other], test_config(), [], true)? }
+    let checked: bool = false
+    for i in 0..g.instances.len() {
+        if g.instances[i].base == "libschema" {
+            assert g.instances[i].module.list_contains("static_libs", "libprotobuf-cpp-full")
+            assert g.instances[i].module.list_contains("export_static_lib_headers", "libprotobuf-cpp-full")
+            assert find_inst_dep(g, i, "libprotobuf-cpp-full", test_config()) is .Some(_)
+            checked = true
+        } else if g.instances[i].base == "other" {
+            assert !g.instances[i].module.has_prop("static_libs")
+        }
+    }
+    assert checked
+}
+
+test "targeted cc closure keeps the source behind a prefer false prebuilt" {
+    let pb: Module = with_prop(mod1("cc_prebuilt_library", "libchoice", "prebuilts"), "prefer", .Bool(false))
+    let src: Module = with_prop(mod1("cc_library", "libchoice", "source"), "static_libs", strs_value(["libinner"]))
+    let inner: Module = mod1("cc_library_static", "libinner", "source")
+    let app: Module = with_prop(mod1("cc_binary", "reader", "app"), "shared_libs", strs_value(["libchoice"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [pb, src, inner, app], test_config(), ["reader"], false)? }
+    let checked: bool = false
+    for i in 0..g.instances.len() {
+        if g.instances[i].base == "reader" {
+            assert g.deps[i].len() == 1u64
+            let dep: u64 = g.deps[i][0]
+            assert g.instances[dep].module.dir == "source"
+            assert g.keep[dep]
+            assert g.keep[g.deps[dep][0]]
+            checked = true
+        } else if g.instances[i].module.dir == "prebuilts" {
+            assert !g.keep[i]
+        }
+    }
+    assert checked
+}

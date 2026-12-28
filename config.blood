@@ -907,6 +907,8 @@ priv fn apply_pascal(mut c: Config, f: Prop) {
         let t: str = text_or(f.value.clone(), c.target_sdk_version)
         c.target_sdk_version = t.clone()
         set_product_var(mut c, "target_sdk_version", .Str(t))
+    } else if key == "PartitionVarsForSoongMigrationOnlyDoNotUse" {
+        apply_partition_vars_extract(mut c, f.value.clone())
     } else if key == "MinSupportedSdkVersion" || key == "MinSupportedSDKVersion" {
         let t: str = text_or(f.value.clone(), c.min_supported_sdk_version)
         c.min_supported_sdk_version = t.clone()
@@ -921,6 +923,76 @@ priv fn apply_pascal(mut c: Config, f: Prop) {
                 }
             },
         }
+    }
+}
+
+priv fn avb_paths_append(mut c: Config, path: str) {
+    if path.len() == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < c.product_variables.len() {
+        if c.product_variables[i].name == "board_avb_key_paths" {
+            match c.product_variables[i].value.clone() {
+                .List(items) => {
+                    items.push(.Str(path.clone()))
+                    let nv: Vec<Value> = []
+                    for it in items {
+                        nv.push(it.clone())
+                    }
+                    c.product_variables[i].value = .List(nv)
+                },
+                _ => (),
+            }
+            return
+        }
+        i += 1u64
+    }
+    c.product_variables.push(Prop { name: "board_avb_key_paths".clone(), value: .List([.Str(path.clone())]) })
+}
+
+/// Extract fsgen-relevant fields from PartitionVarsForSoongMigrationOnlyDoNotUse:
+/// ProductCopyFiles (-> product_copy_files), BoardAvbKeyPath(s) (->
+/// board_avb_key_paths), Building*/ProductBuild*/ProductUse* scalars
+/// (-> snake_case product vars). Nested structs are otherwise dropped.
+priv fn apply_partition_vars_extract(mut c: Config, v: Value) {
+    match v {
+        .Struct(fields) => {
+            for pf in fields {
+                if pf.name == "ProductCopyFiles" {
+                    set_product_var(mut c, "product_copy_files", pf.value.clone())
+                } else if pf.name == "BoardAvbKeyPath" {
+                    match pf.value.clone() {
+                        .Str(s) => avb_paths_append(mut c, s.clone()),
+                        _ => (),
+                    }
+                } else if pf.name == "PartitionQualifiedVariables" {
+                    match pf.value.clone() {
+                        .Struct(parts) => {
+                            for part in parts {
+                                match part.value.clone() {
+                                    .Struct(pfields) => {
+                                        for qf in pfields {
+                                            if qf.name == "BoardAvbKeyPath" {
+                                                match qf.value.clone() {
+                                                    .Str(s) => avb_paths_append(mut c, s.clone()),
+                                                    _ => (),
+                                                }
+                                            }
+                                        }
+                                    },
+                                    _ => (),
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                } else if pf.name.starts_with("Building") || pf.name.starts_with("ProductBuild") || pf.name.starts_with("ProductUse") {
+                    set_product_var(mut c, lower_key(pf.name.clone()), pf.value.clone())
+                }
+            }
+        },
+        _ => (),
     }
 }
 

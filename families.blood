@@ -35,6 +35,7 @@ pub struct EmitCache {
     pub link_ins: Map<u64, LinkIns>,
     pub static_closure: Map<u64, Vec<(u64, str)>>,
     pub rust_shim_emitted: bool,
+    pub proto_emitted: Map<str, bool>,
     /// Loud-gap ledger: base names emitted as phony stubs
     /// (unknown kind) or in reduced/partial form. Printed by
     /// name in the driver summary — gaps must be named, not
@@ -67,6 +68,7 @@ priv fn new_emit_cache() -> EmitCache {
         link_ins: Map.new<u64, LinkIns>(),
         static_closure: Map.new<u64, Vec<(u64, str)>>(),
         rust_shim_emitted: false,
+        proto_emitted: Map.new<str, bool>(),
         gap_stub: [],
         gap_partial: [],
     }
@@ -3323,7 +3325,11 @@ priv fn cc_object_paths_d_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache,
         return outs
     }
     let (files, refs) = cc_compile_inputs_c(g, idx, c, mut cache)?
+    for (_, stem) in cc_proto_pairs(inst, inst.module, c, files, refs) {
+        outs.push(obj_path(c, inst, "$stem.cc"))
+    }
     for f in files {
+        if f.ends_with(".proto") { continue }
         let rel: str = sanitize_rel(f)
         outs.push("$gd/obj/${rel}.o")
     }
@@ -3441,6 +3447,70 @@ pub fn sanitize_rel(p: str) -> str {
         }
     }
     join_strs(out, "/")
+}
+
+/// The first protoc -I determines the relative path of both outputs.
+priv fn cc_proto_root(m: Module, c: Config) -> str {
+    if struct_bool_field(m.struct_prop("proto"), "canonical_path_from_root", true) {
+        return c.top.clone()
+    }
+    m.dir.clone()
+}
+
+priv fn cc_proto_dirs(inst: Instance, c: Config) -> Vec<str> {
+    let dir: str = "${gen_dir(c, inst)}/gen/proto"
+    let sub: str = rel_to_top(inst.module.dir, cc_proto_root(inst.module, c))
+    if sub.len() > 0 && sub != "." { return ["$dir/$sub", dir.clone()] }
+    [dir.clone()]
+}
+
+/// Share names between compile, whole-static object discovery and exports.
+priv fn cc_proto_pairs(inst: Instance, m: Module, c: Config, files: Vec<str>, refs: Vec<str>) -> Vec<(str, str)> {
+    let sources: Vec<str> = []
+    for src in files.view_of() {
+        if src.ends_with(".proto") { sources.push(src.clone()) }
+    }
+    for src in refs.view_of() {
+        if src.ends_with(".proto") { sources.push(src.clone()) }
+    }
+    if sources.len() == 0 { return [] }
+    let fields: Vec<Prop> = m.struct_prop("proto")
+    let kind: str = struct_str_field(fields, "type")
+    if (kind != "" && kind != "full" && kind != "lite") || struct_str_field(fields, "plugin") != "" { return [] }
+    let root: str = cc_proto_root(m, c)
+    let dir: str = "${gen_dir(c, inst)}/gen/proto"
+    let result: Vec<(str, str)> = []
+    for src in dedup_strs(sources) {
+        let rel: str = rel_to_top(src, root)
+        result.push((src.clone(), "$dir/${strip_file_ext(rel)}.pb"))
+    }
+    result
+}
+
+priv fn emit_cc_protos(mut w: NinjaWriter, inst: Instance, m: Module, c: Config, pairs: Vec<(str, str)>, mut cache: EmitCache) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let fields: Vec<Prop> = m.struct_prop("proto")
+    let flags: Vec<str> = ["-I${cc_proto_root(m, c)}"]
+    for d in struct_list_field(fields, "local_include_dirs") { flags.push("-I${join_fs(m.dir, d)}") }
+    for d in struct_list_field(fields, "include_dirs") { flags.push("-I${join_fs(c.top, d)}") }
+    let compiler: str = c.protoc.clone()
+    let tools: Vec<str> = []
+    if compiler.contains("/") { tools.push(compiler.clone()) }
+    let mode: str = if struct_str_field(fields, "type") == "lite" { "lite:" } else { "" }
+    let count: u64 = 0u64
+    for (src, stem) in pairs.view_of() {
+        // A cc_library may emit both shared and static flavours.
+        if cache.proto_emitted.contains(stem) { continue }
+        cache.proto_emitted.insert(stem.clone(), true)
+        write_edge_imp(mut w, ["$stem.cc", "$stem.h"], "slice_protoc_cpp", [src.clone()], tools.clone(), [
+            Prop { name: "compiler", value: .Str(compiler.clone()) },
+            Prop { name: "outdir", value: .Str("${gen_dir(c, inst)}/gen/proto") },
+            Prop { name: "protoflags", value: .Str(shell_join_flags(flags)) },
+            Prop { name: "mode", value: .Str(mode.clone()) },
+            Prop { name: "dep", value: .Str("$stem.d") },
+        ])?
+        count += 1u64
+    }
+    count
 }
 
 /// (source files, generated inputs) for a CC compile.
@@ -3693,6 +3763,9 @@ priv fn collect_exported_c(g: Graph, dep_idx: u64, c: Config, mut dirs: Vec<str>
     if dep.module.kind == "cc_aconfig_library" {
         push_unique_map(mut dirs, mut dir_seen, "${gen_dir(c, dep)}/include")
     }
+    if dep.module.has_prop("proto") && struct_bool_field(dep.module.struct_prop("proto"), "export_proto_headers", false) {
+        for d in cc_proto_dirs(dep, c) { push_unique_map(mut dirs, mut dir_seen, d) }
+    }
     // cc_library aidl: export_aidl_headers re-exports gen/aidl.
     if dep.module.has_prop("aidl") {
         for af in dep.module.struct_prop("aidl") {
@@ -3764,6 +3837,10 @@ priv fn collect_gen_files_c(g: Graph, dep_idx: u64, c: Config, mut out: Vec<str>
     }
     seen.insert(dep_idx, true)
     let dep: Instance = g.instances[dep_idx]
+    if dep.module.has_prop("proto") && struct_bool_field(dep.module.struct_prop("proto"), "export_proto_headers", false) {
+        let (files, refs) = cc_compile_inputs_c(g, dep_idx, c, mut cache)?
+        for (_, stem) in cc_proto_pairs(dep, dep.module, c, files, refs) { push_unique_str(mut out, "$stem.h") }
+    }
     for r in dep.module.list_prop("export_generated_headers") {
         for o in ref_outputs_c(g, dep.variant, r.clone(), c, mut cache)? {
             push_unique_str(mut out, o.clone())
@@ -3771,7 +3848,7 @@ priv fn collect_gen_files_c(g: Graph, dep_idx: u64, c: Config, mut out: Vec<str>
     }
     for key in ["export_header_lib_headers", "export_static_lib_headers", "export_shared_lib_headers", "whole_static_libs", "static_libs"] {
         for hname in dep.module.list_prop(key) {
-            match find_inst(g, dep.variant, hname.clone(), c) {
+            match find_inst_dep(g, dep_idx, hname.clone(), c) {
                 .Some(hidx) => {
                     collect_gen_files_c(g, hidx, c, mut out, mut seen, mut cache)?
                 },
@@ -3786,7 +3863,7 @@ priv fn collect_gen_files_c(g: Graph, dep_idx: u64, c: Config, mut out: Vec<str>
 /// for use as implicit deps of `m`'s compile edges. Dirs alone
 /// (the `collect_exported_c` contribution) do not order the
 /// producer edge before the consumer's compiles; the files do.
-priv fn exported_gen_files_c(g: Graph, inst: Instance, m: Module, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+priv fn exported_gen_files_c(g: Graph, idx: u64, m: Module, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
     let out: Vec<str> = []
     let seen: Map<u64, bool> = Map.new<u64, bool>()
     let excl_headers: Vec<str> = m.list_prop("exclude_header_libs")
@@ -3803,7 +3880,7 @@ priv fn exported_gen_files_c(g: Graph, inst: Instance, m: Module, c: Config, mut
             if (key == "static_libs" || key == "whole_static_libs") && name_list_contains(excl_static.clone(), dep_name.clone()) {
                 continue
             }
-            match find_inst(g, inst.variant, dep_name.clone(), c) {
+            match find_inst_dep(g, idx, dep_name.clone(), c) {
                 .Some(didx) => {
                     collect_gen_files_c(g, didx, c, mut out, mut seen, mut cache)?
                 },
@@ -4945,6 +5022,21 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             }
         }
     }
+    let (files, refs): (Vec<str>, Vec<str>) = if stanza_paths {
+        cc_compile_inputs_m_c(g, inst, m, c, mut cache)?
+    } else {
+        cc_compile_inputs_c(g, idx, c, mut cache)?
+    }
+    let protos: Vec<(str, str)> = cc_proto_pairs(inst, m, c, files, refs)
+    if protos.len() > 0 {
+        stat.edges += emit_cc_protos(mut w, inst, m, c, protos, mut cache)?
+        cflags_cpp.push("-DGOOGLE_PROTOBUF_NO_RTTI")
+        for d in cc_proto_dirs(inst, c) { cflags_cpp.push("-I$d") }
+        for (_, stem) in protos {
+            files.push("$stem.cc")
+            refs.push("$stem.h")
+        }
+    }
     // Exact-duplicate flags (defaults merge, repeated -I/-D) are
     // dropped keeping first occurrence; order is otherwise kept.
     cflags_c = dedup_strs(cflags_c)
@@ -5050,11 +5142,6 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     let edge_cc: str = cc_tool_for(c, inst.variant)
     let edge_cxx: str = cxx_tool_for(c, inst.variant)
     let edge_sysroot: str = sysroot_flag(c, inst.variant)
-    let (files, refs): (Vec<str>, Vec<str>) = if stanza_paths {
-        cc_compile_inputs_m_c(g, inst, m, c, mut cache)?
-    } else {
-        cc_compile_inputs_c(g, idx, c, mut cache)?
-    }
     for spc in sysprop_gen_cpps.view_of() {
         files.push(spc.clone())
     }
@@ -5087,7 +5174,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     // Re-exported generated headers from cc deps are implicit
     // deps of every compile edge (their dirs already ride the
     // -I flags via exported_dirs_c; the files order the producer).
-    for f in exported_gen_files_c(g, inst, m, c, mut cache)? {
+    for f in exported_gen_files_c(g, idx, m, c, mut cache)? {
         if !(f.ends_with(".c") || is_cpp_source(f)) && !gen_seen.contains(f.clone()) {
             gen_seen.insert(f.clone(), true)
             gen_headers.push(f.clone())
@@ -11480,6 +11567,18 @@ priv fn stub_name_valid(name: str) -> bool {
     name.len() > 0u64
 }
 
+/// Soong's Android.mk bridge gives non-platform install-image
+/// variants a partition suffix (`libc++.vendor`, for example).
+priv fn stub_variant_name(inst: Instance) -> str {
+    let m: Module = inst.module
+    let suffixable: bool = m.bool_prop("vendor_available", false) || m.bool_prop("odm_available", false) || m.bool_prop("product_available", false) || m.bool_prop("ramdisk_available", false) || m.bool_prop("vendor_ramdisk_available", false) || m.bool_prop("recovery_available", false)
+    if suffixable && inst.variant.image.len() > 0u64 {
+        "${inst.base}.${inst.variant.image}"
+    } else {
+        inst.base.clone()
+    }
+}
+
 priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: EmitCache) -> u64 needs { std.sys.Fs } fails { Fault } {
     // Soong's Android-<product>.mk starts here: base_rules.mk
     // requires LOCAL_MODULE_MAKEFILE to name this file.
@@ -11495,10 +11594,17 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         if !stub_name_valid(inst.base.clone()) {
             continue
         }
-        if seen.contains(inst.base) {
+        // Android.mk represents install-image variants as distinct
+        // native modules (native:platform, native:vendor, etc.).
+        // Keeping only the first base-name instance makes vendor
+        // clients appear to link against a platform-only stub in
+        // Kati's partition checks.
+        let image_key: str = if stub_variant_name(inst) != inst.base { inst.variant.image.clone() } else { "" }
+        let stub_key: str = "${inst.base}\u{1}$image_key"
+        if seen.contains(stub_key.clone()) {
             continue
         }
-        seen.insert(inst.base.clone(), true)
+        seen.insert(stub_key, true)
         let outs: Vec<str> = module_outputs_c(g, idx, c, mut cache)?
         // Provider-only / no-output modules get no Make stub
         // (androidmk.go disabled() skips output-less modules).
@@ -11519,7 +11625,8 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
             mmod.dir.clone()
         }
         w.line("LOCAL_PATH := $local_path")?
-        w.line("LOCAL_MODULE := ${inst.base}")?
+        let local_module: str = stub_variant_name(inst)
+        w.line("LOCAL_MODULE := $local_module")?
         w.line("LOCAL_MODULE_CLASS := $mclass")?
         if mclass == "APPS" {
             // app_prebuilt_internal.mk requires a certificate.
@@ -11547,9 +11654,16 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         // product's artifact patterns and fail Kati generation.
         // The real destinations live in Slice's own manifest.
         let installed: str = "${c.out_dir}/soong/ndk/${inst.base}"
+        if local_module != inst.base {
+            installed = "${installed}__${inst.variant.image}"
+        }
         w.line("LOCAL_SOONG_INSTALLED_MODULE := $installed")?
         w.line("LOCAL_SOONG_INSTALL_PAIRS := $primary:$installed")?
         w.line("LOCAL_UNINSTALLABLE_MODULE := true")?
+        if inst.variant.os == "android" {
+            let link_image: str = if inst.variant.image.len() > 0u64 { inst.variant.image.clone() } else { "platform" }
+            w.line("LOCAL_SOONG_LINK_TYPE := native:$link_image")?
+        }
         // Partition bools (androidmk.go fillInEntries).
         if mmod.bool_prop("proprietary", false) {
             w.line("LOCAL_PROPRIETARY_MODULE := true")?
@@ -11557,10 +11671,16 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         if mmod.bool_prop("vendor", false) || mmod.bool_prop("soc_specific", false) {
             w.line("LOCAL_VENDOR_MODULE := true")?
         }
+        if inst.variant.image == "vendor" {
+            w.line("LOCAL_VENDOR_MODULE := true")?
+        }
         if mmod.bool_prop("device_specific", false) {
             w.line("LOCAL_ODM_MODULE := true")?
         }
         if mmod.bool_prop("product_specific", false) {
+            w.line("LOCAL_PRODUCT_MODULE := true")?
+        }
+        if inst.variant.image == "product" {
             w.line("LOCAL_PRODUCT_MODULE := true")?
         }
         if mmod.bool_prop("system_ext_specific", false) {
@@ -11594,10 +11714,60 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         // stubs classify variants differently than the graph
         // does ("not a device module" failures). Plain required
         // accepts cross-side deps either way.
-        let reqs: Vec<str> = []
+        let shared_names: Vec<str> = mmod.list_prop("shared_libs")
+        let static_names: Vec<str> = mmod.list_prop("static_libs")
+        let whole_names: Vec<str> = mmod.list_prop("whole_static_libs")
+        let system_names: Vec<str> = []
+        if mmod.has_prop("system_shared_libs") {
+            system_names = mmod.list_prop("system_shared_libs")
+        } else if is_cc_kind(mmod.kind.clone()) && !mmod.kind.contains("host") {
+            system_names = ["libc".clone(), "libm".clone(), "libdl".clone()]
+        }
+        let stl: str = mmod.str_prop("stl", "")
+        if stl == "" || stl == "libc++" || stl == "c++_shared" {
+            shared_names.push("libc++".clone())
+        }
+        if stl == "libc++_static" || stl == "c++_static" {
+            static_names.push("libc++_static".clone())
+        }
+        let shared_links: Vec<str> = []
+        let static_links: Vec<str> = []
+        let whole_links: Vec<str> = []
         for d in g.deps[idx].view_of() {
             let dep_inst: Instance = g.instances[d]
             let dbase: str = dep_inst.base.clone()
+            if shared_names.contains(dbase.clone()) || system_names.contains(dbase.clone()) {
+                let alias: str = stub_variant_name(dep_inst)
+                if !shared_links.contains(alias.clone()) {
+                    shared_links.push(alias)
+                }
+            }
+            if static_names.contains(dbase.clone()) {
+                let alias2: str = stub_variant_name(dep_inst)
+                if !static_links.contains(alias2.clone()) {
+                    static_links.push(alias2)
+                }
+            }
+            if whole_names.contains(dbase.clone()) {
+                let alias3: str = stub_variant_name(dep_inst)
+                if !whole_links.contains(alias3.clone()) {
+                    whole_links.push(alias3)
+                }
+            }
+        }
+        if shared_links.len() > 0u64 {
+            w.line("LOCAL_SHARED_LIBRARIES := ${join_strs(shared_links, " ")}")?
+        }
+        if static_links.len() > 0u64 {
+            w.line("LOCAL_STATIC_LIBRARIES := ${join_strs(static_links, " ")}")?
+        }
+        if whole_links.len() > 0u64 {
+            w.line("LOCAL_WHOLE_STATIC_LIBRARIES := ${join_strs(whole_links, " ")}")?
+        }
+        let reqs: Vec<str> = []
+        for d in g.deps[idx].view_of() {
+            let dep_inst: Instance = g.instances[d]
+            let dbase: str = stub_variant_name(dep_inst)
             if !reqs.contains(dbase.clone()) {
                 reqs.push(dbase.clone())
             }
@@ -11827,6 +11997,82 @@ priv fn prebuilt_api_dir_version(adir: str, c: Config) -> str {
     major_str
 }
 
+priv fn fsgen_pvar(c: Config, name: str) -> Value {
+    for p in c.product_variables.view_of() {
+        if p.name == name {
+            return p.value.clone()
+        }
+    }
+    .Str("".clone())
+}
+
+priv fn fsgen_pvar_on(c: Config, name: str) -> bool {
+    match fsgen_pvar(c, name.clone()) {
+        .Bool(b) => b,
+        .Str(s) => s == "true" && s.len() > 0u64,
+        _ => false,
+    }
+}
+
+priv fn fsgen_pvar_str(c: Config, name: str) -> str {
+    match fsgen_pvar(c, name.clone()) {
+        .Str(s) => s.clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Int(n) => {
+            let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+            nb.push_i64(n)
+            bytes_to_str(nb)
+        },
+        _ => "",
+    }
+}
+
+priv fn hex_encode(s: str) -> str {
+    let digits: [str] = ["0".clone(), "1".clone(), "2".clone(), "3".clone(), "4".clone(), "5".clone(), "6".clone(), "7".clone(), "8".clone(), "9".clone(), "a".clone(), "b".clone(), "c".clone(), "d".clone(), "e".clone(), "f".clone()]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        out.push_byte(digits[(b / 16u8).to_u64()].byte(0u64))
+        out.push_byte(digits[(b % 16u8).to_u64()].byte(0u64))
+        i += 1u64
+    }
+    bytes_to_str(out)
+}
+
+priv fn fsgen_seg(s: str) -> str {
+    if s == "." || s.len() == 0u64 {
+        return "".clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('-')
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b == '/' { '_' } else { b })
+        i += 1u64
+    }
+    bytes_to_str(out)
+}
+
+priv fn str_dir_part(s: str) -> str {
+    let last: i64 = -1i64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '/' {
+            last = i.to_i64()
+        }
+        i += 1u64
+    }
+    if last < 0i64 {
+        return ".".clone()
+    }
+    if last == 0i64 {
+        return "/".clone()
+    }
+    s[0..last.to_u64()].clone()
+}
+
 /// Emits a `module-info.json` in Kati's shape (subset).
 pub fn emit_module_info(g: Graph, c: Config, path: str) -> u64 needs { std.sys.Fs } fails { Fault } {
     let cache: EmitCache = new_emit_cache()
@@ -11920,6 +12166,7 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
     bases.sort()
     let count: u64 = 0u64
     let first_entry: bool = true
+    let emitted_bases: Map<str, bool> = Map.new<str, bool>()
     for base in bases.view_of() {
         let base_idxs: Vec<u64> = match by_base.lookup(base.clone()) {
             .Some(list) => list,
@@ -11935,11 +12182,37 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
         let target_deps: Vec<str> = []
         let all_deps: Vec<str> = []
         for idx2 in base_idxs {
+            let inst2: Instance = g.instances[idx2]
+            // Android.mk modules are emitted through the Kati bridge,
+            // but Soong's module-info.json contains only Blueprint
+            // modules. Keep Make modules out of this Soong-compat index.
+            if inst2.module.from_mk {
+                continue
+            }
+            // Skip ineligible instances (license/package metadata,
+            // _info_skip companions, HIDL xml companions, VNDK prebuilt
+            // snapshots/bases, bare HIDL core packages) both for rep
+            // selection and aggregation: a skipped instance sharing a
+            // base with a real one (e.g. vndk_prebuilt_shared liblog vs
+            // source liblog, disabled-scope sdk_* companions vs the
+            // prebuilt_apis jar name) must not drop the whole entry.
+            let ik2: str = inst2.module.kind.clone()
+            if ik2 == "license" || ik2 == "license_kind" || ik2 == "package" || ik2 == "vndk_prebuilt_shared" {
+                continue
+            }
+            if inst2.module.str_prop("_companion_backend", "") == "xml" || inst2.module.bool_prop("_info_skip", false) {
+                continue
+            }
+            if inst2.base.contains("ndk_platform") {
+                continue
+            }
+            if (inst2.base.starts_with("android.hidl.base@") || inst2.base.starts_with("android.hidl.manager@")) && !inst2.base.contains("-") && !inst2.base.contains("_") {
+                continue
+            }
             if !have_rep {
                 rep_idx = idx2
                 have_rep = true
             }
-            let inst2: Instance = g.instances[idx2]
             if !variants.contains(variant_key(inst2.variant).clone()) {
                 variants.push(variant_key(inst2.variant))
             }
@@ -12013,6 +12286,7 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
             w.buf.push_str(",\n")
         }
         first_entry = false
+        emitted_bases.insert(base.clone(), true)
         w.buf.push_str("{\"${json_escape(base.clone())}\": {")
         let first_field: bool = true
         first_field = json_write_array_field(mut w, "path", paths.clone(), first_field)
@@ -12079,7 +12353,7 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
     let extra_names: Vec<str> = []
     let extra_seen: Map<str, bool> = Map.new<str, bool>()
     for en in g.info_only.view_of() {
-        if !by_base.contains(en.clone()) && !extra_seen.contains(en.clone()) {
+        if !emitted_bases.contains(en.clone()) && !extra_seen.contains(en.clone()) {
             extra_seen.insert(en.clone(), true)
             extra_names.push(en.clone())
         }
@@ -12192,10 +12466,161 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
             }
         }
     }
+    // fsgen synthesized names (filesystem_creator.go): generated
+    // partition images et al., avb key filegroups, and PRODUCT_COPY_FILES
+    // prebuilt_etc modules (prebuilt_etc_modules_gen.go).
+    {
+        let gen_prefix: str = if c.product.len() > 0u64 { c.product.clone() } else { "soong".clone() }
+        let gen_always: Vec<str> = ["system_image".clone(), "product_image".clone(), "device".clone(), "android_info.prop".clone(), "system_ext_image".clone(), "vendor_image".clone(), "userdata_image".clone(), "vendor_boot_image".clone(), "vendor_boot-test-harness_image".clone(), "recovery-prop.default".clone(), "vendor-build.prop".clone()]
+        for sfx in gen_always {
+            extra_names.push("${gen_prefix}_generated_${sfx}")
+        }
+        // fsgen creates this only when Soong is configured to use a
+        // product-defined system image.
+        if fsgen_pvar_str(c, "product_soong_defined_system_image".clone()).len() > 0u64 {
+            extra_names.push("${gen_prefix}_generated_system_filelist_check_image")
+        }
+        if fsgen_pvar_on(c, "building_ramdisk_image".clone()) {
+            for sfx in ["ramdisk_image".clone(), "debug_ramdisk_image".clone(), "test_harness_ramdisk_image".clone(), "vendor_ramdisk_image".clone(), "vendor_ramdisk-debug_image".clone(), "vendor_ramdisk-test-harness_image".clone(), "vendor_ramdisk-kernel-modules".clone(), "vendor_ramdisk-debug-kernel-modules".clone(), "vendor_ramdisk-test-harness-kernel-modules".clone(), "dtb_img_filegroup".clone()] {
+                extra_names.push("${gen_prefix}_generated_${sfx}")
+            }
+        }
+        if fsgen_pvar_on(c, "building_vbmeta_image".clone()) {
+            extra_names.push("${gen_prefix}_generated_vbmeta_image")
+        }
+        if fsgen_pvar_on(c, "building_system_dlkm_image".clone()) {
+            extra_names.push("${gen_prefix}_generated_system_dlkm_image")
+            extra_names.push("${gen_prefix}_generated_system_dlkm-kernel-modules")
+        }
+        if fsgen_pvar_on(c, "product_build_super_partition".clone()) || fsgen_pvar_on(c, "product_use_dynamic_partitions".clone()) {
+            extra_names.push("${gen_prefix}_generated_super_image")
+        }
+        if fsgen_pvar_on(c, "building_debug_vendor_boot_image".clone()) {
+            extra_names.push("${gen_prefix}_generated_vendor_boot-debug_image")
+        }
+        // avb_key_<hex(path with /→_)> filegroups (skip rsa4096 special case).
+        match fsgen_pvar(c, "board_avb_key_paths".clone()) {
+            .List(kpaths) => {
+                let kseen: Map<str, bool> = Map.new<str, bool>()
+                for kp in kpaths {
+                    match kp {
+                        .Str(kps) => {
+                            if kps.len() > 0u64 && !kseen.contains(kps.clone()) && !kps.ends_with("testkey_rsa4096.pem") {
+                                kseen.insert(kps.clone(), true)
+                                let flat: std.bytes.Bytes = std.bytes.Bytes.new()
+                                let ki: u64 = 0u64
+                                while ki < kps.len() {
+                                    let kb: u8 = kps.byte(ki)
+                                    flat.push_byte(if kb == '/' { '_' } else { kb })
+                                    ki += 1u64
+                                }
+                                extra_names.push("avb_key_${hex_encode(bytes_to_str(flat).clone())}")
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+        // PRODUCT_COPY_FILES prebuilt_etc modules.
+        match fsgen_pvar(c, "product_copy_files".clone()) {
+            .List(entries) => {
+                let seen_dest: Map<str, bool> = Map.new<str, bool>()
+                let bucket_max: Map<str, u64> = Map.new<str, u64>()
+                let bucket_keys: Vec<str> = []
+                let base_counts: Map<str, u64> = Map.new<str, u64>()
+                for ent in entries {
+                    match ent {
+                        .Str(es) => {
+                            let parts: Vec<str> = split_on(es.clone(), ":")
+                            if parts.len() < 2u64 {
+                                continue
+                            }
+                            let src: str = parts[0].clone()
+                            let dest: str = parts[1].clone()
+                            if src.len() == 0u64 || dest.len() == 0u64 || seen_dest.contains(dest.clone()) {
+                                continue
+                            }
+                            seen_dest.insert(dest.clone(), true)
+                            if !exists_f(join_fs(c.top.clone(), src.clone())) {
+                                continue
+                            }
+                            let part: str = if dest.starts_with("recovery/root/") {
+                                "recovery".clone()
+                            } else if dest.starts_with("vendor_dlkm/") {
+                                "vendor_dlkm".clone()
+                            } else if dest.starts_with("vendor_ramdisk/") || dest == "vendor_ramdisk" {
+                                "vendor_ramdisk".clone()
+                            } else if dest.starts_with("system/product/") || dest.starts_with("product/") {
+                                "product".clone()
+                            } else if dest.starts_with("system_ext/") {
+                                "system_ext".clone()
+                            } else if dest.starts_with("vendor/") {
+                                "vendor".clone()
+                            } else if dest.starts_with("system/") {
+                                "system".clone()
+                            } else if dest.starts_with("root/") {
+                                "system".clone()
+                            } else {
+                                "".clone()
+                            }
+                            // fsgen only creates product-copy modules
+                            // when the destination belongs to one of its
+                            // configured partition install roots.
+                            if part.len() == 0u64 {
+                                continue
+                            }
+                            let src_dir: str = str_dir_part(src.clone())
+                            let dest_dir: str = str_dir_part(dest.clone())
+                            let bkey: str = "${part}\u{1}${src_dir}\u{1}${dest_dir}"
+                            let bk2: str = "${bkey}\u{1}${base_part(src.clone())}"
+                            let cur2: u64 = match base_counts.lookup(bk2.clone()) {
+                                .Some(n2) => n2,
+                                .None => 0u64,
+                            }
+                            base_counts.insert(bk2, cur2 + 1u64)
+                            match bucket_max.lookup(bkey.clone()) {
+                                .Some(cur_m) => {
+                                    if cur2 + 1u64 > cur_m {
+                                        bucket_max.insert(bkey.clone(), cur2 + 1u64)
+                                    }
+                                },
+                                .None => {
+                                    bucket_keys.push(bkey.clone())
+                                    bucket_max.insert(bkey.clone(), cur2 + 1u64)
+                                },
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+                for bk in bucket_keys.view_of() {
+                    let bparts: Vec<str> = split_on(bk.clone(), "\u{1}")
+                    if bparts.len() < 3u64 {
+                        continue
+                    }
+                    let bpart: str = bparts[0].clone()
+                    let bsrc: str = bparts[1].clone()
+                    let bdest: str = bparts[2].clone()
+                    let mut_max: u64 = match bucket_max.lookup(bk.clone()) {
+                        .Some(n3) => n3,
+                        .None => 0u64,
+                    }
+                    let idx2: u64 = 0u64
+                    while idx2 < mut_max {
+                        extra_names.push("${bpart}${fsgen_seg(bsrc.clone())}${fsgen_seg(bdest.clone())}-${idx2}")
+                        idx2 += 1u64
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
     let dn: Vec<str> = []
     let dseen: Map<str, bool> = Map.new<str, bool>()
     for en in extra_names.view_of() {
-        if !by_base.contains(en.clone()) && !dseen.contains(en.clone()) {
+        if !emitted_bases.contains(en.clone()) && !dseen.contains(en.clone()) {
             dseen.insert(en.clone(), true)
             dn.push(en.clone())
         }

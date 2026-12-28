@@ -663,6 +663,13 @@ priv fn apply_make_vars_tools(mut c: Config, text: str) -> () {
 /// config values are left untouched.
 priv fn resolve_bare_tools(mut c: Config) -> () needs { std.sys.Fs } {
     let tags: Vec<str> = ["${c.host_os}-${c.host_arch}".clone(), "${c.host_os}-x86".clone()]
+    // Resolve staged Soong tools before fingerprinting so their appearance
+    // invalidates a previous manifest that relied on PATH.
+    for tag in tags.view_of() {
+        let bin: str = join_fs(c.top, "out/host/$tag/bin")
+        if c.aconfig == "aconfig" && exists_f("$bin/aconfig") { c.aconfig = "$bin/aconfig" }
+        if c.protoc == "protoc" && exists_f("$bin/aprotoc") { c.protoc = "$bin/aprotoc" }
+    }
     if !c.cc.contains("/") {
         for tag in tags.view_of() {
             let p: str = scan_tool_bin(c, "prebuilts/clang/host/$tag".clone(), c.cc.clone())

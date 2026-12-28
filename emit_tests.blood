@@ -1724,3 +1724,46 @@ test "large emit uses sequential render path and emits every module" {
         assert text.contains("seqmod2100/o2100.txt")
     }
 }
+
+test "cc proto filegroup compiles and orders whole-static consumers" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        let bp: str = "filegroup { name: \"schemas\", srcs: [\"sub/a.proto\"] }\ncc_library_static { name: \"libschema\", srcs: [\":schemas\"], proto: { type: \"full\", export_proto_headers: true, include_dirs: [\"external/protobuf/src\"] } }\ncc_binary { name: \"reader\", srcs: [\"main.cpp\"], whole_static_libs: [\"libschema\"] }"
+        let text: str = et_emit_graph_text(bp, "/cc-proto.ninja")?
+        assert text.contains("/gen/proto/pkg/sub/a.pb.h: slice_protoc_cpp pkg/sub/a.proto")
+        assert text.contains("-Iexternal/protobuf/src")
+        assert et_line_with2(text, ": slice_cc_cpp ", "a.pb.cc.o").len() > 0
+        assert et_line_with2(text, "main.cpp.o: slice_cc_cpp", "/gen/proto/pkg/sub/a.pb.h").len() > 0
+        assert et_line_with2(text, "-I", "/libschema/gen/proto/pkg").len() > 0
+        assert !text.contains("a.proto.o")
+    }
+}
+
+test "cc lite proto respects module-relative paths and exclusions" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        let bp: str = "cc_library_static { name: \"liblocal\", srcs: [\"sub/b.proto\", \"skip.proto\"], exclude_srcs: [\"skip.proto\"], proto: { type: \"lite\", canonical_path_from_root: false, local_include_dirs: [\"inc\"] } }"
+        let text: str = et_emit_graph_text(bp, "/cc-local.ninja")?
+        assert text.contains("/gen/proto/sub/b.pb.h: slice_protoc_cpp pkg/sub/b.proto")
+        assert text.contains("mode = lite:")
+        assert text.contains("protoflags = -Ipkg -Ipkg/inc")
+        assert !text.contains("skip.pb.")
+    }
+}
+
+test "staged aconfig and aprotoc resolve without overriding configured tools" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tree/out/host/linux-x86/bin")?
+        std.sys.write_text("/tree/out/host/linux-x86/bin/aconfig", "")?
+        std.sys.write_text("/tree/out/host/linux-x86/bin/aprotoc", "")?
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        resolve_bare_tools(mut c)
+        assert c.aconfig == "/tree/out/host/linux-x86/bin/aconfig"
+        assert c.protoc == "/tree/out/host/linux-x86/bin/aprotoc"
+        c.aconfig = "custom-aconfig"
+        c.protoc = "/other/protoc"
+        resolve_bare_tools(mut c)
+        assert c.aconfig == "custom-aconfig"
+        assert c.protoc == "/other/protoc"
+    }
+}

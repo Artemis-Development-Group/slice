@@ -1,13 +1,13 @@
 # Slice — agent handoff
 
 Slice is a from-scratch reimplementation of Android's Soong build
-system, written in [Blood](https://blood-lang.org/) (verified on
-v0.0.23; also builds on 0.0.22). It parses `Android.bp` (+ a native
+system, written in [Blood](https://blood-lang.org/) (pinned to
+v0.0.25). It parses `Android.bp` (+ a native
 `Android.mk` subset), resolves modules/variants/deps, and streams a
 Ninja manifest. Goals: 100% Soong parity, faster than Soong,
 <16 GiB RAM.
 
-## Status (2026-12-25, strict generation DONE; compile-at-scale in progress)
+## Status (2026-12-27, strict generation DONE; parity and compile-at-scale in progress)
 
 Strict full-tree generation is complete on two trees (artemisOS
 no-product, and the `artemis_gsi_a64` build tree at
@@ -17,7 +17,9 @@ here). Kati delegation is fully working (bridges staged under
 `<out>/soong/`, make-only delegation list, `AndroidProducts.mk`
 registry staging, combined wrapper subninjas the Kati manifest).
 
-- `blood check` passes; **283 tests pass** (native).
+- Blood **0.0.25** is now the pinned toolchain; `blood check` passes,
+  **291 tests pass** (native), and `blood build slice.main -o slice`
+  succeeds. `SLICE_VERSION_NUM` is 54.
 - Full-tree GSI cold gen (`slice-full-1mAEX2`, `--force --lenient
   --product artemis_gsi_a64 -j 32`, 15,703 `Android.bp`, 68 `Android.mk`,
   72,631 modules → 149,834 instances, 1,585,200 edges): **2m01.11s wall**,
@@ -30,31 +32,22 @@ registry staging, combined wrapper subninjas the Kati manifest).
   1,535,468 edges + 413 MiB Kati manifest; GSI 7m39s / 9.04 GiB /
   1,578,685 edges. No-op rerun 10.2s. Do not trust timings taken while
   a real Soong/siso build is running — the machine swaps/freezes.
-- Module parity vs Soong (GSI, **actual measured**): **73,664 / 74,761 =
-  98.53% recall, 88.76% precision** (82,988 unique entries, 0 dupes;
-  1,097 missing in `/tmp/opencode/gap_actual.txt`), up from 79.5% recall
-  / 86.6% precision. `.ndk`, `_denylist`, `.docs`, `.xml`, and
-  `droidstubs.api.contribution` are all at **0 remaining**. Remaining
-  1,097: `api.contribution` (316), `stubs.source` (278), `prebuilt_*`
-  (252), `prebuilt_*.stubs*` (176), `other` (47), `wear-sdk*.api.*`
-  (12), `compat_test` (8), `*-tradefed-gen` (8).
-- Module parity vs Soong (artemisOS `sdk_phone64_x86_64`, **actual
-  measured** against the 73,888 `module_name=` tags in
-  `out/soong/build.sdk_phone64_x86_64.{0..9}.ninja`): companion-
-  synthesis campaign (`SLICE_VERSION_NUM` 29) lifts **precision 93.87%
-  → 99.13%** (648 extra) at **99.79% recall** (157 missing), 0 dupes,
-  74,379 `module-info.json` entries, cold gen 1m56s / 8.87 GiB. Fixed
-  (Soong-faithful): aconfig `-aconfig-{java,cc,rust}` companions are no
-  longer Soong modules (`_info_skip`, ~927 gone); AIDL unversioned
-  `-<backend>[-source]` only for `unstable:true`, bare `-V<n>`
-  `_info_skip`; HIDL drops unversioned `-cpp`/`-java`, `-Vx.y-cpp`,
-  `_genc++_sources`, unversioned `-java-constants`, and gates java
-  companions on `gen_java`; `sdk_<scope>_current_*` limited to enabled
-  scopes. Residual extras are stale-reference Dec-21 tree modules
-  (Apollo/Browser/… + RROs), kati/toybox names with no Soong tag, and
-  product-conditional `java_sdk_library` `.xml` / `sdk_*` snapshots.
-  Benchmark reference is the stale Dec-20 shards; regenerate Soong
-  output (or remount `/dev/sda1` for GSI) before chasing the last mile.
+- GSI module names (2026-12-28, December 27 Soong shards):
+  **74,778 / 74,778 matched** (100% recall). Slice emitted 75,063
+  unique names, **99.62% precision** (285 extras). The index is
+  available before Kati runs. The December 28 strict GSI run with
+  `--kati on` failed with 3,437 partition-link errors (2,163 in the prior
+  saved run). Inspect native Make stubs and implicit STL dependencies
+  before treating the older end-to-end strict results as current.
+- Module parity vs mounted Soong shards (SDK, actual measured
+  2026-12-27): **75,095 / 75,095 names matched** (100% recall);
+  Slice emits 75,167 names, so precision is **99.90%** (72 extras).
+  Cold generation took 1m55.06s, peak RSS 8.60 GiB, 1,514,743 edges.
+  The SDK reference predates source edits. Compare the keys in Slice's
+  `module-info.json` against unique `module_name=` tags in the ten
+  `out/soong/build.{product}.{0..9}.ninja` shards. Do not delete extras
+  solely to match a stale reference. An earlier GSI manifest built `liblog` through Ninja (2,975 steps);
+  the immediate rerun reports no work.
 - Compile-at-scale in progress (blockers 82–186): manifest parses
   under ninja; host `liblog.so` builds; device `libc.so` links
   through the bionic bootstrap (whole_static_libs object merging,
@@ -72,22 +65,19 @@ registry staging, combined wrapper subninjas the Kati manifest).
   supported; tools staged from `<top>/out/host`, same contract as
   sysprop_cpp), and rust library output filenames follow Soong's
   exact stem rule (`libapex_manifest_rs.rlib`, not `lib<crate_name>`).
-  Current `apexd` blocker: cc-side proto codegen — host
-  `stats-log-api-gen` (a `tools:` dep of an apexd genrule) needs
-  `protoc --cpp_out` for `libstats_proto_host`'s `.proto` srcs with
-  `export_proto_headers`; Slice has no cc proto support yet (only
-  java `--java_out` and the new rust `--rs_out`). Mini fixtures +
+  C++ protobuf generation now handles full and lite schemas, imported
+  proto depfiles and `export_proto_headers`. On GSI, Ninja generated all
+  329 `libstats_proto_host` schemas and compiled `atom_field_options.pb.cc`
+  and the `stats-log-api-gen` consumer `Collation.cpp`. The immediate
+  rerun had no work. Mini fixtures +
   leaf targets (`mkbootfs`, `fastboot`, `zlib_bench`, `mkbootimg`,
   arm64 `libz.so`) compile. Full-image compilation is NOT yet done.
 - Handoff (2026-12-24): compile smoke loop is `slice --force
   --product artemis_gsi_a64 --top <GSI tree> liblog` (targeted,
   ~1–2 min) then `ninja -f out/combined-artemis_gsi_a64.ninja
   liblog` from the tree root (tools resolve from tree prebuilts;
-  no PATH setup needed). Frontier: `apexd` closure (`rust_protobuf`
-  landed; next: cc-side proto codegen — `protoc --cpp_out` +
-  `export_proto_headers` propagation for `stats-log-api-gen` /
-  `libstats_proto_host` — then generated/proto/rust deps), then
-  java subset. Swarm/subagents are allowed; if used, user requires
+  no PATH setup needed). Continue with the `apexd` closure, then the Java
+  subset. Swarm/subagents are allowed; if used, user requires
   Hy4.1 flash Free on High model only.
 - Git: `origin` = Artemis-Development-Group/slice, commits authored
   as GuestyMC (git config already set). **Never commit
@@ -96,18 +86,18 @@ registry staging, combined wrapper subninjas the Kati manifest).
 
 ## Building & testing Slice
 
-Needs Blood 0.0.23 (Linux/macOS binaries; on Windows use WSL2 Ubuntu)
+Needs Blood 0.0.25 (Linux/macOS binaries; on Windows use WSL2 Ubuntu)
 and Clang 16+ for linking tests/binaries:
 
 ```sh
-PATH="$PWD/.slice-trial/toolchain:/usr/lib64/rocm/llvm/bin:$PATH" blood check
-PATH="$PWD/.slice-trial/toolchain:/usr/lib64/rocm/llvm/bin:$PATH" blood test
-PATH="$PWD/.slice-trial/toolchain:/usr/lib64/rocm/llvm/bin:$PATH" blood build slice.main -o slice
+PATH="$HOME/.blood/toolchains/v0.0.25:/usr/lib64/rocm/llvm/bin:$PATH" blood check
+PATH="$HOME/.blood/toolchains/v0.0.25:/usr/lib64/rocm/llvm/bin:$PATH" blood test
+PATH="$HOME/.blood/toolchains/v0.0.25:/usr/lib64/rocm/llvm/bin:$PATH" blood build slice.main -o slice
 ./slice --help
 ```
 
-On this machine: Blood 0.0.23 lives at `.slice-trial/toolchain/blood`
-(0.0.22 backup in `.slice-trial/toolchain022-backup`); Clang is the
+On this machine: Blood 0.0.25 lives at `~/.blood/toolchains/v0.0.25/blood`;
+Clang is the
 ROCm LLVM in `/usr/lib64/rocm/llvm/bin` (not on PATH by default —
 tests refuse to link without it). Trial outputs go in NEW unique
 dirs under `.slice-trial/`; never reuse an old `artemis-graph-*` out
@@ -154,7 +144,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 | `mk.blood` | `Android.mk` evaluator (`define`/`eval`/`foreach`, restricted `$(shell)` emulator, `inherit-product`, `$(origin)`, `$(file)`) |
 | `emit.blood` | streaming Ninja writer, rules (incl. `slice_hidl`/`slice_cc_as`/`slice_strip`), DP glob matcher, escaping |
 | `families.blood` | per-family emitters (cc incl. stanzas/STL, java/android aapt2→javac→d8→signapk, apex, aidl/hidl, aconfig, rust, python, sh, prebuilt, genrule) + bridge outputs (`EmitCache` threaded through) |
-| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 24), parse cache |
+| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 54), parse cache |
 | `fsx.blood` | fault-converting fs wrappers |
 | `main.blood` logging | `-v` stage banners, `--log FILE` (buffered `Logger`; live tail is stderr/time.log) |
 | `docs/ARCHITECTURE.md` | design + incremental guarantees |
@@ -199,14 +189,11 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 
 Encounter-driven from here — run strict generation + real compiles,
 fix the top blocker, repeat:
-1. ✅ **Strict-mode (non-lenient) full-tree generation** — done
-   (rc=0 on artemisOS + GSI tree, incl. Kati stage). Regression-check
-   with a strict probe after generator changes.
+1. **Strict full-tree generation** passed previously on both trees.
+   Restore the GSI Kati stage after the partition-link regression above.
 2. Compile at scale with the real sysroot/tools — in progress
-   (blockers 82–187 cleared; bionic bootstrap links, `rust_protobuf`
-   codegen + Soong-exact rust output naming landed; the `apexd`
-   closure is the current frontier — next blocker: cc-side proto
-   codegen, `protoc --cpp_out` + `export_proto_headers` propagation).
+   (bionic bootstrap links, Rust and C++ proto generation landed).
+   The `apexd` closure is the current frontier.
    Keep fix-one-blocker-at-a-time: targeted
    gen + `ninja <target>` on the GSI tree, then larger closures.
 3. Edge-parity gaps vs Soong: api-txt synthesis, vndk naming,

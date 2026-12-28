@@ -11,10 +11,12 @@ The goal is feature parity with Soong while being faster and fitting in
 
 ## Status
 
-Slice is at **v0.1** and is developed against Blood **0.0.23**
-(`blood check` clean, **283 `blood test` cases passing**). Strict
-(non-lenient) full-tree generation is **complete** on two trees
-(artemisOS and an `artemis_gsi_a64` build tree): 15,703
+Slice is at **v0.1** and is developed against Blood **0.0.25**
+(`blood check` clean, **291 `blood test` cases passing**). Strict
+(non-lenient) full-tree Slice graph and Ninja emission have been
+reached on two trees (artemisOS and an `artemis_gsi_a64` build tree);
+the current GSI Kati bridge is being checked against partition link
+variants. The GSI tree has 15,703
 `Android.bp` / 68 `Android.mk` files, 72,631 modules → 149,834
 instances incl. synthesized companions, 1,585,200 Ninja edges in a
 **3.3 GiB `build.ninja`** (down from 27 GiB; ~half of Soong's
@@ -24,24 +26,16 @@ the mk-only modules and the Soong-compat outputs
 (`build-<product>.ninja`, `soong/build.ninja`, `combined<suffix>.ninja`,
 `Android-<product>.mk`, `make_vars`, `module-info.json`) that `m`,
 Kati, and atest expect.
-Module-name parity vs Soong on the GSI tree is **98.53% actual recall**
-(73,664 / 74,761 names, **88.76% precision**, 0 duplicates, 1,097
-remaining — see [`docs/ROADMAP.md`](docs/ROADMAP.md) for the exact
-residual buckets).
+On December 28, Slice matched **74,778 of 74,778 GSI module names**
+from the December 27 Soong shards (**100% recall**, **99.62% precision**).
+Slice emitted 75,063 unique names, including 285 extras. This comparison
+uses the Slice index written before Kati delegation. It measures names
+only and does not establish variant, build-edge or compile parity.
 
-On the on-disk `sdk_phone64_x86_64` (artemisOS) tree — benchmarked
-against the 73,888 unique `module_name=` tags in
-`out/soong/build.sdk_phone64_x86_64.{0..9}.ninja` — the companion-
-synthesis campaign (aconfig / AIDL / HIDL / `sdk_<scope>_current_*`
-faithfulness, `SLICE_VERSION_NUM` 29) lifts precision from 93.87% to
-**99.13%** (648 extra) while holding **99.79% recall** (157 missing),
-0 duplicates, 74,379 `module-info.json` entries, cold gen **1m56s** at
-8.87 GiB peak RSS. The residual extra/missing buckets are dominated by
-(a) genuinely-new Dec-21 tree modules absent from the stale Dec-20
-shards (Apollo/Browser/Email/… + their RROs), (b) kati/toybox modules
-that have no Soong shard tag, and (c) product/variant-conditional
-`java_sdk_library` `.xml` / `sdk_<scope>_current_*` snapshots — see
-[`docs/ROADMAP.md`](docs/ROADMAP.md).
+The last SDK comparison against December 24 shards matched 75,095 of
+75,095 names (**100% recall**, **99.90% precision**, 72 extras).
+Earlier artemisOS benchmark figures remain in the
+handoff notes in [`AGENTS.md`](AGENTS.md).
 
 Stage split on the `artemis_gsi_a64` cold gen (`slice-full-1mAEX2`):
 discovery 3.4s, load 0.6s, graph ready 58.7s, emit `build.ninja`
@@ -83,8 +77,7 @@ Blood gotchas, full-tree test procedure).
 
 ## Building Slice
 
-Slice needs the Blood compiler (developed and verified against
-v0.0.23) plus Clang 16+:
+Slice needs the Blood compiler (pinned to v0.0.25) plus Clang 16+:
 
 ```sh
 blood test          # run the test suite
@@ -93,7 +86,7 @@ blood build slice.main -o slice
 ```
 
 > Blood is pre-alpha and changes quickly. Slice is verified against
-> the Blood 0.0.23 API (verified: 283/283 tests pass; also builds with 0.0.22).
+> the Blood 0.0.25 API (291/291 tests pass).
 
 ## Using Slice
 

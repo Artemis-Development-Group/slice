@@ -6,6 +6,19 @@ Items marked ✅ are implemented and tested; everything else is
 planned work, not vapour — the module/property model in `value.blood`
 was designed so each item slots in without restructuring.
 
+## Module-name coverage on 2026-12-28
+
+The GSI comparison against all ten December 27 Soong shards found
+74,778 matches, zero missing names and 285 extras among 75,063 Slice
+names (100% recall, 99.62% precision). This measures the module index
+before Kati delegation. The last SDK comparison used December 24 shards
+and found zero missing names and 72 extras (100% recall, 99.90% precision).
+Both GSI probes produced the same name sets. The strict Kati run failed
+with 3,437 partition-link errors, up from 2,163 in the prior saved run.
+Of these, 1,428 named `libc++` and 1,085 named `libc++demangle`. Check
+how Make adds STL dependencies to native vendor stubs. The older
+measurements below are historical baselines.
+
 ## Implemented in v0.1 (status as of 2026-12-25, 2m01s cold gen & 98.53% actual recall)
 
 - **GSI full-tree benchmark (`artemis_gsi_a64`, `slice-full-1mAEX2`)**:
@@ -137,9 +150,9 @@ was designed so each item slots in without restructuring.
   `rust_protobuf` codegen). `rust_protobuf` now emits real edges
   (protoc + protoc-gen-rs -> `mod_<source_stem>.rs` -> rlib; tools
   staged from `<top>/out/host`) and rust library output filenames
-  follow Soong's exact stem rule; next blocker is cc-side proto
-  codegen (`protoc --cpp_out` + `export_proto_headers` propagation
-  for `stats-log-api-gen`/`libstats_proto_host`).
+  follow Soong's exact stem rule. C++ protobuf generation supports full and
+  lite schemas, root- and module-relative paths, import depfiles and
+  exported headers. Nanopb and custom C++ plugins remain open.
 
 ## Parity work remaining
 
@@ -324,11 +337,17 @@ cc_library aidl sources, symlink-pruned discovery, AIDL cpp companion
 variants, static-closure root fix, `target.linux_*` for Android and
 `native_bridge` squashing are in; `rust_protobuf` codegen (protoc +
 protoc-gen-rs -> mod stem -> rlib, Soong-exact output naming) landed;
-next blocker is cc-side proto codegen (`protoc --cpp_out` +
-`export_proto_headers`). Remaining against this tree:
+the GSI `apexd` probe on 2026-12-28 generated 329 C++ schema pairs
+for `libstats_proto_host`. Ninja compiled `atom_field_options.pb.cc` and
+`stats-log-api-gen`'s `Collation.cpp` in 464 steps. A second run had no
+work. Resolving `prefer: false` native prebuilts to source variants before
+walking the target closure restored `liblog.so` for `libbase`. Ninja then
+planned all 6,758 steps. Slice now discovers staged `aconfig` and `aprotoc`
+under the tree's host tools before computing its fingerprint. The full
+host tool link and device closure remain to verify.
 
-- Finish compile-at-scale: `apexd` closure (cc proto codegen etc),
-  then larger targets (apexd, java/framework subset), fixing emitter
+- Finish compile-at-scale with the `apexd` closure,
+  then the Java/framework subset, fixing emitter
   gaps as they surface (genrule tools, rust links, python/sh,
   header propagation).
 - Close the parity buckets above (api-txt synthesis, vndk

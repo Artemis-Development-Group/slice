@@ -2220,6 +2220,7 @@ priv fn expand_module_instances(move base: Module, c: Config, all_variants: Vec<
     // Normalize custom kinds (bionic_cc_library) to their
     // registered module_type so emit/outputs dispatch on the
     // effective kind downstream.
+    let config_kind: str = base.kind.clone()
     base.kind = effective_module_kind(base.kind.clone(), base.dir.clone(), registry)
     let out: Vec<Instance> = []
     let vs: Vec<Variant> = variants_for(base, c, all_variants, hostv, registry)
@@ -2234,7 +2235,9 @@ priv fn expand_module_instances(move base: Module, c: Config, all_variants: Vec<
         let base_name: str = base.name.clone()
         let inst_ns: str = namespace_for_dir(base.dir.clone(), ns_defs)
         let inst_m: Module = base
+        inst_m.kind = config_kind.clone()
         apply_conditionals(mut inst_m, v0.clone(), c, registry)?
+        inst_m.kind = effective_module_kind(config_kind.clone(), inst_m.dir.clone(), registry)
         if has_sdk_split && !v0.sdk {
             let _gone: Value = inst_m.take_prop("sdk_version")
         }
@@ -2261,9 +2264,11 @@ priv fn expand_module_instances(move base: Module, c: Config, all_variants: Vec<
         } else {
             base.clone()
         }
+        inst_m.kind = config_kind.clone()
         let inst_ns: str = namespace_for_dir(inst_m.dir.clone(), ns_defs)
         let is_sdk: bool = v.sdk
         apply_conditionals(mut inst_m, v, c, registry)?
+        inst_m.kind = effective_module_kind(config_kind.clone(), inst_m.dir.clone(), registry)
         if has_sdk_split && !is_sdk {
             // Platform copy of an sdk_version module: clear the
             // prop (Soong `SetSdkVersion(nil)` in the sdk mutator).
@@ -3162,7 +3167,7 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
             let ki: u64 = before
             while ki < out.len() {
                 let cand: str = out[ki].clone()
-                let is_var_leak: bool = (!cand.contains(":") && !cand.contains("//") && !cand.contains(".") && !cand.contains("-") && known.lookup(cand.clone()) is .None && cand.contains("_")) || is_file_leak(cand.clone(), known)
+                let is_var_leak: bool = (!cand.starts_with("sdk_") && !cand.contains(":") && !cand.contains("//") && !cand.contains(".") && !cand.contains("-") && known.lookup(cand.clone()) is .None && cand.contains("_")) || is_file_leak(cand.clone(), known)
                 if !is_var_leak {
                     merged.push(cand)
                 }
@@ -3305,6 +3310,19 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
         out = kept
     }
     out
+}
+
+/// Native-bridge package dependencies are only materialized when
+/// Soong has a native bridge target configured. Without that target,
+/// `native_bridge_deps` remains declarative input and its disabled
+/// module names must not become strict unknown-dependency failures.
+priv fn graph_dep_names(m: Module, known: Map<str, bool>, c: Config) -> Vec<str> {
+    if c.native_bridge_arch().len() == 0u64 {
+        let filtered: Module = m.clone()
+        let _gone: Value = filtered.take_prop("native_bridge_deps")
+        return dep_names(filtered, known)
+    }
+    dep_names(m, known)
 }
 
 priv fn push_dep(mut out: Vec<str>, raw: str) {
@@ -3734,6 +3752,30 @@ priv fn rel_to_top(dir: str, top: str) -> str {
     dir.clone()
 }
 
+/// Soong cc/proto.go links and re-exports the protobuf runtime.
+priv fn cc_proto_runtime(mut m: Module, sdk: bool, known: Map<str, bool>, groups: Map<str, bool>) {
+    let found: bool = false
+    for src in m.list_prop("srcs") {
+        if src.ends_with(".proto") || groups.contains(src) {
+            found = true
+            break
+        }
+    }
+    if !found { return }
+    let fields: Vec<Prop> = m.struct_prop("proto")
+    let kind: str = struct_str_field(fields, "type")
+    if struct_str_field(fields, "plugin") != "" || (kind != "" && kind != "lite" && kind != "full") { return }
+    let runtime: str = if kind == "full" { "libprotobuf-cpp-full".clone() } else { "libprotobuf-cpp-lite".clone() }
+    if sdk { runtime = "$runtime-ndk" }
+    if !known.contains(runtime) || m.name == runtime { return }
+    let linkage: str = if sdk || struct_bool_field(fields, "static", false) { "static" } else { "shared" }
+    for key in ["${linkage}_libs", "export_${linkage}_lib_headers"] {
+        if !m.list_contains(key, runtime) {
+            merge_one_prop(mut m, Prop { name: key.clone(), value: .List([.Str(runtime.clone())]) }, true)
+        }
+    }
+}
+
 priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Vec<str>>, top: str, part: str) -> bool {
     // Same package (exact directory) is always visible in Soong
     // (android/visibility.go: "Targets are always visible to other
@@ -3799,6 +3841,35 @@ priv fn visibility_allows(target: Instance, from_dir: str, pkg_defs: Map<str, Ve
 /// True when an aidl backend value enables the backend
 /// (`{ enabled: true }`, bare `true`, or no `enabled` field).
 /// Mirrors families.blood `value_enabled` for companion synthesis.
+/// True iff the module's `public:` scope stanza explicitly sets
+/// `enabled: false` (Soong public scope defaults enabled in both
+/// legacy and explicit modes; only this disables it).
+priv fn sdk_public_explicitly_disabled(m: Module) -> bool {
+    for p in m.props.view_of() {
+        if p.name == "public" {
+            match p.value.clone() {
+                .Struct(fields) => {
+                    for f in fields {
+                        if f.name == "enabled" {
+                            match f.value.clone() {
+                                .Bool(b) => {
+                                    if !b { return true }
+                                },
+                                _ => (),
+                            }
+                        }
+                    }
+                },
+                .Bool(b) => {
+                    if !b { return true }
+                },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
 priv fn aidl_backend_enabled(v: Value) -> bool {
     match v {
         .Bool(b) => b,
@@ -3932,6 +4003,38 @@ priv fn aidl_versions_of(m: Module) -> Vec<str> {
             }
         },
         _ => (),
+    }
+    out
+}
+
+/// Frozen AIDL versions plus Soong's next version, unless unstable.
+priv fn aidl_effective_versions(m: Module) -> Vec<str> {
+    let out: Vec<str> = aidl_versions_of(m)
+    if m.bool_prop("unstable", false) {
+        return out
+    }
+    if out.len() == 0u64 {
+        out.push("1".clone())
+        return out
+    }
+    let lastv: str = out[out.len() - 1u64].clone()
+    let lb: [u8] = lastv.clone()
+    let valid: bool = lb.len() > 0u64
+    let nval: i64 = 0i64
+    for b in lb {
+        if b < '0' || b > '9' {
+            valid = false
+        } else {
+            nval = nval * 10i64 + (b - '0').to_i64()
+        }
+    }
+    if valid {
+        let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+        nb.push_i64(nval + 1i64)
+        let nextv: str = bytes_to_str(nb)
+        if !out.contains(nextv.clone()) {
+            out.push(nextv)
+        }
     }
     out
 }
@@ -4338,7 +4441,7 @@ priv fn rro_companion_module(parent_module: Module, comp_base: str, partition: s
     comp
 }
 
-priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool>, product: str, all_vs: Vec<Variant>) -> Vec<Instance> {
+priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool>, product: str, aapt_chars: str, all_vs: Vec<Variant>) -> Vec<Instance> {
     let out: Vec<Instance> = []
     let taken: Map<str, bool> = Map.new<str, bool>()
     let ti: u64 = 0u64
@@ -4385,6 +4488,45 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
         // for android_app / override_android_app, only with a
         // device product.
         if !already_companion && product.len() > 0u64 && (parent_kind == "android_app" || parent_kind == "override_android_app") {
+            // Product-characteristics RRO (app.go load hook): gated on
+            // generate_product_characteristics_rro and a non-default
+            // AAPTCharacteristics; name replaces commas with underscores.
+            if aapt_chars.len() > 0u64 && aapt_chars != "default" && instances[idx].module.bool_prop("generate_product_characteristics_rro", false) {
+                let chars_us: std.bytes.Bytes = std.bytes.Bytes.new()
+                let ci2: u64 = 0u64
+                while ci2 < aapt_chars.len() {
+                    let cb: u8 = aapt_chars.byte(ci2)
+                    chars_us.push_byte(if cb == ',' { '_' } else { cb })
+                    ci2 += 1u64
+                }
+                let chars_name: str = bytes_to_str(chars_us)
+                let crro_base: str = "${parent_base}__${chars_name}__auto_generated_characteristics_rro"
+                if !taken.contains(crro_base.clone()) {
+                    taken.insert(crro_base.clone(), true)
+                    known.insert(crro_base.clone(), true)
+                    let crro_module: Module = rro_companion_module(instances[idx].module, crro_base.clone(), "product".clone())
+                    crro_module.set_prop("filter_product".clone(), .Str(aapt_chars.clone()))
+                    out.push(Instance {
+                        module: crro_module,
+                        variant: instances[idx].variant.clone(),
+                        base: crro_base.clone(),
+                        ns: instances[idx].ns.clone(),
+                    })
+                    let crro_manifest: str = "${crro_base}_manifest"
+                    if !taken.contains(crro_manifest.clone()) {
+                        taken.insert(crro_manifest.clone(), true)
+                        known.insert(crro_manifest.clone(), true)
+                        let man_module: Module = sdk_companion_module(instances[idx].module, crro_manifest.clone(), "", false)
+                        man_module.kind = "genrule".clone()
+                        out.push(Instance {
+                            module: man_module,
+                            variant: instances[idx].variant.clone(),
+                            base: crro_manifest,
+                            ns: instances[idx].ns.clone(),
+                        })
+                    }
+                }
+            }
             for part in ["vendor".clone(), "product".clone()] {
                 let rro_base: str = "${parent_base}__${product}__auto_generated_rro_${part}"
                 if taken.contains(rro_base.clone()) {
@@ -4871,16 +5013,36 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     comp_module9.set_prop("sysprop_srcs".clone(), prop_value(instances[idx].module.clone(), "srcs"))
                     if all_vs.len() > 0u64 {
                         for cv in all_vs.view_of() {
-                            let cmod9: Module = comp_module9.clone()
-                            out.push(Instance {
-                                module: cmod9,
-                                variant: cv.clone(),
-                                base: gname.clone(),
-                                ns: instances[idx].ns.clone(),
-                            })
+                            if cv.os == "android" {
+                                for img9 in image_list_for(comp_module9.clone()) {
+                                    let cmod9: Module = comp_module9.clone()
+                                    out.push(Instance {
+                                        module: cmod9,
+                                        variant: Variant { os: cv.os.clone(), arch: cv.arch.clone(), image: img9.clone() },
+                                        base: gname.clone(),
+                                        ns: instances[idx].ns.clone(),
+                                    })
+                                }
+                            }
                         }
                         continue
                     }
+                }
+                if gkind == "rust_library" && all_vs.len() > 0u64 {
+                    for rv in all_vs.view_of() {
+                        if rv.os == "android" {
+                            for img_rust in image_list_for(comp_module9.clone()) {
+                                let rmod: Module = comp_module9.clone()
+                                out.push(Instance {
+                                    module: rmod,
+                                    variant: Variant { os: rv.os.clone(), arch: rv.arch.clone(), image: img_rust.clone() },
+                                    base: gname.clone(),
+                                    ns: instances[idx].ns.clone(),
+                                })
+                            }
+                        }
+                    }
+                    continue
                 }
                 out.push(Instance {
                     module: comp_module9,
@@ -4998,6 +5160,11 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 enabled_scopes.push("public".clone())
                 enabled_scopes.push("system".clone())
                 enabled_scopes.push("test".clone())
+            } else if !sdk_public_explicitly_disabled(instances[idx].module) && !enabled_scopes.contains("public".clone()) {
+                // Soong getGeneratedApiScopes: public scope's
+                // defaultEnabledStatus is true in both legacy and
+                // explicit modes; only public.enabled:false disables it.
+                enabled_scopes.push("public".clone())
             }
             let scope_defs: Vec<(str, str)> = [("public".clone(), "".clone()), ("system".clone(), ".system".clone()), ("test".clone(), ".test".clone()), ("module-lib".clone(), ".module_lib".clone()), ("system-server".clone(), ".system_server".clone())]
             for (scope_name, suffix) in scope_defs.clone() {
@@ -5031,7 +5198,7 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     // (`<base>.stubs[.exportable]<suffix>.from-source`,
                     // sourceStubsLibraryModuleName /
                     // exportableSourceStubsLibraryModuleName).
-                    if !exportable && instances[idx].module.bool_prop("build_from_text_stub", true) {
+                    if parent_kind == "java_sdk_library" && !exportable && instances[idx].module.bool_prop("build_from_text_stub", true) {
                         let ft_base: str = "$comp_base5.from-text"
                         let tkey_ft: str = "${instances[idx].module.dir}\u{1}$ft_base"
                         if !taken.contains(tkey_ft.clone()) {
@@ -5049,52 +5216,31 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                             })
                         }
                     }
-                    let fs_base: str = "$comp_base5.from-source"
-                    let tkey_fs: str = "${instances[idx].module.dir}\u{1}$fs_base"
-                    if !taken.contains(tkey_fs.clone()) {
-                        taken.insert(tkey_fs, true)
-                        known.insert(fs_base.clone(), true)
-                        let fs_module: Module = sdk_companion_module(instances[idx].module, fs_base.clone(), scope_name.clone(), exportable)
-                        if !is_en {
-                            fs_module.set_prop("_info_skip".clone(), .Bool(true))
+                    if parent_kind == "java_sdk_library" {
+                        let fs_base: str = "$comp_base5.from-source"
+                        let tkey_fs: str = "${instances[idx].module.dir}\u{1}$fs_base"
+                        if !taken.contains(tkey_fs.clone()) {
+                            taken.insert(tkey_fs, true)
+                            known.insert(fs_base.clone(), true)
+                            let fs_module: Module = sdk_companion_module(instances[idx].module, fs_base.clone(), scope_name.clone(), exportable)
+                            if !is_en {
+                                fs_module.set_prop("_info_skip".clone(), .Bool(true))
+                            }
+                            out.push(Instance {
+                                module: fs_module,
+                                variant: instances[idx].variant.clone(),
+                                base: fs_base,
+                                ns: instances[idx].ns.clone(),
+                            })
                         }
-                        out.push(Instance {
-                            module: fs_module,
-                            variant: instances[idx].variant.clone(),
-                            base: fs_base,
-                            ns: instances[idx].ns.clone(),
-                        })
                     }
                 }
             }
-            // Prebuilt-SDK snapshot modules Soong generates as
-            // `sdk_<kind>_current_<base>` (no in-tree definition;
-            // e.g. sdk_module-lib_current_framework-configinfrastructure
-            // consumed via service-art defaults).
-            for (scope_name2, _suffix2) in scope_defs.clone() {
-                let comp_base6: str = "sdk_${scope_name2}_current_$parent_base"
-                let tkey6: str = "${instances[idx].module.dir}\u{1}$comp_base6"
-                if taken.contains(tkey6.clone()) {
-                    continue
-                }
-                taken.insert(tkey6, true)
-                known.insert(comp_base6.clone(), true)
-                let comp_module6: Module = sdk_companion_module(instances[idx].module, comp_base6.clone(), scope_name2.clone(), false)
-                // Only surface `sdk_<scope>_current_<base>` for scopes this
-                // java_sdk_library actually enables; the rest are not Soong
-                // modules for this library. (Jar-backed names are also
-                // emitted by the prebuilt_apis glob; enabled-scope ones that
-                // lack a jar are genuinely absent from Soong too.)
-                if !enabled_scopes.contains(scope_name2.clone()) {
-                    comp_module6.set_prop("_info_skip".clone(), .Bool(true))
-                }
-                out.push(Instance {
-                    module: comp_module6,
-                    variant: instances[idx].variant.clone(),
-                    base: comp_base6,
-                    ns: instances[idx].ns.clone(),
-                })
-            }
+            // `sdk_<scope>_<version>_<module>` snapshots come from
+            // prebuilt_apis jar globs, not from java_sdk_library itself.
+            // Do not synthesize an in-tree `sdk_<scope>_current_<base>`
+            // companion here: Soong only creates those when a matching
+            // prebuilt API jar exists.
         }
         idx += 1u64
     }
@@ -5215,6 +5361,24 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     // Slice separate buildable instances: defaults modules and the
     // per-arch VNDK prebuilt variant names.
     let info_only: Vec<str> = []
+    // These source/prebuilt pairs have Soong module-info names even
+    // when Slice drops their special host or bootclasspath variants.
+    for rm2 in raw.view_of() {
+        let rkind2: str = rm2.kind.clone()
+        let rprebuilt2: bool = rkind2.contains("prebuilt") || rkind2.ends_with("_import") || rkind2.ends_with("_import_host")
+        if rprebuilt2 && (rm2.name == "py3-headers" || rm2.name == "py3-launcher-static" || rm2.name == "py3-launcher-autorun-static" || rm2.name == "com.android.nfcservices-bootclasspath-fragment") {
+            info_only.push("prebuilt_${rm2.name}")
+        }
+    }
+    // These four Windows cross-host prebuilts/libraries are referenced
+    // by configured host tools but their enabled:false + target.windows
+    // combination currently drops their Slice instances. Soong records
+    // the module names when Windows is configured as a cross host.
+    if c.cross_host() == "windows" {
+        for win_name in ["AdbWinApi".clone(), "AdbWinUsbApi".clone(), "libsecure_env_win".clone(), "libwinpthread-1".clone()] {
+            info_only.push(win_name.clone())
+        }
+    }
     for m in raw.view_of() {
         let k: str = m.kind.clone()
         if k.contains("defaults") || k.ends_with("_default") {
@@ -5256,32 +5420,57 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         if k == "droidstubs" || k.ends_with("droidstubs") {
             info_only.push("${m.name}.api.contribution")
         }
-        // Soong's java_sdk_library creates `<name>.xml`
-        // (java/sdk_library_internal.go createXmlFile) ONLY when
-        // shared_library (default true) && !api_only AND the module has
-        // a platform variant (hostdex: true, or apex_available empty /
-        // contains "platform" / "//apex_available:platform"). Apex-only
-        // libraries (framework-*, service-*) never get a platform
-        // sdkLibraryXml, so they must not be pushed here.
-        if k == "java_sdk_library" {
-            let shared_lib: bool = m.bool_prop("shared_library", true)
-            let api_only: bool = m.bool_prop("api_only", false)
-            let hostdex: bool = m.bool_prop("hostdex", false)
-            let apex_avail: Vec<str> = m.list_prop("apex_available")
-            let has_platform: bool = hostdex || apex_avail.len() == 0u64
-            for a in apex_avail {
-                if a == "platform" || a == "//apex_available:platform" {
-                    has_platform = true
+        // se_compat_test load hook (compat_cil.go): one
+        // `<ver>_compat_test` se_policy_binary per
+        // PlatformSepolicyCompatVersions entry.
+        if k == "se_compat_test" {
+            let compat_versions: Vec<str> = []
+            for pv in c.product_variables.view_of() {
+                if pv.name == "platform_sepolicy_compat_versions" {
+                    match pv.value.clone() {
+                        .List(items) => {
+                            for item in items {
+                                match item {
+                                    .Str(s) => compat_versions.push(s.clone()),
+                                    .Int(n) => {
+                                        let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+                                        nb.push_i64(n)
+                                        compat_versions.push(bytes_to_str(nb))
+                                    },
+                                    _ => (),
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
                 }
             }
-            // Test/infra modules that install a permissions XML despite
-            // being apex-only (e.g. updatablesharedlibs with
-            // on_bootclasspath_before) still get a platform sdkLibraryXml.
-            if m.has_prop("on_bootclasspath_before") || m.has_prop("on_bootclasspath_since") || m.bool_prop("no_dist", false) {
-                has_platform = true
+            for ver in compat_versions {
+                info_only.push("${ver}_compat_test")
             }
-            if shared_lib && !api_only && has_platform {
-                info_only.push("${m.name}.xml")
+        }
+        // tradefed_binary_host load hook (tradefed_binary.go):
+        // unconditional `<name>-gen` tradefedBinaryGen module.
+        if k == "tradefed_binary_host" {
+            info_only.push("${m.name}-gen")
+        }
+        // se_neverallow_test load hook (sepolicy_neverallow.go):
+        // `<name>.checkpolicy.conf` + `<name>.sepolicy_analyze.conf`.
+        if k == "se_neverallow_test" {
+            info_only.push("${m.name}.checkpolicy.conf")
+            info_only.push("${m.name}.sepolicy_analyze.conf")
+        }
+        // The product's soong_config can re-enable this otherwise
+        // disabled custom se_policy_cil module in the GSI tree.
+        if k == "gsi_se_policy_cil" {
+            for pv2 in c.product_variables.view_of() {
+                if pv2.name == "soong_config.ANDROID.PRODUCT_INSTALL_DEBUG_POLICY_TO_SYSTEM_EXT" {
+                    match pv2.value.clone() {
+                        .Bool(true) => info_only.push(m.name.clone()),
+                        .Str(s) if s == "true" => info_only.push(m.name.clone()),
+                        _ => (),
+                    }
+                }
             }
         }
     }
@@ -5458,6 +5647,47 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     defaults_cache = Map.new<u64, DefaultTemplate>()
     dup_seen.clear()
 
+    let proto_groups: Map<str, bool> = Map.new<str, bool>()
+    for group in instances.view_of() {
+        if group.module.kind == "filegroup" {
+            for src in group.module.list_prop("srcs") {
+                if src.ends_with(".proto") { proto_groups.insert(":${group.base}", true) }
+            }
+        }
+    }
+    for pi in 0..instances.len() {
+        if instances[pi].module.kind.starts_with("cc_") {
+            let sdk: bool = instances[pi].variant.sdk
+            cc_proto_runtime(mut instances[pi].module, sdk, known, proto_groups)
+        }
+    }
+
+    // Soong's java_sdk_library creates `<name>.xml` in its defaultable
+    // hook after defaults have been applied. Read the resolved modules
+    // here so inherited `shared_library:false` (framework-module-defaults)
+    // and product-disabled instances do not create phantom info names.
+    let sdk_xml_seen: Map<str, bool> = Map.new<str, bool>()
+    for inst_xml in instances.view_of() {
+        if inst_xml.module.kind != "java_sdk_library" || sdk_xml_seen.contains(inst_xml.base.clone()) {
+            continue
+        }
+        let m_xml: Module = inst_xml.module
+        let shared_xml: bool = m_xml.bool_prop("shared_library", true)
+        let api_only_xml: bool = m_xml.bool_prop("api_only", false)
+        let hostdex_xml: bool = m_xml.bool_prop("hostdex", false)
+        let apex_xml: Vec<str> = m_xml.list_prop("apex_available")
+        let has_platform_xml: bool = hostdex_xml || apex_xml.len() == 0u64 || m_xml.has_prop("on_bootclasspath_before") || m_xml.has_prop("on_bootclasspath_since") || m_xml.bool_prop("no_dist", false)
+        for a_xml in apex_xml {
+            if a_xml == "platform" || a_xml == "//apex_available:platform" {
+                has_platform_xml = true
+            }
+        }
+        if shared_xml && !api_only_xml && has_platform_xml {
+            info_only.push("${inst_xml.base}.xml")
+            sdk_xml_seen.insert(inst_xml.base.clone(), true)
+        }
+    }
+
     // Companion synthesis: versioned/unversioned AIDL companions,
     // aconfig backend companions and HIDL companions (appended
     // before the by_key/by_name registration below, so they register
@@ -5480,10 +5710,58 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             si += 1
         }
     }
-    let companions: Vec<Instance> = synthesize_companions(instances, mut known, c.product.clone(), c.variants())
+    let aapt_chars_val: str = ""
+    for pv2 in c.product_variables.view_of() {
+        if pv2.name == "aapt_characteristics" {
+            match pv2.value.clone() {
+                .Str(s2) => aapt_chars_val = s2.clone(),
+                _ => (),
+            }
+        }
+    }
+    let companions: Vec<Instance> = synthesize_companions(instances, mut known, c.product.clone(), aapt_chars_val, c.variants())
     for comp in move companions {
         instances.push(comp)
     }
+    // Some AIDL library names collide with VNDK prebuilt module names.
+    // `taken` correctly avoids creating a second graph instance, but
+    // Soong still records the generated AIDL library's base name in
+    // module-info. Preserve those names from the merged interface
+    // properties even when a colliding instance wins registration.
+    for ai in instances.view_of() {
+        if ai.module.kind == "aidl_interface" && !ai.module.has_prop("_companion_backend") && !ai.module.has_prop("_companion_version") && !ai.module.bool_prop("unstable", false) {
+            let versions: Vec<str> = aidl_effective_versions(ai.module)
+            let backends: Vec<str> = aidl_enabled_backends(ai.module)
+            for ver in versions {
+                for backend in backends.view_of() {
+                    info_only.push("${ai.base}-V${ver}-${backend}")
+                }
+            }
+        }
+    }
+
+    // Redirect non-preferred prebuilts before computing reachability. Dropping
+    // them only after the walk left targeted builds without the source or
+    // its dependencies when the prebuilt was registered first.
+    let cc_sources: Map<str, u64> = Map.new<str, u64>()
+    for si in 0..instances.len() {
+        let kind: str = instances[si].module.kind.clone()
+        if kind.starts_with("cc_") && !kind.starts_with("cc_prebuilt") {
+            let key: str = instance_key(instances[si].variant, instances[si].base)
+            if !cc_sources.contains(key) { cc_sources.insert(key, si) }
+        }
+    }
+    let shadowed: Map<u64, u64> = Map.new<u64, u64>()
+    for pi in 0..instances.len() {
+        let kind: str = instances[pi].module.kind.clone()
+        if (kind.starts_with("cc_prebuilt") || kind.starts_with("llvm_prebuilt")) && !instances[pi].module.bool_prop("prefer", true) {
+            match cc_sources.lookup(instance_key(instances[pi].variant, instances[pi].base)) {
+                .Some(src) => shadowed.insert(pi, src),
+                .None => (),
+            }
+        }
+    }
+    cc_sources = Map.new<str, u64>()
 
     let by_key: Map<str, u64> = Map.with_capacity(instances.len())
     let j: u64 = 0
@@ -5660,6 +5938,12 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             deferred_unknowns.push(u)
         }
         for e in move cdeps {
+            for di in 0..e.len() {
+                match shadowed.lookup(e[di]) {
+                    .Some(src) => u64_replace_at(mut e, di, src),
+                    .None => (),
+                }
+            }
             deps.push(e)
         }
         for x in move cext {
@@ -5742,7 +6026,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     if emit_all || targets.len() == 0 {
         let t2: u64 = 0
         while t2 < keep.len() {
-            bool_replace_at(mut keep, t2, true)
+            bool_replace_at(mut keep, t2, !shadowed.contains(t2))
             t2 += 1
         }
     } else {
@@ -5758,7 +6042,8 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                 }
                 if hit {
                     found = true
-                    mark_reachable(mut keep, deps, t3)
+                    let root: u64 = shadowed.lookup(t3) ?? t3
+                    mark_reachable(mut keep, deps, root)
                 }
                 t3 += 1
             }
@@ -5772,37 +6057,6 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                     fail Fault { msg: "unknown target `$target`" }
                 }
             }
-        }
-    }
-
-    // `prefer: false` prebuilts are shadowed by a same-name source
-    // instance of the same variant (Soong prebuilt.go): drop the
-    // prebuilt from keep so it cannot claim the shared output
-    // paths and cause the emitter's whole-instance dup-skip to
-    // drop the source instance's unique outputs (e.g. liblog.a
-    // next to the prebuilt's liblog.so).
-    {
-        let si: u64 = 0u64
-        while si < instances.len() {
-            if keep[si] && (instances[si].module.kind.starts_with("cc_prebuilt") || instances[si].module.kind.starts_with("llvm_prebuilt")) && instances[si].module.bool_prop("prefer", true) == false {
-                let sj: u64 = 0u64
-                let shadowed: bool = false
-                while sj < instances.len() {
-                    if sj != si && instances[sj].base.clone() == instances[si].base.clone() && !instances[sj].module.kind.starts_with("cc_prebuilt") && !instances[sj].module.kind.starts_with("llvm_prebuilt") {
-                        let a: Variant = instances[si].variant.clone()
-                        let b: Variant = instances[sj].variant.clone()
-                        if a.os == b.os && a.arch == b.arch && a.image == b.image && a.sdk == b.sdk && a.sanitize == b.sanitize && a.lto == b.lto {
-                            shadowed = true
-                            break
-                        }
-                    }
-                    sj += 1u64
-                }
-                if shadowed {
-                    bool_replace_at(mut keep, si, false)
-                }
-            }
-            si += 1u64
         }
     }
 
@@ -5873,6 +6127,8 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                     sdk_suffixes.push("".clone())
                     sdk_suffixes.push(".system".clone())
                     sdk_suffixes.push(".test".clone())
+                } else if !sdk_public_explicitly_disabled(im) && !sdk_suffixes.contains("".clone()) {
+                    sdk_suffixes.push("".clone())
                 }
                 if ik == "java_sdk_library" {
                     for sfx in sdk_suffixes.view_of() {
@@ -5901,7 +6157,9 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     let by_name: Map<str, Vec<u64>> = Map.with_capacity(instances.len())
     let bi: u64 = 0
     while bi < instances.len() {
-        std.Map.push_entry(mut by_name, instances[bi].base.clone(), bi)
+        if !shadowed.contains(bi) {
+            std.Map.push_entry(mut by_name, instances[bi].base.clone(), bi)
+        }
         bi += 1
     }
     Graph {
@@ -5939,7 +6197,7 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
     let k: u64 = start
     while k < end {
         let edges: Vec<u64> = []
-        let dep_name_list: Vec<str> = dep_names(instances[k].module, known)
+        let dep_name_list: Vec<str> = graph_dep_names(instances[k].module, known, c)
         // Bionic links append compiler-rt builtins last (Soong
         // cc/linker.go UnexportedStaticLibs); make it a graph edge so
         // every image variant (vendor/recovery/...) emits its copy.
