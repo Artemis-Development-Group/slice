@@ -8,8 +8,8 @@ was designed so each item slots in without restructuring.
 
 ## Android 11 readiness
 
-The Android 11 `aosp_n112` probe now evaluates 1,676 Android.mk files
-and loads 21,653 modules across Make and 6,159 Blueprint files. Inline
+The Android 11 `aosp_n112` probe now evaluates 1,691 Android.mk files
+and loads 22,053 modules across Make and 6,159 Blueprint files. Inline
 Make eval handling fixes the repeated expansion that previously took
 more than 6 GB. Targeted strict generation for `liblog` took 6.73 seconds
 and peaked at 312,368 KiB sampled RSS. This measures the targeted run only.
@@ -22,13 +22,18 @@ other Android build is active. Use fresh output for each cold probe.
 
 ```sh
 D=$(mktemp -d "$PWD/.slice-trial/strict9-eleven-XXXXXX")
-nice -n 10 ./slice --force -v --product aosp_n112 -j 12 --kati on   --config "$T/out-n112/soong/soong.variables" --top "$T" --out "$D/out" liblog &&
+nice -n 10 ./slice --force -v --product aosp_n112 -j 12 --kati on \
+  --config "$T/out-n112/soong/soong.variables" --top "$T" --out "$D/out" liblog &&
   (cd "$T" && nice -n 10 ninja -f "$D/out/combined-aosp_n112.ninja" liblog)
 ```
 
-Without the target, strict resolution stops at a missing Wi-Fi CA
-certificate module. Full Kati generation and image compilation remain
-unverified. Keep Soong for production builds.
+Omit the trailing target from the Slice command to exercise full Kati
+integration. Android 11 uses the first Android.mk in each subtree,
+including distinct symlink paths to shared board selectors. Slice's
+312-entry Make list matches the product's Soong list byte for byte.
+The graph now includes individual CA certificate prebuilts, test helper
+APKs and Java test helper JARs. Tradefed still lacks generated suite
+metadata. Full image compilation remains unverified.
 
 ## Module-name coverage on 2026-12-28
 

@@ -1057,7 +1057,7 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
         }
         return aouts
     }
-    if kind == "android_app" || kind == "android_test" || kind == "android_robolectric_test" {
+    if kind == "android_app" || kind == "android_test" || kind == "android_test_helper_app" || kind == "android_robolectric_test" {
         let outs: Vec<str> = ["${gen_dir(c, inst)}/${inst.base}.apk"]
         // Declared aapt2 splits are module outputs alongside the
         // main apk (emit_android_c emits one link edge per split).
@@ -1073,7 +1073,7 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
     if kind == "java_aconfig_library" {
         return [java_jar_path(c, inst)]
     }
-    if kind == "java_binary" || kind == "java_binary_host" {
+    if kind == "java_binary" || kind == "java_binary_host" || kind == "tradefed_binary_host" {
         // Device java_binary's output jar is the dex jar (Soong
         // installable => compileDex); host variants keep the
         // .class jar. The wrapper script follows the jar.
@@ -1083,9 +1083,9 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
         }
         return [java_jar_path(c, inst), java_binary_wrapper_path(c, inst)]
     }
-    if kind == "java_library" || kind == "java_library_host" || kind == "java_library_static" || kind == "java_test" || kind == "java_test_host" {
+    if kind == "java_library" || kind == "java_library_host" || kind == "java_library_static" || kind == "java_test" || kind == "java_test_host" || kind == "java_test_helper_library" {
         let jouts: Vec<str> = [java_jar_path(c, inst)]
-        if (kind == "java_library" || kind == "java_library_static") && compile_dex_enabled(m) && java_is_device(c, inst) {
+        if java_library_dex(m, c) && java_is_device(c, inst) {
             jouts.push(java_dex_jar_path(c, inst))
         }
         return jouts
@@ -2660,6 +2660,11 @@ pub fn prebuilt_install_dir(c: Config, inst: Instance) -> str {
     let m: Module = inst.module
     let install_root: str = std.path.join(c.out_dir, "slice/install")
     let sub: str = first_nonempty(m.str_prop("relative_install_path", ""), first_nonempty(m.str_prop("sub_dir", ""), etc_subdir(m.kind.clone())))
+    if c.platform_sdk_version == "30" && (m.kind == "prebuilt_etc" || m.kind == "prebuilt_etc_host") {
+        let base: str = if m.kind == "prebuilt_etc_host" { "host" } else { partition_of(m) }
+        let relative: str = first_nonempty(m.str_prop("relative_install_path", ""), m.str_prop("sub_dir", ""))
+        return join_fs(join_fs(join_fs(install_root, base), "etc"), relative)
+    }
     join_fs(join_fs(install_root, partition_of(m)), sub)
 }
 
@@ -4566,7 +4571,7 @@ priv fn emit_instance_inner_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config,
     if kind == "all_aconfig_declarations" {
         return emit_all_aconfig_c(mut w, g, idx, c, mut cache)?
     }
-    if kind == "android_library" || kind == "android_app" || kind == "android_test" || kind == "android_robolectric_test" {
+    if kind == "android_library" || kind == "android_app" || kind == "android_test" || kind == "android_test_helper_app" || kind == "android_robolectric_test" {
         return emit_android_c(mut w, g, idx, c, mut cache)?
     }
     if kind == "android_app_certificate" {
@@ -4579,7 +4584,7 @@ priv fn emit_instance_inner_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config,
         stat2.edges += 1u64
         return stat2
     }
-    if kind.starts_with("java_") || kind.starts_with("android_") {
+    if kind.starts_with("java_") || kind.starts_with("android_") || kind == "tradefed_binary_host" {
         return emit_java_c(mut w, g, idx, c, mut cache)?
     }
     if kind == "genrule" || kind == "gensrcs" || kind.ends_with("_genrule") {
@@ -6814,6 +6819,13 @@ pub fn java_dex_jar_path(c: Config, inst: Instance) -> str {
 /// `compile_dex: true` (dex.go DexProperties.Compile_dex): device
 /// java/android libraries then also produce a dex jar alongside
 /// the classes jar.
+priv fn java_library_dex(m: Module, c: Config) -> bool {
+    if c.platform_sdk_version == "30" && (m.kind == "java_test_helper_library" || m.kind == "java_test") {
+        return m.bool_prop("installable", true) || compile_dex_enabled(m)
+    }
+    (m.kind == "java_library" || m.kind == "java_library_static") && compile_dex_enabled(m)
+}
+
 priv fn compile_dex_enabled(m: Module) -> bool {
     m.bool_prop("compile_dex", false)
 }
@@ -7192,7 +7204,9 @@ priv fn emit_java_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     let jar_path: str = java_jar_path(c, inst)
     let (stat, _jar) = emit_java_jar_c(mut w, g, idx, c, mut cache, jar_path.clone(), no_extra)?
     let gd: str = gen_dir(c, inst)
-    let is_binary: bool = kind == "java_binary" || kind == "java_binary_host"
+    // The suite metadata resources from the Tradefed load hook are still missing.
+    if kind == "tradefed_binary_host" { stat.partial += 1u64 }
+    let is_binary: bool = kind == "java_binary" || kind == "java_binary_host" || kind == "tradefed_binary_host"
     let device: bool = java_is_device(c, inst)
     // Dex (dex.go compileDex via base.go): device modules with
     // compile_dex set, and device java_binary (installable), also
@@ -7201,7 +7215,7 @@ priv fn emit_java_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache
     // the classes jar in module_outputs (except java_binary,
     // whose Soong output jar IS the dex jar) and excluded from
     // compile classpaths by the /dex/ filters above.
-    if device && ((is_binary && kind == "java_binary") || (compile_dex_enabled(m) && (kind == "java_library" || kind == "java_library_static"))) {
+    if device && ((is_binary && kind == "java_binary") || java_library_dex(m, c)) {
         let n: u64 = emit_java_dex_edge_c(mut w, g, idx, c, mut cache, jar_path.clone(), java_dex_jar_path(c, inst))?
         stat.edges += n
     }
@@ -7866,7 +7880,7 @@ priv fn emit_android_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
     let kind: str = m.kind.clone()
     let gd: str = gen_dir(c, inst)
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
-    let is_app: bool = kind == "android_app" || kind == "android_test" || kind == "android_robolectric_test"
+    let is_app: bool = kind == "android_app" || kind == "android_test" || kind == "android_test_helper_app" || kind == "android_robolectric_test"
     if kind == "android_robolectric_test" {
         // Robolectric runner wiring beyond the app pipeline
         // (instrumentation/resources) is not modelled yet.
@@ -7984,7 +7998,7 @@ priv fn emit_android_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
             .Some(didx) => {
                 let dinst: Instance = g.instances[didx]
                 let dkind: str = dinst.module.kind.clone()
-                if dkind == "android_library" || dkind == "android_app" || dkind == "android_test" {
+                if dkind == "android_library" || dkind == "android_app" || dkind == "android_test" || dkind == "android_test_helper_app" {
                     dep_manifests.push(android_fixed_manifest_path(c, dinst))
                     dep_res_pkgs.push(android_package_res_path(c, dinst))
                 }
@@ -11420,19 +11434,19 @@ pub fn make_class(kind: str) -> str {
     if kind == "cc_library" || kind == "cc_library_shared" || kind == "cc_library_host_shared" || kind == "cc_prebuilt_library_shared" || kind == "cc_prebuilt_library" || kind == "cc_aconfig_library" || kind == "rust_library" || kind == "rust_library_shared" || kind == "rust_ffi_shared" || kind == "rust_library_dylib" {
         return "SHARED_LIBRARIES"
     }
-    if kind == "cc_library_static" || kind == "cc_library_host_static" || kind == "cc_prebuilt_library_static" || kind == "rust_library_static" || kind == "cc_library_headers" || kind == "cc_prebuilt_library_headers" {
+    if kind == "cc_object" || kind == "cc_library_static" || kind == "cc_library_host_static" || kind == "cc_prebuilt_library_static" || kind == "rust_library_static" || kind == "cc_library_headers" || kind == "cc_prebuilt_library_headers" {
         if kind.contains("headers") {
             return "STATIC_LIBRARIES"
         }
         return "STATIC_LIBRARIES"
     }
-    if kind == "cc_binary" || kind == "cc_binary_host" || kind == "cc_test" || kind == "cc_test_host" || kind == "cc_benchmark" || kind == "cc_benchmark_host" || kind == "cc_prebuilt_binary" || kind == "cc_object" || kind == "rust_binary" || kind == "rust_test" || kind == "python_binary" || kind == "python_binary_host" || kind == "python_test" || kind == "python_test_host" || kind.starts_with("sh_") {
+    if kind == "cc_binary" || kind == "cc_binary_host" || kind == "cc_test" || kind == "cc_test_host" || kind == "cc_benchmark" || kind == "cc_benchmark_host" || kind == "cc_prebuilt_binary" || kind == "rust_binary" || kind == "rust_test" || kind == "python_binary" || kind == "python_binary_host" || kind == "python_test" || kind == "python_test_host" || kind.starts_with("sh_") {
         return "EXECUTABLES"
     }
-    if kind == "java_library" || kind == "java_library_host" || kind == "java_library_static" || kind == "java_import" || kind == "java_import_host" || kind == "java_binary" || kind == "java_binary_host" || kind == "java_sdk_library" || kind == "java_sdk_library_import" || kind == "java_dex_import" || kind == "java_aconfig_library" || kind == "android_library" || kind == "android_library_import" || kind == "aidl_library" || kind == "aidl_interface" {
+    if kind == "java_library" || kind == "java_library_host" || kind == "java_library_static" || kind == "java_import" || kind == "java_import_host" || kind == "java_binary" || kind == "java_binary_host" || kind == "tradefed_binary_host" || kind == "java_sdk_library" || kind == "java_sdk_library_import" || kind == "java_dex_import" || kind == "java_aconfig_library" || kind == "android_library" || kind == "android_library_import" || kind == "aidl_library" || kind == "aidl_interface" {
         return "JAVA_LIBRARIES"
     }
-    if kind == "android_app" || kind == "android_app_import" || kind == "android_app_set" || kind == "android_test" || kind == "android_test_import" || kind == "android_robolectric_test" || kind == "runtime_resource_overlay" {
+    if kind == "android_app" || kind == "android_app_import" || kind == "android_app_set" || kind == "android_test" || kind == "android_test_helper_app" || kind == "android_test_import" || kind == "android_robolectric_test" || kind == "runtime_resource_overlay" {
         return "APPS"
     }
     if kind == "python_library" || kind == "python_library_host" {
@@ -11444,6 +11458,7 @@ pub fn make_class(kind: str) -> str {
     if kind.contains("static") {
         return "STATIC_LIBRARIES"
     }
+    if kind == "java_test_helper_library" || kind == "java_test_host" || kind == "java_test" { return "JAVA_LIBRARIES" }
     if kind.contains("binary") || kind.contains("test") {
         return "EXECUTABLES"
     }
@@ -11567,6 +11582,23 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
     w.line("LOCAL_MODULE_MAKEFILE := $(lastword $(MAKEFILE_LIST))")?
     w.line("# Generated by Slice. Do not edit.")?
     w.line("SLICE_METADATA_HASH := \\#")?
+    let legacy_bridge: bool = c.platform_sdk_version == "30" && exists_f(join_fs(c.top.clone(), "build/make/core/soong_cc_prebuilt.mk"))
+    if legacy_bridge {
+        let migrated: Vec<str> = []
+        for name in g.info_only.view_of() {
+            if name.ends_with(".ndk") { migrated.push(name[0..name.len() - 4u64].clone()) }
+        }
+        let sdk_libs: Vec<str> = []
+        for candidate in g.instances.view_of() {
+            if (candidate.module.kind == "java_sdk_library" || candidate.module.kind == "java_sdk_library_import") && !candidate.module.has_prop("_stub_scope") {
+                push_unique_str(mut sdk_libs, candidate.base.clone())
+            }
+        }
+        sdk_libs.sort()
+        w.line("JAVA_SDK_LIBRARIES := ${join_strs(sdk_libs, " ")}")?
+        migrated.sort()
+        w.line("NDK_MIGRATED_LIBS := ${join_strs(migrated, " ")}")?
+    }
     let native_bridge: bool = exists_f(join_fs(c.top.clone(), "build/make/core/soong_cc_rust_prebuilt.mk"))
     let seen: Map<str, bool> = Map.new<str, bool>()
     let count: u64 = 0u64
@@ -11575,6 +11607,9 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
             continue
         }
         let inst: Instance = g.instances[idx]
+        // A fallback host variant for internal graph resolution does not
+        // make a device-only product package installable on the host.
+        if legacy_bridge && implicit_host_variant(inst, c) { continue }
         if !stub_name_valid(inst.base.clone()) {
             continue
         }
@@ -11591,7 +11626,9 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         // clients appear to link against a platform-only stub in
         // Kati's partition checks.
         let image_key: str = if stub_variant_name(inst) != inst.base { inst.variant.image.clone() } else { "" }
-        let stub_key: str = "${inst.base}\u{1}$image_key"
+        let sdk_stub: bool = legacy_bridge && inst.variant.sdk && inst.variant.image == "" && is_cc_kind(kind)
+        let image_key_sdk: str = if sdk_stub { "sdk" } else { image_key.clone() }
+        let stub_key: str = "${inst.base}\u{1}$image_key_sdk"
         if seen.contains(stub_key.clone()) {
             continue
         }
@@ -11616,9 +11653,24 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
             mmod.dir.clone()
         }
         w.line("LOCAL_PATH := $local_path")?
-        let local_module: str = stub_variant_name(inst)
+        let local_module: str = if sdk_stub { "${inst.base}.sdk" } else { stub_variant_name(inst) }
         w.line("LOCAL_MODULE := $local_module")?
         w.line("LOCAL_MODULE_CLASS := $mclass")?
+        if legacy_bridge && mclass == "JAVA_LIBRARIES" {
+            let sdk: str = mmod.str_prop("sdk_version", "")
+            let scope: str = mmod.str_prop("_stub_scope", "")
+            if scope.len() > 0u64 && sdk != "none" {
+                sdk = match scope {
+                    "public" => "current",
+                    "system" => "system_current",
+                    "test" => "test_current",
+                    "module-lib" => "module_current",
+                    "system-server" => "system_server_current",
+                    _ => sdk.clone(),
+                }
+            }
+            if sdk.len() > 0u64 { w.line("LOCAL_SDK_VERSION := $sdk")? }
+        }
         if mclass == "APPS" {
             // app_prebuilt_internal.mk requires a certificate.
             // A `:module` certificate reference would inject a
@@ -11651,8 +11703,15 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         // These bridge modules expose built files only. An installed path
         // overrides LOCAL_UNINSTALLABLE_MODULE in base_rules.mk and creates
         // spurious packaging records and dependency edges for each stub.
-        w.line("LOCAL_UNINSTALLABLE_MODULE := true")?
-        if inst.variant.os == "android" {
+        // Android 11 notice_files.mk needs an installed path for apps and executables.
+        let installed_java: bool = mmod.bool_prop("installable", true) && (kind == "java_test_helper_library" || kind == "java_test_host" || kind == "java_test" || kind == "tradefed_binary_host")
+        if !legacy_bridge || (mclass != "EXECUTABLES" && mclass != "APPS" && !installed_java) {
+            w.line("LOCAL_UNINSTALLABLE_MODULE := true")?
+        }
+        if sdk_stub {
+            w.line("SOONG_SDK_VARIANT_MODULES += ${inst.base}")?
+            w.line("LOCAL_SOONG_LINK_TYPE := native:ndk:none:none")?
+        } else if inst.variant.os == "android" {
             let link_image: str = if inst.variant.image.len() > 0u64 { inst.variant.image.clone() } else { "platform" }
             w.line("LOCAL_SOONG_LINK_TYPE := native:$link_image")?
         }
@@ -11783,6 +11842,17 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         let native_class: bool = mclass == "SHARED_LIBRARIES" || mclass == "STATIC_LIBRARIES" || mclass == "EXECUTABLES"
         if native_bridge && native_class && (host_inst || inst.variant.os == "android") && inst.variant.arch != "" {
             w.line("include $(BUILD_SYSTEM)/soong_cc_rust_prebuilt.mk")?
+        } else if legacy_bridge && native_class && (host_inst || inst.variant.os == "android") && inst.variant.arch != "" {
+            w.line("include $(BUILD_SYSTEM)/soong_cc_prebuilt.mk")?
+        } else if legacy_bridge && installed_java {
+            if !host_inst && java_library_dex(mmod, c) {
+                w.line("LOCAL_SOONG_DEX_JAR := ${java_dex_jar_path(c, inst)}")?
+            }
+            w.line("LOCAL_SOONG_CLASSES_JAR := $primary")?
+            w.line("LOCAL_SOONG_HEADER_JAR := $primary")?
+            w.line("include $(BUILD_SYSTEM)/soong_java_prebuilt.mk")?
+        } else if legacy_bridge && mclass == "APPS" {
+            w.line("include $(BUILD_SYSTEM)/soong_app_prebuilt.mk")?
         } else {
             w.line("include $(BUILD_PREBUILT)")?
         }
@@ -11893,7 +11963,7 @@ pub fn emit_make_vars(c: Config, path: str) -> () needs { std.sys.Fs } fails { F
     if exists_f(join_fs(c.top.clone(), "build/make/core/config.mk")) {
         tools.push(("HOST_AR", c.ar.clone()))
         tools.push(("TARGET_AR", c.ar.clone()))
-        tools.push(("SOONG_ZIP", "$(HOST_OUT_EXECUTABLES)/soong_zip"))
+        tools.push(("SOONG_ZIP", if c.platform_sdk_version == "30" { "$(SOONG_HOST_OUT_EXECUTABLES)/soong_zip" } else { "$(HOST_OUT_EXECUTABLES)/soong_zip" }))
     } else {
         tools.push(("AR", c.ar.clone()))
         tools.push(("SOONG_ZIP", c.soong_zip.clone()))

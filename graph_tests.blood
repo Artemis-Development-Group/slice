@@ -2652,3 +2652,27 @@ test "Android 11 HIDL adapters generate wrapper sources, headers and a native li
     assert g.instances[src - 1u64].module.list_prop("out").contains("test/hal/1.0/Atypes.cpp")
     assert gt_find(g.clone(), "test.hal@1.0-adapter-helper_genc++_headers") > 0u64
 }
+
+test "CA bundles expose individual device and host prebuilts and retain required names" {
+    for kind in ["ca_certificates", "ca_certificates_host"] {
+        let bundle: Module = mod1(kind, "bundle", "examples/mini")
+        bundle.set_prop("src_dir", .Str("include"))
+        bundle.set_prop("dest_dir", .Str("security/cacerts"))
+        bundle.set_prop("module_name_prefix", .Str("cert-"))
+        bundle.set_prop("required", strs_value(["existing"]))
+        let modules: Vec<Module> = [bundle]
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("examples/mini/include")?
+            std.sys.write_text("examples/mini/include/mini.h", "")?
+            expand_ca_certificates(mut modules)?
+        }
+        assert modules[0].kind == "phony"
+        assert modules[0].list_prop("required").contains("existing")
+        assert modules[0].list_prop("deps").contains("cert-mini.h")
+        assert modules[1].name == "cert-mini.h"
+        assert modules[1].kind == (if kind == "ca_certificates" { "prebuilt_etc" } else { "prebuilt_etc_host" })
+        assert modules[1].str_prop("src", "") == "include/mini.h"
+        assert modules[1].str_prop("filename", "") == "mini.h"
+        assert modules[1].str_prop("sub_dir", "") == "security/cacerts"
+    }
+}

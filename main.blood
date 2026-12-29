@@ -456,6 +456,12 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { HostMem
     // filter for delegated files can happen before emission.
     let strict_unsupported: bool = emit_all && !c.lenient && unsupported.len() > 0u64
     let kati_will_run: bool = strict_unsupported && c.kati_mode != "off" && kati_program(c).is_some()
+    if kati_will_run && c.platform_sdk_version == "30" {
+        // Android 11 Soong delegates every Make subtree to the first
+        // Android.mk encountered, even when includes are explicit.
+        delegated_dirs = []
+        for mk in mk_files.view_of() { delegated_dirs.push(dir_part(mk.path.clone())) }
+    }
     status(mut lg, "slice: resolving module graph (lenient=${c.lenient})")
     let graph: Graph = build_graph(move modules, c, opts.targets, emit_all)?
     status(mut lg, "slice: graph ready (${graph.instances.len()} instances, ${graph.warnings.len()} warnings, +${std.time.Timer.elapsed_ms(t0)}ms)")
@@ -1420,7 +1426,9 @@ priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.s
             bp.push(fh)
         }
         for fh in move cmk {
-            let key: str = canonical_or_self(fh.path.clone())
+            // Android 11 uses the include path for my-dir. Distinct links
+            // to the same board selector each register a different subtree.
+            let key: str = if c.platform_sdk_version == "30" { fh.path.clone() } else { canonical_or_self(fh.path.clone()) }
             if seen_mk.contains(key) {
                 continue
             }
@@ -2064,6 +2072,7 @@ priv fn load_modules(mut lg: Logger, c: Config, bp_files: Vec<FileHash>, mk_file
             }
         }
     }
+    expand_ca_certificates(mut modules)?
     (modules, unsupported_all, unsupported_dirs)
 }
 
@@ -2276,7 +2285,7 @@ priv fn kati_child_env(c: Config) -> Vec<str> needs { std.sys.Env } {
     out.push("BUILD_USERNAME=$username")
     // The Android ckati prebuilt uses jemalloc. Reclaim idle pages
     // between Make evaluation and Ninja generation, respecting overrides.
-    if std.sys.Env.var("MALLOC_CONF") is .None {
+    if c.platform_sdk_version != "30" && std.sys.Env.var("MALLOC_CONF") is .None {
         out.push("MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0")
     }
     out.push(if had_build_number { "HAS_BUILD_NUMBER=true" } else { "HAS_BUILD_NUMBER=false" })
@@ -2399,6 +2408,8 @@ priv fn kati_stage_bridges(c: Config, product: str, unsupported: Vec<str>) -> ()
     // "Cannot locate config makefile for product".
     let ap_text: str = android_products_list_text(c)
     write_text_f(join_fs(join_fs(out_dir.clone(), ".module_paths"), "AndroidProducts.mk.list"), ap_text)?
+    // Android 11 predates release configuration and has no release-config tool.
+    if c.platform_sdk_version == "30" { return }
     let rc_dst: str = join_fs(out_dir.clone(), "release-config")
     if !exists_f(rc_dst.clone()) {
         let rc_src: str = ""
@@ -2450,6 +2461,10 @@ priv fn module_list_text(c: Config, dirs: Vec<str>) -> str needs { std.sys.Fs } 
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     let top_slash: str = "${c.top}/"
     let seen: Vec<str> = []
+    let legacy_dirs: Map<str, bool> = Map.new<str, bool>()
+    if c.platform_sdk_version == "30" {
+        for d in dirs.view_of() { legacy_dirs.insert(d.clone(), true) }
+    }
     for d in dirs.view_of() {
         let rel: str = if d.clone() == c.top.clone() {
             ".".clone()
@@ -2458,17 +2473,35 @@ priv fn module_list_text(c: Config, dirs: Vec<str>) -> str needs { std.sys.Fs } 
         } else {
             d.clone()
         }
-        let delegated: str = delegated_dir(c, rel.clone())?
+        let delegated: str = rel.clone()
+        if c.platform_sdk_version == "30" {
+            let ancestor: str = dir_part(d.clone())
+            let nested: bool = false
+            while ancestor.len() >= c.top.len() {
+                if legacy_dirs.contains(ancestor.clone()) {
+                    nested = true
+                    break
+                }
+                let next_dir: str = dir_part(ancestor.clone())
+                if next_dir == ancestor { break }
+                ancestor = next_dir
+            }
+            if nested { continue }
+        } else {
+            delegated = delegated_dir(c, rel.clone())?
+        }
         let line: str = if delegated.clone() == "." {
             "Android.mk".clone()
         } else {
             "$delegated/Android.mk".clone()
         }
         if !seen.contains(line.clone()) {
+            if seen.len() > 0u64 { b.push_byte(10u8) }
             seen.push(line.clone())
-            b.push_str("$line\n")
+            b.push_str(line)
         }
     }
+    if c.platform_sdk_version != "30" && seen.len() > 0u64 { b.push_byte(10u8) }
     bytes_to_str(b)
 }
 
@@ -2602,6 +2635,7 @@ priv fn run_kati(c: Config, unsupported_dirs: Vec<str>) -> u8 needs { HostMemory
         "--werror_implicit_rules",
     ]
     for a in common_args {
+        if c.platform_sdk_version == "30" && a == "--use_ninja_phony_output" { continue }
         std.sys.arg(mut cmd, a.clone())
     }
     if !kati_broken_dup_rules(c) {
@@ -2754,5 +2788,52 @@ test "discovery includes legacy Blueprint bootstrap packages" {
         let (bp, _mk, _hash) = discover(c)?
         assert bp.len() == 1u64
         assert bp[0].path == "/tree/build/blueprint/Blueprints"
+    }
+}
+
+/// Android 11 CA load hook. APEX prebuilts can name individual files.
+pub fn expand_ca_certificates(mut modules: Vec<Module>) needs { std.sys.Fs } fails { Fault } {
+    let count: u64 = modules.len()
+    for i in 0..count {
+        if modules[i].kind != "ca_certificates" && modules[i].kind != "ca_certificates_host" { continue }
+        let parent: Module = modules[i].clone()
+        let kind: str = if parent.kind == "ca_certificates_host" { "prebuilt_etc_host" } else { "prebuilt_etc" }
+        let src: str = parent.str_prop("src_dir", "")
+        let dest: str = parent.str_prop("dest_dir", "")
+        let prefix: str = parent.str_prop("module_name_prefix", "")
+        let files: Vec<str> = []
+        if src.len() > 0u64 {
+            for entry in list_f(join_fs(parent.dir, src))? {
+                if entry.kind is .Dir { continue }
+                if !entry.name.starts_with(".") { files.push(entry.name.clone()) }
+            }
+        }
+        if files.len() == 0u64 { fail Fault { msg: "${parent.name}: cannot find files to install in $src" } }
+        files.sort()
+        let required: Vec<Value> = []
+        for dep in parent.list_prop("required") { required.push(.Str(dep.clone())) }
+        let deps: Vec<Value> = []
+        for file in files {
+            let name: str = "$prefix$file"
+            let child: Module = Module.named(kind, name, parent.dir)
+            child.set_prop("src", .Str(join_fs(src, file)))
+            child.set_prop("sub_dir", .Str(dest.clone()))
+            child.set_prop("filename", .Str(file.clone()))
+            modules.push(child)
+            required.push(.Str(name.clone()))
+            deps.push(.Str(name.clone()))
+        }
+        modules[i].kind = "phony"
+        modules[i].set_prop("required", .List(required))
+        modules[i].set_prop("deps", .List(deps))
+    }
+}
+
+test "Android 11 finder delegates the first Android.mk per subtree regardless of include syntax" {
+    provide { std.sys.MemFs } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        let dirs: Vec<str> = ["/tree/art/tools/ahat", "/tree/art", "/tree/art2/tools", "/tree/art/tests"]
+        assert module_list_text(c, dirs)? == "art/Android.mk\nart2/tools/Android.mk"
     }
 }

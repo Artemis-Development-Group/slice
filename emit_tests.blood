@@ -2016,3 +2016,64 @@ test "toolchain libraries repack selected members from a tree relative archive" 
         assert !text.contains("pkg/prebuilts/libgcc.a")
     }
 }
+
+test "Android 11 prebuilt subdirectories stay under etc and objects use static Make rules" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        let bp: str = "prebuilt_etc { name: \"cert\", src: \"sample.0\", filename: \"sample.0\", sub_dir: \"security/cacerts\" }"
+        let text: str = et_emit_graph_text_cfg(bp, "/cert.ninja", c)?
+        assert text.contains("slice/install/system/etc/security/cacerts/sample.0")
+        assert make_class("cc_object") == "STATIC_LIBRARIES"
+    }
+}
+
+test "android_test_helper_app exposes the signed APK to Make" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let bp: str = "android_test_helper_app { name: \"helper\", srcs: [\"Helper.java\"] }"
+        let text: str = et_emit_graph_text(bp, "/helper.ninja")?
+        assert text.contains("helper/helper.apk: slice_signapk")
+        assert make_class("android_test_helper_app") == "APPS"
+    }
+}
+
+test "Android 11 host test helpers and Tradefed export host jars" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        let bp: str = "java_test_helper_library { name: \"helper\", host_supported: true, device_supported: false, srcs: [\"Tool.java\"] } tradefed_binary_host { name: \"tf\", wrapper: \"run\" }"
+        let text: str = et_emit_graph_text_cfg(bp, "/tf.ninja", c)?
+        assert text.contains("linux_x86_64/helper/helper.jar: slice_jar")
+        assert text.contains("linux_x86_64/tf/tf.jar: slice_jar")
+        assert text.contains("linux_x86_64/tf/tf.sh: slice_copy")
+        assert make_class("java_test_helper_library") == "JAVA_LIBRARIES"
+    }
+}
+
+test "Android 11 device test helper libraries also build a dex jar" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        let bp: str = "java_test_helper_library { name: \"helper\", srcs: [\"Helper.java\"] }"
+        let text: str = et_emit_graph_text_cfg(bp, "/test-helper.ninja", c)?
+        assert text.contains("common/helper/dex/helper.jar:")
+    }
+}
+
+test "Android 11 Make exposes SDK variants and Java link levels" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        std.sys.Fs.make_dir_all("/tree/build/make/core")?
+        std.sys.write_text("/tree/build/make/core/soong_cc_prebuilt.mk", "")?
+        let bp: str = "cc_library_static { name: \"libexample\", sdk_version: \"29\" } java_library { name: \"api\", sdk_version: \"system_current\" }"
+        let mods: Vec<Module> = parse_bp(std.bytes.of_str(bp), "Android.bp", "/tree/pkg")?
+        let g: Graph = build_graph(move mods, c, [], true)?
+        let _count: u64 = emit_mk_stubs(g, c, "/bridge.mk")?
+        let text: str = read_text_f("/bridge.mk")?
+        assert text.contains("LOCAL_MODULE := libexample.sdk")
+        assert text.contains("LOCAL_SOONG_LINK_TYPE := native:ndk:none:none")
+        assert text.contains("SOONG_SDK_VARIANT_MODULES += libexample")
+        assert text.contains("LOCAL_SDK_VERSION := system_current")
+    }
+}

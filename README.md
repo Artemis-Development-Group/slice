@@ -17,7 +17,7 @@ partial rules, and a complete Android image has yet to build with Slice.
 Use a separate output directory when testing against an existing checkout.
 
 Slice is at **v0.1** and is developed against Blood **0.0.26**
-(`blood check` clean, **326 tests passing**). Strict full-tree generation
+(`blood check` clean, **333 tests passing**). Strict full-tree generation
 with Kati succeeds on `artemis_gsi_a64` and `sdk_phone64_x86_64`. Both
 runs use the Android tree's prebuilt `ckati` and emit over 1.37 million
 Slice Ninja edges each. Sampled peak RSS for Slice and Kati combined
@@ -33,7 +33,7 @@ Matching names does not establish equivalent variants, build commands,
 dependencies or installed files.
 
 On Android 11, `aosp_n112` now completes native Make evaluation and
-builds the targeted `liblog` closure. Full graph resolution still fails.
+builds the targeted `liblog` closure. Strict full graph resolution passes.
 See [Android 11 readiness](docs/ROADMAP.md#android-11-readiness).
 
 Earlier artemisOS benchmark figures remain in the

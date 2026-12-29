@@ -2615,7 +2615,7 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
     let out: Vec<Variant> = []
     let etf_kind: str = effective_module_kind(m.kind.clone(), m.dir.clone(), registry)
     let is_cc: bool = is_cc_kind(etf_kind.clone()) || etf_kind == "toolchain_library"
-    if etf_kind == "python_test_host" {
+    if etf_kind == "python_test_host" || ((etf_kind == "sh_test" || etf_kind == "java_test_helper_library") && m.bool_prop("host_supported", false) && !m.bool_prop("device_supported", true)) {
         out.push(hostv.clone())
         return out
     }
