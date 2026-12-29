@@ -2077,3 +2077,49 @@ test "Android 11 Make exposes SDK variants and Java link levels" {
         assert text.contains("LOCAL_SDK_VERSION := system_current")
     }
 }
+
+test "Android 11 device C++ uses platform libc++ before bionic unless STL is disabled" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        std.sys.Fs.make_dir_all("/tree/external/libcxx/include")?
+        std.sys.write_text("/tree/external/libcxx/include/vector", "")?
+        let bp: str = "cc_library_static { name: \"fmt\", srcs: [\"format.cc\"] }"
+        let text: str = et_emit_graph_text_cfg(bp, "/fmt.ninja", c.clone())?
+        assert text.contains("-isystem /tree/external/libcxx/include")
+        let none: str = "cc_library_static { name: \"raw\", stl: \"none\", srcs: [\"raw.cc\"] }"
+        let raw: str = et_emit_graph_text_cfg(none, "/raw.ninja", c)?
+        assert !raw.contains("-isystem /tree/external/libcxx/include")
+    }
+}
+
+test "Android 11 Windows consumers link implicit import archives" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults("/tree", "windows", "x86_64")
+        c.platform_sdk_version = "30"
+        let bp: str = "cc_library_host_shared { name: \"libdep\", srcs: [\"dep.cpp\"] } cc_binary_host { name: \"consumer\", srcs: [\"main.cpp\"], shared_libs: [\"libdep\"] }"
+        let text: str = et_emit_graph_text_cfg(bp, "/windows.ninja", c)?
+        assert text.contains("libdep.so | ")
+        assert text.contains("libdep.so.dll.a: slice_cc_link_shared_cpp")
+        assert text.contains("-Wl,--out-implib,")
+        let linked: bool = false
+        for line in split_on(text, "\n") {
+            if line.contains("libs = ") && line.contains("libdep.so.dll.a") { linked = true }
+        }
+        assert linked
+    }
+}
+
+test "Android 11 Linux links the minimal runtime for sanitized whole archives" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        c.cc = "/tree/clang/bin/clang"
+        let dir: str = "/tree/clang/lib64/clang/11.0.2/lib/linux"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/libclang_rt.ubsan_minimal-x86_64.a", "")?
+        let bp: str = "cc_library_host_static { name: \"fmtlib\", srcs: [\"format.cc\"], sanitize: { misc_undefined: [\"integer\"] } } cc_library_host_shared { name: \"libbase\", srcs: [\"base.cpp\"], whole_static_libs: [\"fmtlib\"] }"
+        let text: str = et_emit_graph_text_cfg(bp, "/linux.ninja", c)?
+        assert text.contains("--no-whole-archive $dir/libclang_rt.ubsan_minimal-x86_64.a")
+    }
+}

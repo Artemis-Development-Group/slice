@@ -526,6 +526,17 @@ pub fn cc_shared_path(c: Config, inst: Instance) -> str {
     "${gen_dir(c, inst)}/$base_name$suffix"
 }
 
+priv fn windows_import_lib(c: Config, inst: Instance) -> bool {
+    let k: str = inst.module.kind.clone()
+    c.platform_sdk_version == "30" && inst.variant.os == "windows" && (k == "cc_library" || k == "cc_library_shared" || k == "cc_library_host_shared" || k == "cc_aconfig_library")
+}
+
+priv fn cc_link_shared_path(c: Config, inst: Instance) -> str {
+    let path: str = cc_shared_path(c, inst)
+    if windows_import_lib(c, inst) { return "$path.dll.a" }
+    path
+}
+
 pub fn cc_static_path(c: Config, inst: Instance) -> str {
     let base_name: str = lib_stem(inst)
     "${gen_dir(c, inst)}/$base_name.a"
@@ -4833,7 +4844,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         cflags_c.push("-fPIC")
         cflags_cpp.push("-fPIC")
     }
-    // Device C++ compiles need the clang-prebuilt libc++ headers
+    // Device C++ compiles need the platform libc++ headers
     // explicitly (Soong passes -nostdlibinc + these -isystem paths),
     // and they must precede bionic's C headers so libc++'s own
     // <string.h> wrapper is found before bionic's (libc++ #include_next
@@ -4841,7 +4852,11 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     // modules (libc_bionic) compile against bionic headers only.
     let stl_val: str = m.str_prop("stl", "")
     let want_libcpp_includes: bool = stl_val == "libc++" || stl_val == "c++_shared" || stl_val == "ndk_libc++_shared" || stl_val == "libc++_static" || stl_val == "c++_static" || stl_val == "ndk_libc++_static" || stl_val.len() == 0u64
-    if inst.variant.os == "android" && want_libcpp_includes {
+    // Android 11 builds platform libc++ from source. The toolchain copy
+    // targets the NDK and includes android/ndk-version.h.
+    if inst.variant.os == "android" && want_libcpp_includes && c.platform_sdk_version == "30" && exists_f(join_fs(c.top.clone(), "external/libcxx/include/vector")) {
+        cflags_cpp.push("-isystem ${c.top}/external/libcxx/include")
+    } else if inst.variant.os == "android" && want_libcpp_includes {
         let clang_root0: str = clang_prebuilt_root(c)
         if clang_root0.len() > 0u64 {
             let p1: str = join_fs(join_fs(join_fs(join_fs(clang_root0.clone(), "android_libc++"), "platform"), llvm_arch_dir(inst.variant.arch.clone())), "include/c++/v1")
@@ -5464,10 +5479,28 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             has_ubsan = true
         }
     }
+    // Android 11 host archives can carry instrumentation into an
+    // otherwise unsanitized final link (e.g. fmtlib into libbase).
+    let legacy_linux: bool = c.platform_sdk_version == "30" && inst.variant.os == "linux"
+    let host_runtime: str = ""
+    if legacy_linux && !has_ubsan {
+        for key in ["static_libs", "whole_static_libs"] {
+            for name in m.list_prop(key) {
+                match find_inst_dep(g, idx, name.clone(), c) {
+                    .Some(di) => {
+                        let dep: Instance = g.instances[di]
+                        if cc_sanitize_flags(g, di, dep, dep.module).contains("-fsanitize-minimal-runtime") { has_ubsan = true }
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
     if has_ubsan {
         let root_u: str = clang_prebuilt_root(c)
         if root_u.len() > 0u64 {
             let clang_lib_u: str = join_fs(join_fs(root_u.clone(), "lib"), "clang")
+            if legacy_linux && !exists_f(clang_lib_u.clone()) { clang_lib_u = join_fs(root_u.clone(), "lib64/clang") }
             let vers_u: Vec<str> = []
             let ventries_u: Vec<std.sys.DirEntry> = try {
                 list_f(clang_lib_u.clone())?
@@ -5487,7 +5520,14 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
                 } else {
                     join_fs(join_fs(join_fs(ver_u.clone(), "lib"), llvm_host_triple(inst.variant.os.clone(), inst.variant.arch.clone())), "libclang_rt.ubsan_minimal.a")
                 }
-                if exists_f(up.clone()) && !all_static.contains(up.clone()) {
+                if legacy_linux && !exists_f(up.clone()) {
+                    let arch: str = if inst.variant.arch == "x86" { "i386" } else { inst.variant.arch.clone() }
+                    up = join_fs(ver_u.clone(), "lib/linux/libclang_rt.ubsan_minimal-$arch.a")
+                }
+                if legacy_linux && exists_f(up.clone()) {
+                    host_runtime = up.clone()
+                    link_implicit.push(up.clone())
+                } else if exists_f(up.clone()) && !all_static.contains(up.clone()) {
                     all_static.push(up)
                 }
             }
@@ -5583,6 +5623,18 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         }
         libflags = kept_flags
     }
+    if host_runtime.len() > 0u64 { libflags.push(shell_quote_token(host_runtime)) }
+    // Let the static C++ runtime satisfy symbols before MinGW imports.
+    if c.platform_sdk_version == "30" && inst.variant.os == "windows" {
+        let direct: Vec<str> = []
+        for path in shared_ins.view_of() {
+            if path.ends_with(".dll.a") {
+                link_implicit.push(path.clone())
+                libflags.push(shell_quote_token(path.clone()))
+            } else { direct.push(path.clone()) }
+        }
+        shared_ins = direct
+    }
     let libs_text: str = join_strs(dedup_strs(libflags), " ")
     if cpp_flags_list.len() > 0 || m.has_prop("cpp_std") {
         has_cpp = true
@@ -5662,14 +5714,17 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             ins.push(crt_end.clone())
         }
         let ins: Vec<str> = dedup_strs(ins)
-        write_edge_imp(mut w, [shared_out], shared_rule, ins, link_implicit.clone(), [
+        let implib: str = if windows_import_lib(c, inst) { cc_link_shared_path(c, inst) } else { "" }
+        let shared_ld: str = ld_text.clone()
+        if implib.len() > 0u64 { shared_ld = "$ld_text -Wl,--out-implib,${shell_quote_token(implib.clone())}" }
+        write_edge_common(mut w, [shared_out], shared_rule, ins, link_implicit.clone(), [
             Prop { name: "cc_target", value: .Str(cc_target.clone()) },
             Prop { name: "sysroot_flag", value: .Str(edge_sysroot.clone()) },
             Prop { name: "cc", value: .Str(edge_cc.clone()) },
             Prop { name: "cxx", value: .Str(edge_cxx.clone()) },
-            Prop { name: "ldflags", value: .Str(ld_text.clone()) },
+            Prop { name: "ldflags", value: .Str(shared_ld) },
             Prop { name: "libs", value: .Str(libs_text.clone()) },
-        ])?
+        ], false, implib)?
         stat.edges += 1u64
         // Stubs variant (shared flavour only; see emit_cc_stubs_c).
         stat.edges += emit_cc_stubs_c(mut w, g, idx, c, mut cache, m)?
@@ -6050,7 +6105,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
                     .Some(sidx) => {
                         if sidx != idx && !seen_shared.contains(strip_ref_colon(tname.clone())) {
                             let sdep: Instance = g.instances[sidx]
-                            let sp: str = cc_shared_path(c, sdep)
+                            let sp: str = cc_link_shared_path(c, sdep)
                             if !shared_ins.contains(sp.clone()) {
                                 shared_ins.push(sp)
                             }
@@ -6082,7 +6137,7 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
         match find_inst(g, inst.variant, name.clone(), c) {
             .Some(sidx) => {
                 if sidx != idx {
-                    let sp: str = cc_shared_path(c, g.instances[sidx])
+                    let sp: str = cc_link_shared_path(c, g.instances[sidx])
                     if !shared_ins.contains(sp.clone()) {
                         shared_ins.push(sp)
                     }
@@ -6272,7 +6327,7 @@ priv fn collect_static_transitive(g: Graph, dep_idx: u64, c: Config, mut out: Ve
         return
     }
     if kind.contains("shared") && !kind.contains("static") {
-        push_pair(mut out, mut pair_seen, dep_idx, cc_shared_path(c, dep))
+        push_pair(mut out, mut pair_seen, dep_idx, cc_link_shared_path(c, dep))
         return
     }
     let is_archive: bool = kind == "cc_library" || kind == "cc_library_static" || kind == "cc_library_host_static" || kind == "cc_prebuilt_library_static" || kind == "cc_prebuilt_library"
@@ -6323,7 +6378,7 @@ priv fn cc_link_dep(g: Graph, from_idx: u64, from: Instance, name: str, c: Confi
                 let p: str = if dep.module.kind == "cc_library_static" || dep.module.kind == "cc_library_host_static" || dep.module.kind == "cc_prebuilt_library_static" {
                     cc_static_path(c, dep)
                 } else {
-                    cc_shared_path(c, dep)
+                    cc_link_shared_path(c, dep)
                 }
                 if !shared_ins.contains(p.clone()) {
                     shared_ins.push(p)
@@ -6352,7 +6407,7 @@ priv fn cc_link_dep(g: Graph, from_idx: u64, from: Instance, name: str, c: Confi
             let p: str = if dep.module.kind == "cc_library_static" || dep.module.kind == "cc_library_host_static" || dep.module.kind == "cc_prebuilt_library_static" {
                 cc_static_path(c, dep)
             } else {
-                cc_shared_path(c, dep)
+                cc_link_shared_path(c, dep)
             }
             if !shared_ins.contains(p.clone()) {
                 shared_ins.push(p)

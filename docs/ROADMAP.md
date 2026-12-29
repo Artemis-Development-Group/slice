@@ -28,12 +28,26 @@ nice -n 10 ./slice --force -v --product aosp_n112 -j 12 --kati on \
 ```
 
 Omit the trailing target from the Slice command to exercise full Kati
-integration. The strict cold run took 26.07 seconds and peaked at
-1,606,920 KiB combined RSS sampled every 200 ms across the process tree.
+integration. The strict cold run took 26.42 seconds and peaked at
+1,490,972 KiB combined RSS sampled every 200 ms across the process tree.
 Slice emitted 450,691 edges, 17,878 Make stubs and 24,349 module-index
-entries. Ninja built `liblog`, `cacerts_wfa` and `cacerts_wfa-host` from
-the combined manifest. All three files in each installation matched the
-source certificates byte for byte. The immediate rerun had no work.
+entries. From the Android root, the combined manifest passed this check
+using the fresh, untargeted output directory from the Slice command above.
+
+```sh
+nice -n 10 ninja -j12 -f "$D/out/combined-aosp_n112.ninja" \
+  libbase liblog cacerts_wfa cacerts_wfa-host
+```
+
+Ninja completed 3,106 steps, producing eight `libbase` and seven `liblog`
+shared libraries. All three files in each Wi-Fi certificate installation
+matched the sources byte for byte. Both Ninja and Slice (without `--force`)
+reported no work on rerun.
+
+Android 11 device C++ builds use the tree's libc++ headers when present.
+Linux links the minimal UBSan runtime after instrumented direct static
+dependencies. Windows links import archives after the static C++ runtime.
+Ninja tracks those archives as implicit outputs of the shared library link.
 
 Android 11 uses the first Android.mk in each subtree,
 including distinct symlink paths to shared board selectors. Slice's

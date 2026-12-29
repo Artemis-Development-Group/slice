@@ -257,19 +257,19 @@ priv fn dedupe_paths(paths: Vec<str>) -> Vec<str> {
 /// converted it to a `str`, then copied it into the writer again.
 pub fn write_edge(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, vars: Vec<Prop>) needs { std.sys.Fs } fails { Fault } {
     let empty: Vec<str> = []
-    write_edge_common(mut w, outs, rule, ins, empty, vars, false)?
+    write_edge_common(mut w, outs, rule, ins, empty, vars, false, "")?
 }
 
 /// Like `write_edge`, plus implicit dependencies (`| deps`): inputs
 /// that must exist before the edge runs but are not part of `$in`.
 pub fn write_edge_imp(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, implicit: Vec<str>, vars: Vec<Prop>) needs { std.sys.Fs } fails { Fault } {
-    write_edge_common(mut w, outs, rule, ins, implicit, vars, false)?
+    write_edge_common(mut w, outs, rule, ins, implicit, vars, false, "")?
 }
 
 /// Like `write_edge_imp`, but variable values are emitted without
 /// `$` escaping (for Ninja variable references such as `$cf_123`).
 pub fn write_edge_imp_refs(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, implicit: Vec<str>, vars: Vec<Prop>) needs { std.sys.Fs } fails { Fault } {
-    write_edge_common(mut w, outs, rule, ins, implicit, vars, true)?
+    write_edge_common(mut w, outs, rule, ins, implicit, vars, true, "")?
 }
 
 /// Emit a top-level Ninja variable binding (`name = val`).
@@ -281,7 +281,7 @@ pub fn write_var(mut w: NinjaWriter, name: str, val: str, preescaped: bool) need
     nw_flush_if_full(mut w)?
 }
 
-priv fn write_edge_common(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, implicit: Vec<str>, vars: Vec<Prop>, raw_vars: bool) needs { std.sys.Fs } fails { Fault } {
+pub fn write_edge_common(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Vec<str>, implicit: Vec<str>, vars: Vec<Prop>, raw_vars: bool, side_output: str) needs { std.sys.Fs } fails { Fault } {
     // Duplicate-output guard: skip the whole edge when any output was
     // already emitted (or repeated within this edge's output list via
     // the seen-set insert below for the first copy). Phony aliases go
@@ -291,6 +291,13 @@ priv fn write_edge_common(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Ve
             w.dup_skipped += 1u64
             return
         }
+    }
+    if side_output.len() > 0u64 {
+        if w.seen.contains(side_output) || outs.contains(side_output) {
+            w.dup_skipped += 1u64
+            return
+        }
+        w.seen.insert(side_output.clone(), true)
     }
     let outs: Vec<str> = dedupe_paths(outs)
     for o in outs.view_of() {
@@ -315,6 +322,11 @@ priv fn write_edge_common(mut w: NinjaWriter, outs: Vec<str>, rule: str, ins: Ve
     }
     w.buf.push_str("build ")
     push_escaped_paths(mut w.buf, outs)
+    // Ninja tracks implicit outputs without adding them to the rule's $out.
+    if side_output.len() > 0u64 {
+        w.buf.push_str(" | ")
+        push_escaped_paths(mut w.buf, [side_output.clone()])
+    }
     w.buf.push_str(": ")
     w.buf.push_str(rule)
     if ins.len() > 0 {
