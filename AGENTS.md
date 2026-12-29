@@ -24,8 +24,10 @@ registry staging, combined wrapper subninjas the Kati manifest).
   and **3.28 GB on SDK** in 200 ms samples on Linux with glibc. See
   docs/ROADMAP.md for measurement scope.
 - Android 11 `aosp_n112` completes native Make evaluation and builds
-  seven liblog shared libraries. Strict graph resolution passes and all 312
-  Make entry paths match Soong. See docs/ROADMAP.md for the probe.
+  seven liblog shared libraries. Strict full-tree generation with Kati took
+  26.07 seconds at 1,606,920 KiB sampled combined RSS. All 312 Make entry
+  paths match Soong. Both Wi-Fi certificate bundles build from the combined
+  manifest. See docs/ROADMAP.md for the probe.
 - Historical full-tree GSI cold gen (`slice-full-1mAEX2`, `--force --lenient
   --product artemis_gsi_a64 -j 32`, 15,703 `Android.bp`, 68 `Android.mk`,
   72,631 modules → 149,834 instances, 1,585,200 edges): **2m01.11s wall**,

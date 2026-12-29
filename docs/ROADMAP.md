@@ -28,12 +28,21 @@ nice -n 10 ./slice --force -v --product aosp_n112 -j 12 --kati on \
 ```
 
 Omit the trailing target from the Slice command to exercise full Kati
-integration. Android 11 uses the first Android.mk in each subtree,
+integration. The strict cold run took 26.07 seconds and peaked at
+1,606,920 KiB combined RSS sampled every 200 ms across the process tree.
+Slice emitted 450,691 edges, 17,878 Make stubs and 24,349 module-index
+entries. Ninja built `liblog`, `cacerts_wfa` and `cacerts_wfa-host` from
+the combined manifest. All three files in each installation matched the
+source certificates byte for byte. The immediate rerun had no work.
+
+Android 11 uses the first Android.mk in each subtree,
 including distinct symlink paths to shared board selectors. Slice's
 312-entry Make list matches the product's Soong list byte for byte.
 The graph now includes individual CA certificate prebuilts, test helper
 APKs and Java test helper JARs. Tradefed still lacks generated suite
-metadata. Full image compilation remains unverified.
+metadata. The generator skipped 1,564 modules with duplicate outputs,
+emitted 5,439 phony instances and used partial rules for 2,921 instances.
+Android 11 module-name parity and full image compilation remain unverified.
 
 ## Module-name coverage on 2026-12-28
 

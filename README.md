@@ -32,8 +32,9 @@ missing names. See the [comparison procedure](docs/ROADMAP.md).
 Matching names does not establish equivalent variants, build commands,
 dependencies or installed files.
 
-On Android 11, `aosp_n112` now completes native Make evaluation and
-builds the targeted `liblog` closure. Strict full graph resolution passes.
+On Android 11, `aosp_n112` passes strict full-tree generation with Kati.
+The combined Ninja manifest builds seven `liblog` shared libraries and
+both host and device Wi-Fi certificate bundles.
 See [Android 11 readiness](docs/ROADMAP.md#android-11-readiness).
 
 Earlier artemisOS benchmark figures remain in the
