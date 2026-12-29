@@ -2614,7 +2614,7 @@ priv fn expand_sanitize_lto(move vs: Vec<Variant>, etf_kind: str, m: Module, c: 
 priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Variant, registry: Map<str, ConfigType>) -> Vec<Variant> {
     let out: Vec<Variant> = []
     let etf_kind: str = effective_module_kind(m.kind.clone(), m.dir.clone(), registry)
-    let is_cc: bool = is_cc_kind(etf_kind.clone())
+    let is_cc: bool = is_cc_kind(etf_kind.clone()) || etf_kind == "toolchain_library"
     if etf_kind == "python_test_host" {
         out.push(hostv.clone())
         return out
@@ -2686,6 +2686,12 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
             }
         }
         mut_found
+    }
+    // Make may declare host and device packages under one name,
+    // including otherwise arch-independent phony packages.
+    if m.from_mk && m.bool_prop("host", false) {
+        out.push(hostv.clone())
+        return out
     }
     if !is_cc && !arch_enabled_somewhere && !(device_prebuilt && m.has_prop("compile_multilib")) && !etf_kind.starts_with("rust_") && etf_kind != "apex_vndk" && etf_kind != "prebuilt_apex" {
         out.push(Variant { os: "", arch: "" })
@@ -2783,8 +2789,9 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
     }
     let devs: Vec<Variant> = []
     let primary_arch: str = ""
+    let allowed: Vec<str> = m.list_prop("mk_target_arches")
     for v in all_variants {
-        if v.os == c.target_os {
+        if v.os == c.target_os && (allowed.len() == 0u64 || allowed.contains(v.arch.clone())) {
             if primary_arch.len() == 0u64 {
                 primary_arch = v.arch.clone()
             }
@@ -2929,7 +2936,7 @@ priv fn is_dep_prop(name: str) -> bool {
     }
     // Enum-valued, despite the _libs suffix (cc_atomslog_library
     // `include_default_libs: "none"` is not a module dep).
-    if name == "include_default_libs" {
+    if name == "include_default_libs" || name == "export_preprocessed_headers" {
         return false
     }
     if name == "deps" || name == "runtime_deps" || name == "required" || name == "libs" || name == "static_deps" || name == "proc_macro_deps" || name == "implementation_deps" || name == "imports" || name == "licenses" || name == "license_kinds" || name == "applicable_licenses" || name == "default_applicable_licenses" || name == "apexes" || name == "required_modules" || name == "dependencies" || name == "apps" || name == "binaries" || name == "prebuilts" || name == "tests" || name == "rros" || name == "plugins" || name == "kernel_modules" || name == "filesystems" || name == "bootclasspath_fragments" || name == "exported_bootclasspath_fragments" || name == "rustlibs" || name == "rlibs" || name == "stdlibs" || name == "proc_macros" || name == "no_std_rlibs" || name == "aconfig_declarations_groups" || name == "java_aconfig_libraries" || name == "cc_aconfig_libraries" || name == "rust_aconfig_libraries" {
@@ -3023,7 +3030,7 @@ priv fn collect_nested_dep_refs(v: Value, field: str, kind: str, known: Map<str,
             } else if is_scalar_dep_prop(field) && !(field == "certificate" && kind == "android_app_certificate") {
                 dep_consider_ref(mut out, s.clone(), true, known)
             } else {
-                let bare_known: bool = field == "generated_headers" || field == "generated_sources" || field == "tools" || field == "vintf_fragments" || field == "optional_uses_libs"
+                let bare_known: bool = field == "generated_headers" || field == "generated_sources" || field == "tools" || field == "vintf_fragments" || field == "optional_uses_libs" || (kind == "cc_object" && (field == "objs" || field == "objects"))
                 dep_consider_ref(mut out, s.clone(), bare_known, known)
             }
             if s.contains("\u{24}(location") {
@@ -3337,9 +3344,18 @@ pub fn dep_names(m: Module, known: Map<str, bool>) -> Vec<str> {
 /// `native_bridge_deps` remains declarative input and its disabled
 /// module names must not become strict unknown-dependency failures.
 priv fn graph_dep_names(m: Module, known: Map<str, bool>, c: Config) -> Vec<str> {
-    if c.native_bridge_arch().len() == 0u64 {
+    // Android 11 passes required packages to Make as LOCAL_REQUIRED_MODULES.
+    // They do not introduce Soong compilation or visibility edges.
+    let make_required: bool = c.platform_sdk_version == "30" && !m.from_mk && (m.has_prop("required") || m.has_prop("host_required") || m.has_prop("target_required"))
+    let omit_bridge: bool = c.native_bridge_arch().len() == 0u64 && m.has_prop("native_bridge_deps")
+    if make_required || omit_bridge {
         let filtered: Module = m.clone()
-        let _gone: Value = filtered.take_prop("native_bridge_deps")
+        if omit_bridge { let _gone: Value = filtered.take_prop("native_bridge_deps") }
+        if make_required {
+            for field in ["required", "host_required", "target_required"] {
+                let _req: Value = filtered.take_prop(field)
+            }
+        }
         return dep_names(filtered, known)
     }
     dep_names(m, known)
@@ -4147,6 +4163,16 @@ priv fn sdk_companion_module(parent_module: Module, comp_base: str, scope_name: 
         kept.push(Prop { name: p2.name.clone(), value: strip_dep_fields(p2.value.clone()) })
     }
     comp.props = kept
+    if parent_module.kind == "java_sdk_library" || parent_module.kind == "java_sdk_library_import" {
+        let visibility_key: str = if comp_base == "${parent_module.name}.impl" {
+            "impl_library_visibility"
+        } else if scope_name.len() > 0u64 {
+            "stubs_library_visibility"
+        } else { "" }
+        if visibility_key.len() > 0u64 && parent_module.has_prop(visibility_key) {
+            comp.set_prop("visibility", prop_value(parent_module, visibility_key))
+        }
+    }
     comp.set_prop("_stub_scope".clone(), .Str(scope_name.clone()))
     comp.set_prop("_stub_exportable".clone(), .Bool(exportable))
     comp
@@ -4475,7 +4501,7 @@ priv fn rro_companion_module(parent_module: Module, comp_base: str, partition: s
     comp
 }
 
-priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool>, product: str, aapt_chars: str, all_vs: Vec<Variant>) -> Vec<Instance> {
+priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool>, product: str, aapt_chars: str, all_vs: Vec<Variant>, legacy_aidl: bool) -> Vec<Instance> {
     let out: Vec<Instance> = []
     let taken: Map<str, bool> = Map.new<str, bool>()
     let ti: u64 = 0u64
@@ -4579,13 +4605,23 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
         }
         if !already_companion && parent_kind == "aidl_interface" {
             let backends: Vec<str> = aidl_enabled_backends(instances[idx].module)
-            // Unversioned `<name>-<backend>` / `<name>-<backend>-source`
-            // companions exist ONLY for `unstable: true` interfaces
-            // (nextVersion == "", so versionedName == "<name>"). Stable
-            // interfaces get only the versioned `-V<n>-<backend>` forms.
+            if legacy_aidl {
+                let legacy: Vec<str> = []
+                for be in backends {
+                    if be == "ndk" {
+                        legacy.push("ndk_platform".clone())
+                        if instances[idx].module.bool_prop("vendor_available", false) { continue }
+                    }
+                    if be != "rust" { legacy.push(be.clone()) }
+                }
+                backends = legacy
+            }
+            // Android 11 also uses unversioned names for the latest frozen API.
             let aidl_unstable: bool = instances[idx].module.bool_prop("unstable", false)
+            let frozen: Vec<str> = aidl_versions_of(instances[idx].module)
+            let latest: str = if legacy_aidl && frozen.len() > 0u64 { frozen[frozen.len() - 1u64].clone() } else { "".clone() }
             for backend in backends.clone() {
-                if !aidl_unstable {
+                if !aidl_unstable && latest == "" {
                     continue
                 }
                 let comp_base: str = "$parent_base-$backend"
@@ -4667,7 +4703,7 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
             // `tot_cronet_base_build_info_aidl-ndk-source`). Only for
             // unstable interfaces (unversioned form).
             for backend in backends.clone() {
-                if !aidl_unstable {
+                if !aidl_unstable && latest == "" {
                     continue
                 }
                 let src_base: str = "$parent_base-$backend-source"
@@ -4689,37 +4725,11 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
             // Soong generates backend libs for nextVersion too
             // (last frozen + 1), unless `unstable: true`
             // (aidl_interface.go nextVersion/addLibrary loop).
-            let eff_versions: Vec<str> = aidl_versions_of(instances[idx].module)
-            if !instances[idx].module.bool_prop("unstable", false) && eff_versions.len() == 0u64 {
-                // No frozen versions: nextVersion() is "1", and
-                // Soong still generates `-V1-<backend>` libs
-                // (device.google.atv.mdns_offload_manager-aidl-V1-java).
-                eff_versions.push("1".clone())
-            } else if !instances[idx].module.bool_prop("unstable", false) && eff_versions.len() > 0u64 {
-                let lastv: str = eff_versions[eff_versions.len() - 1u64].clone()
-                let lb: [u8] = lastv.clone()
-                let mut_ok: bool = lb.len() > 0u64
-                let nval: i64 = 0i64
-                let ni: u64 = 0u64
-                while ni < lb.len() {
-                    if lb[ni] < '0' || lb[ni] > '9' {
-                        mut_ok = false
-                    } else {
-                        nval = nval * 10i64 + (lb[ni] - '0').to_i64()
-                    }
-                    ni += 1
-                }
-                if mut_ok {
-                    let nb: std.bytes.Bytes = std.bytes.Bytes.new()
-                    nb.push_i64(nval + 1i64)
-                    let nextv: str = bytes_to_str(nb)
-                    if !eff_versions.contains(nextv.clone()) {
-                        eff_versions.push(nextv)
-                    }
-                }
-            }
+            let eff_versions: Vec<str> = aidl_effective_versions(instances[idx].module)
+            let current: str = if legacy_aidl && !aidl_unstable && eff_versions.len() > 0u64 { eff_versions[eff_versions.len() - 1u64].clone() } else { "".clone() }
             for ver in eff_versions {
-                let bare_base: str = "$parent_base-V$ver"
+                let versioned: str = if ver == current { "$parent_base-unstable" } else { "$parent_base-V$ver" }
+                let bare_base: str = versioned.clone()
                 if !taken.contains(bare_base.clone()) {
                     taken.insert(bare_base.clone(), true)
                     known.insert(bare_base.clone(), true)
@@ -4736,7 +4746,8 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     })
                 }
                 for backend in backends.clone() {
-                    let comp_base2: str = "$parent_base-V$ver-$backend"
+                    if ver == latest && backend != "java" { continue }
+                    let comp_base2: str = "$versioned-$backend"
                     if taken.contains(comp_base2.clone()) {
                         continue
                     }
@@ -4751,7 +4762,8 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                     })
                 }
                 for backend in backends.clone() {
-                    let vsrc_base: str = "$parent_base-V$ver-$backend-source"
+                    if ver == latest && backend != "java" { continue }
+                    let vsrc_base: str = "$versioned-$backend-source"
                     if taken.contains(vsrc_base.clone()) {
                         continue
                     }
@@ -5289,6 +5301,10 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
 
 /// Resolves the whole tree: defaults, variants, deps, order, closure.
 pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all: bool) -> Graph needs { std.tasks.Tasks } fails { Fault } {
+    if c.platform_sdk_version == "30" {
+        let adapters: Vec<Module> = legacy_hidl_adapters(raw, c, targets)
+        for adapter in adapters { raw.push(adapter.clone()) }
+    }
     // Soong's platform_tools_version singleton always exists; synthesize
     // it when the tree does not define it (it lives in build/soong).
     let defined_ptv: bool = false
@@ -5344,11 +5360,32 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     let pkg_defs: Map<str, Vec<str>> = build_package_defs(raw)
     let index: Map<str, u64> = Map.with_capacity(raw.len())
     let early_warnings: Vec<str> = []
+    let mk_variants: Map<str, u64> = Map.new<str, u64>()
     let dup_seen: Map<str, bool> = Map.new<str, bool>()
     let i: u64 = 0
     while i < raw.len() {
         let name: str = raw[i].name.clone()
-        match index.lookup(name) {
+        // Make registers host and device modules separately. Check each
+        // selected arch for overlap, but keep bare names for defaults.
+        let previous: Option<u64> = index.lookup(name)
+        if raw[i].from_mk {
+            let arches: Vec<str> = raw[i].list_prop("mk_target_arches")
+            if raw[i].bool_prop("host", false) {
+                arches = ["host"]
+            } else if arches.len() == 0u64 {
+                arches = c.device_arches.clone()
+                if arches.len() == 0u64 { arches.push(c.target_arch.clone()) }
+            }
+            previous = .None
+            for arch in arches {
+                let key: str = "$arch/$name"
+                match mk_variants.lookup(key) {
+                    .Some(found) => previous = .Some(found),
+                    .None => mk_variants.insert(key, i),
+                }
+            }
+        }
+        match previous {
             .Some(existing) => {
                 // Soong allows companion types to share a name
                 // (cc_library + ndk_library, source + prebuilt);
@@ -5382,13 +5419,12 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
                     }
                 }
             },
-            .None => {
-                index.insert(move name, i)
-            },
+            .None => (),
         }
+        if !index.contains(name.clone()) { index.insert(move name, i) }
         i += 1
     }
-
+    mk_variants = Map.new<str, u64>()
     let known: Map<str, bool> = Map.with_capacity(index.len())
     for m in raw {
         known.insert(m.name.clone(), true)
@@ -5780,7 +5816,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             }
         }
     }
-    let companions: Vec<Instance> = synthesize_companions(instances, mut known, c.product.clone(), aapt_chars_val, c.variants())
+    let companions: Vec<Instance> = synthesize_companions(instances, mut known, c.product.clone(), aapt_chars_val, c.variants(), c.platform_sdk_version == "30")
     for comp in move companions {
         instances.push(comp)
     }
@@ -5790,7 +5826,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     // module-info. Preserve those names from the merged interface
     // properties even when a colliding instance wins registration.
     for ai in instances.view_of() {
-        if ai.module.kind == "aidl_interface" && !ai.module.has_prop("_companion_backend") && !ai.module.has_prop("_companion_version") && !ai.module.bool_prop("unstable", false) {
+        if c.platform_sdk_version != "30" && ai.module.kind == "aidl_interface" && !ai.module.has_prop("_companion_backend") && !ai.module.has_prop("_companion_version") && !ai.module.bool_prop("unstable", false) {
             let versions: Vec<str> = aidl_effective_versions(ai.module)
             let backends: Vec<str> = aidl_enabled_backends(ai.module)
             for ver in versions {
@@ -5828,6 +5864,9 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     let j: u64 = 0
     while j < instances.len() {
         let key: str = instance_key(instances[j].variant, instances[j].base)
+        if instances[j].variant.sanitize.contains("+") {
+            by_key.insert("@multi/${instances[j].base}", j)
+        }
         match by_key.lookup(key) {
             .Some(existing) => {
                 // Prefer cc_* instances over companions (ndk_library
@@ -5854,6 +5893,9 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         let jn: u64 = 0
         while jn < instances.len() {
             let nkey: str = "${instances[jn].ns}\u{1}${instance_key(instances[jn].variant, instances[jn].base)}"
+            if instances[jn].variant.sanitize.contains("+") {
+                by_key_ns.insert("${instances[jn].ns}\u{1}@multi/${instances[jn].base}", jn)
+            }
             match by_key_ns.lookup(nkey.clone()) {
                 .Some(existingn) => {
                     let exist_ccn: bool = instances[existingn].module.kind.starts_with("cc_")
@@ -5881,6 +5923,9 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         let jd: u64 = 0
         while jd < instances.len() {
             let dkey: str = "${instances[jd].module.dir}\u{1}${instance_key(instances[jd].variant, instances[jd].base)}"
+            if instances[jd].variant.sanitize.contains("+") {
+                by_key_dir.insert("${instances[jd].module.dir}\u{1}@multi/${instances[jd].base}", jd)
+            }
             match by_key_dir.lookup(dkey.clone()) {
                 .Some(existingd) => {
                     let exist_ccd: bool = instances[existingd].module.kind.starts_with("cc_")
@@ -5946,6 +5991,9 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
             for dkey_dir in dirs {
                 let fname: str = "//$dkey_dir:${instances[j2].base}"
                 let fkey: str = instance_key(instances[j2].variant, fname)
+                if instances[j2].variant.sanitize.contains("+") {
+                    by_fullname.insert("@multi/$fname", j2)
+                }
                 match by_fullname.lookup(fkey) {
                     .Some(existing2) => {
                         let exist_cc2: bool = instances[existing2].module.kind.starts_with("cc_")
@@ -6276,8 +6324,10 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
         if instances[k].variant.os == "android" {
             let bk: str = instances[k].module.kind.clone()
             let bl: bool = bk == "cc_library" || bk == "cc_library_shared" || bk == "cc_library_host_shared" || bk == "cc_binary" || bk == "cc_binary_host" || bk == "cc_test" || bk == "cc_test_host" || bk == "cc_benchmark" || bk == "cc_benchmark_host" || bk == "cc_aconfig_library"
-            if bl && !bk.contains("static") && !instances[k].module.bool_prop("no_libcrt", false) && !dep_name_list.contains("libclang_rt.builtins".clone()) && known.lookup("libclang_rt.builtins".clone()) is .Some(_) {
-                dep_name_list.push("libclang_rt.builtins".clone())
+            if bl && !bk.contains("static") && !instances[k].module.bool_prop("no_libcrt", false) {
+                for runtime in device_link_runtimes(c, instances[k].variant.arch) {
+                    if known.contains(runtime.clone()) && !dep_name_list.contains(runtime.clone()) { dep_name_list.push(runtime.clone()) }
+                }
             }
         }
         // Windows-only implicit deps: static libc++ (Soong
@@ -6558,8 +6608,9 @@ priv fn lookup_priority(by_key: Map<str, u64>, prefix: str, from: Variant, name:
     // canonical keys (radio-minradio defaults:
     // sanitize{address,all_undefined,fuzzer,integer_overflow} ->
     // "address+fuzzer"); singleton axes never match. Append all
-    // subset joins (canonical order) for arch-less referrers only.
-    if from.os.len() == 0u64 && from.arch.len() == 0u64 {
+    // subset joins only when this lookup scope contains such a variant.
+    // The @multi/ marker cannot collide with an os/arch:name key.
+    if from.os.len() == 0u64 && from.arch.len() == 0u64 && by_key.contains("${prefix}@multi/$name") {
         let skeys: Vec<str> = sanitize_keys()
         let total: u64 = 1u64
         let shift_left: u64 = 0u64
@@ -6659,6 +6710,23 @@ priv fn visit(u: u64, instances: Vec<Instance>, deps: Vec<Vec<u64>>, mut state: 
     u64_replace_at(mut state, u, 1u64)
     stack.push(u)
     for d in deps[u] {
+        // A system library can embed the static half of a dual library
+        // whose shared half links back to it. Keep both for reachability,
+        // but order the archive before its consumer. Ninja orders the .so.
+        if instances[u].module.kind == "cc_library" && is_system_lib(instances[d].base) &&
+            !instances[u].module.has_prop("system_shared_libs") &&
+            !instances[u].module.list_prop("shared_libs").contains(instances[d].base.clone()) &&
+            instances[d].module.list_prop("whole_static_libs").contains(instances[u].base.clone()) {
+            let archive_omits_system_libs: bool = false
+            for field in instances[u].module.struct_prop("static") {
+                if field.name == "system_shared_libs" {
+                    if field.value.clone() is .List(items) {
+                        archive_omits_system_libs = items.len() == 0u64
+                    }
+                }
+            }
+            if archive_omits_system_libs { continue }
+        }
         visit(d, instances, deps, mut state, mut order, mut stack)?
     }
     let _popped: u64 = try {
@@ -6668,4 +6736,82 @@ priv fn visit(u: u64, instances: Vec<Instance>, deps: Vec<Vec<u64>>, mut state: 
     }
     u64_replace_at(mut state, u, 2u64)
     order.push(u)
+}
+
+// Android 11 declares a separate compiler-rt module per target architecture.
+pub fn device_link_runtimes(c: Config, arch: str) -> Vec<str> {
+    if c.platform_sdk_version == "30" {
+        return ["libclang_rt.builtins-${compiler_rt_arch(arch)}-android", "libatomic".clone()]
+    }
+    ["libclang_rt.builtins".clone()]
+}
+
+// Android 11 hidl-gen emits ADevice.cpp for IDevice.hal and Atypes.cpp
+// for types.hal. Expand before variants so cc owns compilation and linking.
+priv fn legacy_hidl_adapters(raw: Vec<Module>, c: Config, targets: Vec<str>) -> Vec<Module> {
+    let roots: Vec<str> = []
+    let interfaces: Map<str, u64> = Map.new<str, u64>()
+    let needed: Vec<str> = targets.clone()
+    let suffix: str = "-adapter-helper"
+    for i in 0..raw.len() {
+        let m: Module = raw[i]
+        if m.kind == "hidl_package_root" {
+            let path: str = m.str_prop("path", rel_dir_to_top(m.dir, c.top))
+            roots.push("-r${m.name}:$path")
+        } else if m.kind == "hidl_interface" {
+            interfaces.insert("${m.name}$suffix", i)
+        }
+        for key in ["static_libs", "whole_static_libs", "shared_libs"] {
+            for dep in m.list_prop(key) {
+                if dep.ends_with(suffix) && !needed.contains(dep.clone()) { needed.push(dep.clone()) }
+            }
+        }
+    }
+    let flags: str = shell_join_flags(roots)
+    let result: Vec<Module> = []
+    let pos: u64 = 0u64
+    while pos < needed.len() {
+        let name: str = needed[pos].clone()
+        pos += 1u64
+        let idx: u64 = match interfaces.lookup(name.clone()) { .Some(n) => n, .None => continue, }
+        let parent: Module = raw[idx]
+        let fq: str = parent.name.clone()
+        let at: u64 = match find_str(fq.clone(), "@") { .Some(n) => n, .None => continue, }
+        let pkg: str = replace_all(fq[0..at].clone(), ".", "/")
+        let ver: str = fq[at + 1u64..fq.len()].clone()
+        let src: str = "${name}_genc++"
+        let hdr: str = "${src}_headers"
+        for headers in [false, true] {
+            let lang: str = if headers { "headers" } else { "sources" }
+            let ext: str = if headers { "h" } else { "cpp" }
+            let gen: Module = Module.named("genrule", if headers { hdr.clone() } else { src.clone() }, parent.dir)
+            let outs: Vec<Value> = []
+            for file in parent.list_prop("srcs") {
+                if !file.ends_with(".hal") { continue }
+                let stem: str = strip_extension(notdir_of(file))
+                let base: str = if stem.starts_with("I") { stem[1..stem.len()].clone() } else { stem.clone() }
+                outs.push(.Str("$pkg/$ver/A$base.$ext"))
+            }
+            gen.set_prop("srcs", prop_value(parent, "srcs"))
+            gen.set_prop("out", .List(outs))
+            gen.set_prop("tools", .List([.Str("hidl-gen")]))
+            gen.set_prop("cmd", .Str("$$(location hidl-gen) -R -p . -o $$(genDir) -L c++-adapter-$lang $flags $fq"))
+            result.push(gen)
+        }
+        let lib: Module = Module.named("cc_library", name, parent.dir)
+        let deps: Vec<Value> = [.Str("libhidladapter")]
+        for dep in parent.list_prop("interfaces") {
+            let helper: str = "$dep$suffix"
+            deps.push(.Str(helper.clone()))
+            if !needed.contains(helper.clone()) { needed.push(helper) }
+        }
+        lib.set_prop("vendor_available", .Bool(true))
+        lib.set_prop("generated_sources", .List([.Str(src)]))
+        lib.set_prop("generated_headers", .List([.Str(hdr.clone())]))
+        lib.set_prop("export_generated_headers", .List([.Str(hdr)]))
+        lib.set_prop("static_libs", .List(deps))
+        lib.set_prop("shared_libs", .List([.Str("libbase"), .Str("libcutils"), .Str("libhidlbase"), .Str("liblog"), .Str("libutils")]))
+        result.push(lib)
+    }
+    result
 }

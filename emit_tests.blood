@@ -1994,3 +1994,25 @@ test "glob prefix trimming preserves segment boundaries" {
     assert !glob_match("long/base/*.cc", "x")
     assert glob_match("file", "file")
 }
+
+test "genrule tool files are dependencies but never positional inputs" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/run.py", "")?
+        std.sys.write_text("/pkg/src.map", "")?
+        let bp: str = "genrule { name: \"mapgen\", srcs: [\"src.map\"], tool_files: [\"run.py\"], out: [\"out.map\"], cmd: \"$$(location) $$(in) $$(out)\", }"
+        let text: str = et_emit_graph_text(bp, "/genrule.ninja")?
+        assert text.contains("src.map | pkg/run.py")
+        assert text.contains("cmd = pkg/run.py pkg/src.map out/")
+    }
+}
+
+test "toolchain libraries repack selected members from a tree relative archive" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let bp: str = "toolchain_library { name: \"libunwindpart\", src: \"prebuilts/libgcc.a\", repack_objects_to_keep: [\"unwind.o\", \"fde.o\"], }"
+        let text: str = et_emit_graph_text(bp, "/repack.ninja")?
+        assert text.contains("libunwindpart.a: slice_repack_archive ")
+        assert text.contains("members = unwind.o fde.o")
+        assert !text.contains("pkg/prebuilts/libgcc.a")
+    }
+}

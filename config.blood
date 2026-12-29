@@ -899,7 +899,7 @@ priv fn apply_pascal(mut c: Config, f: Prop) {
         let t: str = text_or(f.value.clone(), c.apex_key_dir)
         c.apex_key_dir = t.clone()
         set_product_var(mut c, "apex_key_dir", .Str(t))
-    } else if key == "PlatformSdkVersion" || key == "PlatformSDKVersion" {
+    } else if key == "PlatformSdkVersion" || key == "PlatformSDKVersion" || key == "Platform_sdk_version" {
         let t: str = text_or(f.value.clone(), c.platform_sdk_version)
         c.platform_sdk_version = t.clone()
         set_product_var(mut c, "platform_sdk_version", .Str(t))

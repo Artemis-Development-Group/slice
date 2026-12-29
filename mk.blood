@@ -25,7 +25,8 @@ pub struct MkState {
     pub line: u64,
     pub unsupported: Vec<str>,
     pub include_stack: Vec<str>,
-    pub pending: Vec<str>,
+    pub expanding_vars: Vec<str>,
+    pub device_arches: Vec<str>,
     pub depth: u64,
     pub fs_enabled: bool,
     pub glob_cache: Map<str, str>,
@@ -150,7 +151,8 @@ pub fn MkState.new(c: Config) -> MkState {
         line: 0,
         unsupported: [],
         include_stack: [],
-        pending: [],
+        expanding_vars: [],
+        device_arches: if c.device_arches.len() > 0u64 { c.device_arches.clone() } else { [c.target_arch.clone()] },
         depth: 0,
         fs_enabled: false,
         glob_cache: Map.new<str, str>(),
@@ -173,49 +175,6 @@ priv fn mk_set_define(mut vars: Map<str, MkVar>, name: str, value: str) {
 
 pub fn MkState.fault(mk: MkState, what: str) -> Fault {
     Fault { msg: "${mk.file}:${mk.line}: $what" }
-}
-
-/// Evaluates one `Android.mk` file (named `path`, in directory `dir`)
-/// on top of the running state `mk`. The driver shares ONE state
-/// across all discovered files, evaluated parent-directory-first
-/// (see `load_modules` in `main.blood`), so globals and helpers
-/// (`define` templates, plain variables) defined by a parent file
-/// are visible to descendants — matching Kati's single namespace.
-/// `LOCAL_*` variables are reset only at module boundaries, via the
-/// files' own `include $(CLEAR_VARS)` (existing `mk_clear_vars`
-/// semantics); `LOCAL_PATH` is re-set per file here (and preserved
-/// by `CLEAR_VARS`), so per-file paths stay correct under sharing.
-/// The return value contains only the modules/unsupported records
-/// added by THIS call (including nested fragment includes), so a
-/// shared state's cumulative lists never double-count.
-priv fn join_mk_continuations(move physical: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    let cur: str = ""
-    let continuing: bool = false
-    for line in move physical {
-        let piece: str = if continuing {
-            trim(line)
-        } else {
-            line
-        }
-        cur = if cur.len() > 0u64 {
-            "$cur$piece"
-        } else {
-            piece
-        }
-        if cur.len() > 0u64 && cur.byte(cur.len() - 1u64) == '\\' {
-            cur = "${cur[0..(cur.len() - 1u64)]} "
-            continuing = true
-        } else {
-            out.push(cur)
-            cur = ""
-            continuing = false
-        }
-    }
-    if cur.len() > 0u64 {
-        out.push(cur)
-    }
-    out
 }
 
 /// Lexical pre-scan for the file-start `CLEAR_VARS` gate (androidmk
@@ -269,6 +228,19 @@ priv fn mk_file_needs_initial_clear(text: str) -> bool {
     false
 }
 
+/// Evaluates one `Android.mk` file (named `path`, in directory `dir`)
+/// on top of the running state `mk`. The driver shares ONE state
+/// across all discovered files, evaluated parent-directory-first
+/// (see `load_modules` in `main.blood`), so globals and helpers
+/// (`define` templates, plain variables) defined by a parent file
+/// are visible to descendants — matching Kati's single namespace.
+/// `LOCAL_*` variables are reset only at module boundaries, via the
+/// files' own `include $(CLEAR_VARS)` (existing `mk_clear_vars`
+/// semantics); `LOCAL_PATH` is re-set per file here (and preserved
+/// by `CLEAR_VARS`), so per-file paths stay correct under sharing.
+/// The return value contains only the modules/unsupported records
+/// added by THIS call (including nested fragment includes), so a
+/// shared state's cumulative lists never double-count.
 pub fn eval_mk(mut mk: MkState, text: str, path: str, dir: str, needs_fs: bool) -> (Vec<Module>, Vec<str>) needs { std.sys.Fs } fails { Fault } {
     mk.file = path.clone()
     mk.dir = dir.clone()
@@ -290,6 +262,24 @@ pub fn eval_mk(mut mk: MkState, text: str, path: str, dir: str, needs_fs: bool) 
         mk_clear_vars(mut mk)
         mk.unsupported.push("${path}:0: no include \u{24}(CLEAR_VARS) before first LOCAL assignment; cleared LOCAL_* at file start")
     }
+    eval_mk_body(mut mk, text, needs_fs)?
+    let mods: Vec<Module> = []
+    let mi: u64 = start_mods
+    while mi < mk.modules.len() {
+        mods.push(mk.modules[mi].clone())
+        mi += 1
+    }
+    let uns: Vec<str> = []
+    let ui: u64 = start_uns
+    while ui < mk.unsupported.len() {
+        uns.push(mk.unsupported[ui].clone())
+        ui += 1
+    }
+    (mods, uns)
+}
+
+/// File and eval bodies share conditional and directive semantics.
+priv fn eval_mk_body(mut mk: MkState, text: str, needs_fs: bool) needs { std.sys.Fs } fails { Fault } {
     let lines: Vec<str> = text.lines()
     let cond_stack: Vec<bool> = []
     let active: bool = true
@@ -407,7 +397,6 @@ pub fn eval_mk(mut mk: MkState, text: str, path: str, dir: str, needs_fs: bool) 
             let silent: bool = trimmed.starts_with("-include")
             let rest: str = trim(trimmed[(if silent { 8u64 } else { 7u64 })..trimmed.len()])
             eval_mk_include(mut mk, rest, silent, needs_fs)?
-            drain_pending(mut mk, needs_fs)?
             continue
         }
         if logical.starts_with("\t") {
@@ -415,46 +404,7 @@ pub fn eval_mk(mut mk: MkState, text: str, path: str, dir: str, needs_fs: bool) 
             continue
         }
         eval_mk_statement(mut mk, trimmed)?
-        drain_pending(mut mk, needs_fs)?
     }
-    let mods: Vec<Module> = []
-    let mi: u64 = start_mods
-    while mi < mk.modules.len() {
-        mods.push(mk.modules[mi].clone())
-        mi += 1
-    }
-    let uns: Vec<str> = []
-    let ui: u64 = start_uns
-    while ui < mk.unsupported.len() {
-        uns.push(mk.unsupported[ui].clone())
-        ui += 1
-    }
-    (mods, uns)
-}
-
-/// Executes lines queued by `$(eval ...)` expansions.
-priv fn drain_pending(mut mk: MkState, needs_fs: bool) needs { std.sys.Fs } fails { Fault } {
-    // Index cursor instead of pop-front copying: statements may append
-    // to `pending` (via `$(eval ...)`) while draining, and the cursor
-    // picks those up in order. The queue is cleared when drained.
-    let pi: u64 = 0
-    while pi < mk.pending.len() {
-        let line: str = mk.pending[pi].clone()
-        pi += 1
-        mk.line += 1
-        let trimmed: str = trim(strip_mk_comment(line))
-        if trimmed.len() == 0 {
-            continue
-        }
-        if starts_with_word(trimmed, "include") || starts_with_word(trimmed, "-include") {
-            let silent: bool = trimmed.starts_with("-include")
-            let rest: str = trim(trimmed[(if silent { 8u64 } else { 7u64 })..trimmed.len()])
-            eval_mk_include(mut mk, rest, silent, needs_fs)?
-            continue
-        }
-        eval_mk_statement(mut mk, trimmed)?
-    }
-    mk.pending.clear()
 }
 
 priv fn starts_with_word(s: str, word: str) -> bool {
@@ -1202,6 +1152,20 @@ priv fn mk_emit_module(mut mk: MkState, kind: str) needs { std.sys.Fs } fails { 
     if effective_kind.contains("_host") {
         m.set_prop("host", .Bool(true))
     }
+    if !m.bool_prop("host", false) {
+        let allowed: Vec<str> = split_words(mk_var(mut mk, "LOCAL_MODULE_TARGET_ARCH", ""))
+        let excluded: Vec<str> = split_words(mk_var(mut mk, "LOCAL_MODULE_UNSUPPORTED_TARGET_ARCH", ""))
+        if allowed.len() > 0u64 || excluded.len() > 0u64 {
+            let selected: Vec<str> = []
+            for arch in mk.device_arches.view_of() {
+                if (allowed.len() == 0u64 || allowed.contains(arch.clone())) && !excluded.contains(arch.clone()) {
+                    selected.push(arch.clone())
+                }
+            }
+            if selected.len() == 0u64 { return }
+            m.set_prop("mk_target_arches", .List(str_list(selected)))
+        }
+    }
     mk.modules.push(move m)
 }
 
@@ -1421,10 +1385,7 @@ priv fn str_list(words: Vec<str>) -> Vec<Value> {
 }
 
 pub fn mk_var(mut mk: MkState, name: str, fallback: str) -> str needs { std.sys.Fs } {
-    // Snapshot (simple?, raw value) first so the recursive expansion
-    // below does not hold a borrow on the map; the depth guard turns
-    // self-referential recursive variables into their raw text
-    // instead of unbounded recursion.
+    // Detect cycles early. Repeated references branch exponentially.
     let found: Option<(bool, str)> = match mk.vars.get_view(name.clone()) {
         .Some(v) => .Some((v.simple, v.value.clone())),
         .None => .None,
@@ -1433,12 +1394,19 @@ pub fn mk_var(mut mk: MkState, name: str, fallback: str) -> str needs { std.sys.
         .Some((simple, raw)) => {
             if simple {
                 raw
+            } else if mk.expanding_vars.contains(name.clone()) {
+                note_unsupported(mut mk, "recursive variable cycle at `$name`")
+                ""
             } else if mk.depth > 32u64 {
                 note_unsupported(mut mk, "recursive variable `$name` exceeds expansion depth")
                 ""
             } else {
                 mk.depth += 1
+                mk.expanding_vars.push(name.clone())
                 let expanded: Option<str> = expand_mk_quiet(mut mk, raw.clone())
+                let _removed: str = try { mk.expanding_vars.pop()? } catch {
+                    std.NotFound { .. } => "",
+                }
                 mk.depth -= 1
                 match expanded {
                     .Some(s) => s,
@@ -2808,10 +2776,20 @@ priv fn mk_call_function(mut mk: MkState, fname: str, rest: str) -> Option<str> 
         mk.depth -= 1
         match expanded {
             .Some(text) => {
-                for line in join_mk_continuations(text.lines()) {
-                    mk.pending.push(line.clone())
+                // Keep the caller's bindings and recursion guard active
+                // while interpreting generated Make directives.
+                let saved_line: u64 = mk.line
+                let fs: bool = mk.fs_enabled
+                mk.depth += 1
+                let ok: bool = try {
+                    eval_mk_body(mut mk, text, fs)?
+                    true
+                } catch {
+                    Fault { .. } => false,
                 }
-                return .Some("")
+                mk.depth -= 1
+                mk.line = saved_line
+                return if ok { .Some("") } else { .None }
             },
             .None => return .None,
         }

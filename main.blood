@@ -189,6 +189,12 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { HostMemory, std.sys.Fs, std.
         let cfg_bytes: Vec<u8> = read_bytes_f(opts.config_path)?
         let cfg_val: Value = parse_json(cfg_bytes, opts.config_path)?
         c.apply_json(cfg_val)
+        // Android 11 stores product tool paths beside unsuffixed
+        // soong.variables, often outside the isolated Slice output.
+        if notdir_of(opts.config_path) == "soong.variables" && opts.product.len() > 0u64 && !opts.product.contains("/") {
+            let tools: str = join_fs(dir_part(opts.config_path), "make_vars-${opts.product}.mk")
+            if exists_f(tools) { apply_make_vars_tools(mut c, read_text_f(tools)?) }
+        }
     } else {
         // Soong reads <cwd>/soong.variables; with --top as the tree
         // root the equivalent is <top>/soong.variables. Read it only
@@ -681,8 +687,9 @@ priv fn apply_make_vars_tools(mut c: Config, text: str) -> () {
             if v.len() > 0u64 {
                 c.cxx = v.clone()
             }
-        } else if ln.starts_with("SOONG_AR := ") && !c.ar.contains("/") {
-            let v0: str = ln[12..ln.len()].clone()
+        } else if (ln.starts_with("SOONG_AR := ") || ln.starts_with("SOONG_TARGET_AR := ")) && !c.ar.contains("/") {
+            let start: u64 = if ln.starts_with("SOONG_TARGET_AR") { 19u64 } else { 12u64 }
+            let v0: str = ln[start..ln.len()].clone()
             let v: str = match find_str(v0.clone(), " ") {
                 .Some(at) => v0[0..at].clone(),
                 .None => v0.clone(),
@@ -1293,7 +1300,7 @@ priv fn glob_match_simple(pat: str, path: str) -> bool {
 
 priv fn process_walk_file(move p: str, name: str, mut bp: Vec<FileHash>, mut mk: Vec<FileHash>, mut files: Vec<str>) needs { std.sys.Fs } fails { Fault } {
     files.push(p.clone())
-    if name == "Android.bp" {
+    if name == "Android.bp" || name == "Blueprints" {
         let data: Vec<u8> = read_bytes_f(p)?
         let h: u64 = hash_bytes(data.view_of())
         let sz: u64 = data.len()
@@ -2010,7 +2017,6 @@ priv fn load_modules(mut lg: Logger, c: Config, bp_files: Vec<FileHash>, mk_file
         // stopped the whole evaluation; note and move on).
         state.modules.clear()
         state.unsupported.clear()
-        state.pending.clear()
         state.include_stack.clear()
         let outcome: Result<(Vec<Module>, Vec<str>), Fault> = try {
             .Ok(eval_mk(mut state, text, f.path, dir2, true)?)
@@ -2725,5 +2731,28 @@ test "discovery skips marked Android output trees and keeps ordinary nested out 
         let (bp, _mk, _hash) = discover(c)?
         assert bp.len() == 1u64
         assert bp[0].path == "/tree/pkg/out/Android.bp"
+    }
+}
+
+test "Android 11 product tool paths include the target archiver and preserve custom paths" {
+    let c: Config = Config.defaults(".", "linux", "x86_64")
+    c.cc = "custom/clang"
+    apply_make_vars_tools(mut c, "SOONG_CLANG := bin/clang
+SOONG_CLANG_CXX := bin/clang++
+SOONG_TARGET_AR := bin/llvm-ar
+")
+    assert c.cc == "custom/clang"
+    assert c.cxx == "bin/clang++"
+    assert c.ar == "bin/llvm-ar"
+}
+
+test "discovery includes legacy Blueprint bootstrap packages" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        make_dir_all_f("/tree/build/blueprint")?
+        write_text_atomic_f("/tree/build/blueprint/Blueprints", "")?
+        let (bp, _mk, _hash) = discover(c)?
+        assert bp.len() == 1u64
+        assert bp[0].path == "/tree/build/blueprint/Blueprints"
     }
 }

@@ -970,7 +970,7 @@ priv fn module_outputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitC
     if kind == "cc_library_shared" || kind == "cc_prebuilt_library_shared" || kind == "cc_library_host_shared" {
         return [cc_shared_path(c, inst)]
     }
-    if kind == "cc_library_static" || kind == "cc_prebuilt_library_static" || kind == "cc_library_host_static" {
+    if kind == "toolchain_library" || kind == "cc_library_static" || kind == "cc_prebuilt_library_static" || kind == "cc_library_host_static" {
         return [cc_static_path(c, inst)]
     }
     if kind == "cc_binary" || kind == "cc_test" || kind == "cc_binary_host" || kind == "cc_test_host" || kind == "cc_prebuilt_binary" {
@@ -2992,9 +2992,13 @@ priv fn shell_quote_token(tok: str) -> str {
 /// *2y* variants (cc/config global.go + compiler.go parse*Std).
 /// An explicit `gnu_extensions: false` strips the `gnu` prefix
 /// (gnu17 -> c17, gnu++20 -> c++20).
-priv fn cc_std_flag(m: Module, key: str) -> str {
+priv fn cc_std_flag(m: Module, key: str, legacy: bool) -> str {
     let s0: str = m.str_prop(key, "")
-    let s: str = if s0.len() == 0u64 {
+    let s: str = if legacy && s0.len() == 0u64 {
+        if key == "c_std" { "gnu99".clone() } else { "gnu++17".clone() }
+    } else if legacy && s0 == "experimental" {
+        if key == "c_std" { "gnu11".clone() } else { "gnu++2a".clone() }
+    } else if s0.len() == 0u64 {
         if key == "c_std" { "gnu23".clone() } else { "gnu++20".clone() }
     } else if s0 == "experimental" {
         if key == "c_std" { "gnu2y".clone() } else { "gnu++2y".clone() }
@@ -3424,6 +3428,9 @@ pub fn sysroot_flag(c: Config, v: Variant) -> str needs { std.sys.Fs } {
         let gcc_lib_bit: str = if v.arch == "x86" { "${gcc_lib}/32".clone() } else { gcc_lib.clone() }
         let mingw_lib: str = "${root}/lib$bit"
         let mflag: str = if v.arch == "x86" { "-m32".clone() } else { "-m64".clone() }
+        if c.platform_sdk_version == "30" {
+            return ninja_escape("--sysroot=$root -isystem $root/include $mflag -B$root/bin -B$gcc_lib_bit -L$gcc_lib_bit -B$mingw_lib -L$mingw_lib")
+        }
         ninja_escape("--sysroot=$root -isystem $libcxx -isystem ${root}/include $mflag -B${root}/bin -B$gcc_lib_bit -L$gcc_lib_bit -B$mingw_lib -L$mingw_lib")
     } else {
         ""
@@ -4476,6 +4483,21 @@ priv fn emit_instance_inner_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config,
     let inst: Instance = g.instances[idx]
     let m: Module = inst.module
     let kind: str = m.kind.clone()
+    if kind == "toolchain_library" {
+        let src: str = m.str_prop("src", "")
+        if src.len() == 0u64 { fail Fault { msg: "toolchain_library ${inst.base} has no source for ${inst.variant.arch}" } }
+        let members: Vec<str> = m.list_prop("repack_objects_to_keep")
+        let dest: str = cc_static_path(c, inst)
+        let input: str = join_fs(c.top, src)
+        if members.len() == 0u64 {
+            write_edge(mut w, [dest], "slice_copy", [input], [])?
+        } else {
+            write_edge(mut w, [dest], "slice_repack_archive", [input], [
+                Prop { name: "members", value: .Str(shell_join_flags(members)) },
+            ])?
+        }
+        return EmitStat { edges: 1u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
+    }
     if kind == "cc_library_headers" || kind == "cc_prebuilt_library_headers" {
         let empty: Vec<str> = []
         write_edge(mut w, [headers_marker(c, inst)], "phony", empty, [])?
@@ -4740,33 +4762,50 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     } else {
         exported_cflags_c(g, idx, c, mut cache)
     }
-    // No forced -std default: absent/empty c_std/cpp_std emit no
-    // -std flag (cc_std_flag); gnu_extensions:false strips "gnu".
-    let c_std_flag: str = cc_std_flag(m, "c_std")
-    let cpp_std_flag: str = cc_std_flag(m, "cpp_std")
+    // Android 11 puts language defaults before module-specific flags.
+    let c_std_flag: str = cc_std_flag(m, "c_std", c.platform_sdk_version == "30")
+    let cpp_std_flag: str = cc_std_flag(m, "cpp_std", c.platform_sdk_version == "30")
     let base_flags: Vec<str> = m.list_prop("cflags")
-    let cflags_c: Vec<str> = base_flags.clone()
+    let cflags_c: Vec<str> = []
+    let cflags_cpp: Vec<str> = []
+    if c.platform_sdk_version == "30" {
+        cflags_c.push(c_std_flag.clone())
+        cflags_cpp.push(cpp_std_flag.clone())
+        cflags_cpp.push("-fno-exceptions".clone())
+    }
+    if inst.variant.os == "windows" && c.platform_sdk_version == "30" {
+        for flag in ["-DUSE_MINGW", "-DWIN32_LEAN_AND_MEAN", "-D__STDC_FORMAT_MACROS", "-D__STDC_CONSTANT_MACROS", "-D__USE_MINGW_ANSI_STDIO=1", "-D_WIN32_WINNT=0x0601", "-DWINVER=0x0601", "-D_FILE_OFFSET_BITS=64"] {
+            cflags_c.push(flag.clone())
+            cflags_cpp.push(flag.clone())
+        }
+        for flag in ["-nostdinc++", "-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS", "-D_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS", "-D_LIBCPP_HAS_THREAD_API_WIN32"] {
+            cflags_cpp.push(flag.clone())
+        }
+    }
+    for fl in base_flags {
+        cflags_c.push(fl.clone())
+        cflags_cpp.push(fl.clone())
+    }
     for fl in m.list_prop("conlyflags") {
         cflags_c.push(fl.clone())
     }
     for fl in m.list_prop("clang_cflags") {
         cflags_c.push(fl.clone())
     }
-    if c_std_flag.len() > 0 {
+    if c.platform_sdk_version != "30" && c_std_flag.len() > 0 {
         cflags_c.push(c_std_flag.clone())
     }
     let cpp_flags_list: Vec<str> = m.list_prop("cppflags")
-    let cflags_cpp: Vec<str> = base_flags
     for fl in cpp_flags_list.clone() {
         cflags_cpp.push(fl.clone())
     }
     for fl in m.list_prop("clang_cppflags") {
         cflags_cpp.push(fl.clone())
     }
-    if cpp_std_flag.len() > 0 {
+    if c.platform_sdk_version != "30" && cpp_std_flag.len() > 0 {
         cflags_cpp.push(cpp_std_flag.clone())
     }
-    if m.has_prop("rtti") {
+    if m.has_prop("rtti") || (c.platform_sdk_version == "30" && inst.variant.os == "android") {
         if m.bool_prop("rtti", false) {
             cflags_cpp.push("-frtti".clone())
         } else {
@@ -4785,7 +4824,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         cflags_c.push(lto_flag.clone())
         cflags_cpp.push(lto_flag.clone())
     }
-    if m.kind.contains("library") || m.kind.contains("shared") {
+    if (m.kind.contains("library") || m.kind.contains("shared")) && inst.variant.os != "windows" {
         cflags_c.push("-fPIC")
         cflags_cpp.push("-fPIC")
     }
@@ -4813,7 +4852,9 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     // Device compiles are platform-style (Soong): -nostdlibinc
     // plus explicit bionic include dirs; an NDK --sysroot alone
     // surfaces the wrong (API-frozen) headers.
-    if inst.variant.os == "windows" {
+    if inst.variant.os == "windows" && c.platform_sdk_version == "30" {
+        if want_libcpp_includes { cflags_cpp.push("-I${c.top}/external/libcxx/include") }
+    } else if inst.variant.os == "windows" {
         // Soong cc/stl.go non-bionic static libc++ flags.
         for wf in ["-nostdinc++".clone(), "-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS=".clone(), "-D_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS=".clone(), "-D_LIBCPP_HAS_THREAD_API_WIN32=1".clone()] {
             cflags_cpp.push(wf.clone())
@@ -4848,8 +4889,8 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             }
         }
         if !has_fortify {
-            cflags_c.push("-D_FORTIFY_SOURCE=3".clone())
-            cflags_cpp.push("-D_FORTIFY_SOURCE=3".clone())
+            cflags_c.push(if c.platform_sdk_version == "30" { "-D_FORTIFY_SOURCE=2".clone() } else { "-D_FORTIFY_SOURCE=3".clone() })
+            cflags_cpp.push(if c.platform_sdk_version == "30" { "-D_FORTIFY_SOURCE=2".clone() } else { "-D_FORTIFY_SOURCE=3".clone() })
         }
         cflags_c.push("-nostdlibinc".clone())
         cflags_cpp.push("-nostdlibinc".clone())
@@ -5062,6 +5103,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
     // module asflags/clang_asflags plus the include dirs the C
     // compiles get, so headers resolve the same way.
     let as_list: Vec<str> = m.list_prop("asflags")
+    if c.platform_sdk_version == "30" { as_list.push("-D__ASSEMBLY__".clone()) }
     for fl in m.list_prop("clang_asflags") {
         as_list.push(fl.clone())
     }
@@ -5303,6 +5345,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         }
     }
     let ld: Vec<str> = dedup_strs(flag_list(m, ["ldflags"]))
+    if c.platform_sdk_version == "30" && inst.variant.os == "android" { ld.push("-fuse-ld=lld".clone()) }
     // Soong cc/sanitize.go: sanitize flags ride the linker line too
     // so the driver pulls in the sanitizer runtime (e.g. libbase's
     // sanitize.misc_undefined: ["integer"] -> ubsan handlers).
@@ -5324,7 +5367,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         // Soong stl.go + config/x86_windows_host.go: static libc++
         // suppresses driver stdlib, and WindowsLdflags adds the
         // mingw runtime libs / PE flags.
-        for wf in ["-nostdlib++".clone(), "-static-libgcc".clone(), "-Wl,--dynamicbase".clone(), "-Wl,--nxcompat".clone(), "-lucrt".clone(), "-lssp".clone(), "-ladvapi32".clone(), "-lntdll".clone()] {
+        for wf in ["-nostdlib++".clone(), "-static-libgcc".clone(), "-Wl,--dynamicbase".clone(), "-Wl,--nxcompat".clone(), if c.platform_sdk_version == "30" { "-fuse-ld=lld".clone() } else { "-lucrt".clone() }, "-lssp".clone(), "-ladvapi32".clone(), "-lntdll".clone()] {
             if !ld.contains(wf.clone()) {
                 ld.push(wf.clone())
             }
@@ -6112,14 +6155,11 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
     // the module opts out via no_libcrt. nocrt only suppresses startup objects.
     let bionic_linking: bool = m.kind.clone() == "cc_library" || m.kind.clone() == "cc_library_shared" || m.kind.clone() == "cc_library_host_shared" || m.kind.clone() == "cc_binary" || m.kind.clone() == "cc_binary_host" || m.kind.clone() == "cc_test" || m.kind.clone() == "cc_test_host" || m.kind.clone() == "cc_benchmark" || m.kind.clone() == "cc_benchmark_host" || m.kind.clone() == "cc_aconfig_library"
     if inst.variant.os == "android" && bionic_linking && !m.bool_prop("no_libcrt", false) && !m.kind.clone().contains("static") {
-        match find_inst_dep(g, idx, "libclang_rt.builtins".clone(), c) {
-            .Some(bidx) => {
+        for runtime in device_link_runtimes(c, inst.variant.arch) {
+            if find_inst_dep(g, idx, runtime.clone(), c) is .Some(bidx) {
                 let bp: str = cc_static_path(c, g.instances[bidx])
-                if !final_static.contains(bp.clone()) && !wholes.contains(bp.clone()) {
-                    final_static.push(bp)
-                }
-            },
-            .None => (),
+                if !final_static.contains(bp.clone()) && !wholes.contains(bp.clone()) { final_static.push(bp) }
+            }
         }
     }
     // Soong cc/linker.go: non-bionic linux host links append the
@@ -8400,48 +8440,9 @@ priv fn emit_genrule_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
         }
         return stat
     }
+    // Only sources belong in $(in). A positional tool can otherwise
+    // be mistaken for the destination and overwritten by its own command.
     let inputs: Vec<str> = files
-    for key in ["tool_files"] {
-        for pat in m.list_prop(key) {
-            if pat.starts_with(":") || pat.contains(":") {
-                for o in ref_outputs_c(g, inst.variant, pat.clone(), c, mut cache)? {
-                    inputs.push(o.clone())
-                }
-            } else {
-                for f in expand_pattern_c(m.dir, pat, mut cache)? {
-                    inputs.push(f.clone())
-                }
-            }
-        }
-    }
-    for r in m.list_prop("srcs") {
-        if r.starts_with(":") || r.contains(":") {
-            for o in ref_outputs_c(g, inst.variant, r.clone(), c, mut cache)? {
-                if !inputs.contains(o.clone()) {
-                    inputs.push(o.clone())
-                }
-            }
-        }
-    }
-    // $(in) expands to srcs (+ tool_files), never tool outputs:
-    // tools join `inputs` below only as edge dependencies.
-    let in_srcs: Vec<str> = inputs.clone()
-    for tname in m.list_prop("tools") {
-        if tname.starts_with(":") || tname.contains(":") {
-            for o in ref_outputs_c(g, inst.variant, tname.clone(), c, mut cache)? {
-                inputs.push(o.clone())
-            }
-        } else {
-            match find_inst(g, inst.variant, tname.clone(), c) {
-                .Some(tidx) => {
-                    for o in module_outputs_c(g, tidx, c, mut cache)? {
-                        inputs.push(o.clone())
-                    }
-                },
-                .None => inputs.push(join_fs(m.dir, tname.clone())),
-            }
-        }
-    }
     let gd: str = gen_dir(c, inst)
     let outs: Vec<str> = []
     for o in m.list_prop("out") {
@@ -8452,12 +8453,15 @@ priv fn emit_genrule_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut ca
     }
     let collected2: Vec<str> = []
     let tools_list2: Vec<str> = genrule_ordered_tools_c(g, inst, c, mut cache)?
-    let cmd2: str = substitute_genrule_cmd_c(cmd_template.clone(), g, inst, in_srcs.view_of(), outs.view_of(), tools_list2.view_of(), c, mut cache, mut collected2)?
+    let cmd2: str = substitute_genrule_cmd_c(cmd_template.clone(), g, inst, inputs.view_of(), outs.view_of(), tools_list2.view_of(), c, mut cache, mut collected2)?
     let mut_exclude: Vec<str> = inputs.clone()
     for o in outs.view_of() {
         mut_exclude.push(o.clone())
     }
     let implicit2: Vec<str> = label_outputs_c(g, inst, collected2, mut_exclude, c, mut cache)?
+    for tool in tools_list2 {
+        if !inputs.contains(tool.clone()) { push_unique_str(mut implicit2, tool.clone()) }
+    }
     write_edge_imp(mut w, outs.clone(), "slice_genrule", inputs, implicit2, [
         Prop { name: "cmd", value: .Str(cmd2) },
     ])?
@@ -8831,7 +8835,7 @@ priv fn clang_prebuilt_root(c: Config) -> str needs { std.sys.Fs } {
             join_fs(c.top.clone(), cc.clone())
         }
         let root: str = dir_part(dir_part(cc_abs.clone()).clone())
-        if root.len() > 0u64 && exists_f(join_fs(root.clone(), "lib/clang")) {
+        if root.len() > 0u64 && (exists_f(join_fs(root.clone(), "lib/clang")) || exists_f(join_fs(root.clone(), "lib64/clang"))) {
             return root.clone()
         }
     }
@@ -8860,7 +8864,7 @@ priv fn clang_prebuilt_root(c: Config) -> str needs { std.sys.Fs } {
 
 // Compiler-rt uses i686 in Android filenames, while libc++ uses i386
 // for the platform directory.
-priv fn compiler_rt_arch(arch: str) -> str {
+pub fn compiler_rt_arch(arch: str) -> str {
     if arch == "x86" { "i686" } else { llvm_arch_dir(arch.clone()) }
 }
 
@@ -8909,7 +8913,7 @@ priv fn llvm_prebuilt_src_file(c: Config, inst: Instance, shared: bool) -> str n
         // llvm_prebuilt_library*: Android static libs live under
         // lib/clang/<ver>/lib/linux/<arch>/<name>.a (or
         // <name>-<arch>-android.a), not android_libc++/.
-        let clang_lib: str = join_fs(join_fs(root.clone(), "lib"), "clang")
+        let clang_lib: str = if exists_f(join_fs(root, "lib/clang")) { join_fs(root, "lib/clang") } else { join_fs(root, "lib64/clang") }
         let vers: Vec<str> = []
         let ventries: Vec<std.sys.DirEntry> = try {
             list_f(clang_lib.clone())?
@@ -8984,7 +8988,7 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
         let lib_name: str = m.str_prop("lib_name", inst.base.clone())
         let root: str = clang_prebuilt_root(c)
         if root.len() > 0u64 {
-            let clang_lib: str = join_fs(join_fs(root.clone(), "lib"), "clang")
+            let clang_lib: str = if exists_f(join_fs(root, "lib/clang")) { join_fs(root, "lib/clang") } else { join_fs(root, "lib64/clang") }
             let vers: Vec<str> = []
             let ventries: Vec<std.sys.DirEntry> = try {
                 list_f(clang_lib.clone())?
@@ -9005,6 +9009,7 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
                 let cands: Vec<str> = []
                 if inst.variant.os == "android" {
                     let suffix: str = m.str_prop("suffix", "")
+                    if lib_name.ends_with("-android") { cands.push(join_fs(linux_dir, "$lib_name.$ext")) }
                     cands.push(join_fs(linux_dir.clone(), "$lib_name-${compiler_rt_arch(inst.variant.arch.clone())}-android$suffix.$ext"))
                     cands.push(join_fs(linux_dir.clone(), "$lib_name-$ext"))
                     cands.push(join_fs(join_fs(linux_dir.clone(), llvm_arch_dir(inst.variant.arch.clone())), "$lib_name-$ext"))
@@ -11700,12 +11705,13 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         // list since stubs collapse host/device variants by name.
         let required: Map<str, bool> = Map.new<str, bool>()
         for prop in ["required", "host_required", "target_required", "required_modules", "vintf_fragment_modules"] {
+            if c.platform_sdk_version == "30" && (prop == "host_required" || prop == "target_required" || prop == "required") { continue }
             for entry in mmod.list_prop(prop) {
                 let name: str = if entry.starts_with("//") { bare_license_name(entry) } else { apex_bare_name(entry) }
                 required.insert(name, true)
             }
         }
-        let reqs: Vec<str> = []
+        let reqs: Vec<str> = if c.platform_sdk_version == "30" { mmod.list_prop("required") } else { [] }
         let shared_names: Vec<str> = mmod.list_prop("shared_libs")
         let static_names: Vec<str> = mmod.list_prop("static_libs")
         let whole_names: Vec<str> = mmod.list_prop("whole_static_libs")
@@ -11762,6 +11768,15 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         if reqs.len() > 0 {
             let req_text: str = join_strs(reqs, " ")
             w.line("LOCAL_REQUIRED_MODULES := $req_text")?
+        }
+        if c.platform_sdk_version == "30" {
+            for key in ["host_required", "target_required"] {
+                let names: Vec<str> = inst.module.list_prop(key)
+                if names.len() > 0u64 {
+                    let var: str = if key == "host_required" { "LOCAL_HOST_REQUIRED_MODULES" } else { "LOCAL_TARGET_REQUIRED_MODULES" }
+                    w.line("$var := ${join_strs(names, " ")}")?
+                }
+            }
         }
         // Generic Make prebuilts reapply C++ STL defaults, adding platform
         // libraries even when the graph already selected vendor variants.

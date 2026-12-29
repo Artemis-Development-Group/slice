@@ -2568,3 +2568,87 @@ test "cached defaults templates store each contributor once in first-visit order
     assert tmpl.blocks[2].id == 0u64
     assert tmpl.blocks[3].id == 2u64
 }
+
+test "Make host and device phony packages can share a name" {
+    let device: Module = mod1("phony", "runtime", "art")
+    device.from_mk = true
+    let host: Module = with_prop(device, "host", .Bool(true))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [device, host], test_config(), [], true)? }
+    assert g.instances.len() == 2u64
+    assert g.instances[0].variant.os != g.instances[1].variant.os
+}
+
+test "Android 11 required packages are Make install metadata and compile deps remain checked" {
+    let c: Config = test_config()
+    c.apply_json(.Struct([Prop { name: "Platform_sdk_version", value: .Int(30) }]))
+    assert c.platform_sdk_version == "30"
+    let secret: Module = with_prop(gt_ns_module("a", "secret", []), "visibility", strs_value(["//visibility:private"]))
+    let client: Module = with_prop(gt_ns_module("b", "client", []), "required", strs_value(["secret"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [secret.clone(), client.clone()], c, [], true)? }
+    let idx: u64 = gt_find(g.clone(), "client") - 1u64
+    assert g.deps[idx].len() == 0u64
+    assert g.instances[idx].module.list_prop("required")[0] == "secret"
+    let both: Module = with_prop(client, "deps", strs_value(["secret"]))
+    let err: bool = provide { std.tasks.PoolTasks } { gt_err(move [secret, both], c, [], true) }
+    assert err
+}
+
+test "SDK library stubs have separate visibility from their implementation" {
+    let sdk: Module = mod1("java_sdk_library", "api", "private")
+    sdk.set_prop("visibility", strs_value(["//visibility:private"]))
+    sdk.set_prop("stubs_library_visibility", strs_value(["//visibility:public"]))
+    let client: Module = gt_ns_module("other", "client", ["api.stubs"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [sdk, client], test_config(), [], true)? }
+    assert gt_find(g.clone(), "api.stubs") > 0u64
+    assert g.instances[gt_find(g.clone(), "api.impl") - 1u64].module.list_prop("visibility")[0] == "//visibility:private"
+}
+
+test "common consumer finds a combined sanitizer binary across packages" {
+    let bin: Module = with_prop(mod1("cc_binary", "helper", "tools"), "sanitize", strs_value(["address", "fuzzer"]))
+    let client: Module = gt_ns_module("other", "client", ["helper"])
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [bin, client], test_config(), [], true)? }
+    let idx: u64 = gt_find(g.clone(), "client") - 1u64
+    assert g.instances[g.deps[idx][0]].variant.sanitize == "address+fuzzer"
+}
+
+test "dual library static archive can bootstrap its shared system dependency" {
+    let math: Module = with_prop(mod1("cc_library", "libm", "math"), "whole_static_libs", strs_value(["routines"]))
+    let routines: Module = with_prop(mod1("cc_library", "routines", "other"), "static", .Struct([Prop { name: "system_shared_libs", value: .List([]) }]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [math, routines], test_config(), [], true)? }
+    assert gt_find(g.clone(), "routines") > 0u64
+}
+
+test "partial links depend on object modules and leave file inputs alone" {
+    let m: Module = with_prop(mod1("cc_object", "crtbegin_so", "libc"), "objs", strs_value(["crtbegin_so1", "extra.o"]))
+    m.set_prop("objects", strs_value(["crtbrand"]))
+    let names: Vec<str> = dep_names(m, gt_known_map(["crtbegin_so1".clone(), "crtbrand".clone()]))
+    assert names.contains("crtbegin_so1") && names.contains("crtbrand")
+    assert !names.contains("extra.o")
+}
+
+test "Android 11 AIDL names distinguish latest frozen and development libraries" {
+    let c: Config = test_config()
+    c.platform_sdk_version = "30"
+    let api: Module = with_prop(mod1("aidl_interface", "iface", "pkg"), "versions", strs_value(["1", "2"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [api], c, [], true)? }
+    for name in ["iface-java", "iface-V2-java", "iface-unstable-java", "iface-ndk_platform", "iface-V1-cpp", "iface-unstable-cpp"] {
+        assert gt_find(g.clone(), name) > 0u64
+    }
+    assert gt_find(g.clone(), "iface-V2-cpp") == 0u64
+}
+
+test "Android 11 HIDL adapters generate wrapper sources, headers and a native library" {
+    let c: Config = test_config()
+    c.platform_sdk_version = "30"
+    let api: Module = with_prop(mod1("hidl_interface", "test.hal@1.0", "pkg"), "srcs", strs_value(["IDevice.hal", "types.hal"]))
+    let raw: Vec<Module> = [api, mod1("hidl_package_root", "test.hal", "pkg"), mod1("cc_binary_host", "hidl-gen", "tools")]
+    for dep in ["libbase", "libcutils", "libhidlbase", "liblog", "libutils", "libhidladapter"] {
+        raw.push(mod1("cc_library", dep, "pkg"))
+    }
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move raw, c, ["test.hal@1.0-adapter-helper"], false)? }
+    let src: u64 = gt_find(g.clone(), "test.hal@1.0-adapter-helper_genc++")
+    assert src > 0u64
+    assert g.instances[src - 1u64].module.list_prop("out").contains("test/hal/1.0/ADevice.cpp")
+    assert g.instances[src - 1u64].module.list_prop("out").contains("test/hal/1.0/Atypes.cpp")
+    assert gt_find(g.clone(), "test.hal@1.0-adapter-helper_genc++_headers") > 0u64
+}

@@ -906,3 +906,71 @@ test "file read form returns content and missing or write forms degrade" {
     assert unsupported.len() == 2u64
     }
 }
+
+test "recursive eval respects generated conditionals and preserves caller state" {
+    provide { std.sys.SystemFs } {
+    // Android 11 base_rules.mk walks parents with a guarded recursive eval.
+    let text: str = "include $(CLEAR_VARS)
+LOCAL_MODULE := demo
+define visit
+ifndef seen
+seen := yes
+LOCAL_SRC_FILES += first.c
+$$$$(eval $$$$(call visit))
+else
+LOCAL_SRC_FILES += last.c
+endif
+endef
+$(eval $(call visit))
+LOCAL_SRC_FILES += $(eval more := inline.c)$(more)
+include $(BUILD_EXECUTABLE)
+"
+    let (mods, unsupported) = eval(text)?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    let srcs: Vec<str> = mods[0].list_prop("srcs")
+    assert srcs.len() == 3u64
+    assert srcs[0] == "first.c"
+    assert srcs[1] == "last.c"
+    assert srcs[2] == "inline.c"
+    }
+}
+
+test "branching recursive variables terminate and later expansions still work" {
+    provide { std.sys.SystemFs } {
+    let text: str = "a = $(b) $(b)
+b = $(a)
+cycle := $(a)
+b := ok
+include $(CLEAR_VARS)
+LOCAL_MODULE := $(a)
+include $(BUILD_EXECUTABLE)
+"
+    let (mods, unsupported) = eval(text)?
+    assert unsupported.len() == 2u64
+    assert unsupported[0].contains("recursive variable cycle")
+    assert mods[0].name == "ok ok"
+    }
+}
+
+test "Make prebuilt target arch filters select only configured sources" {
+    provide { std.sys.SystemFs } {
+    let text: str = "include $(CLEAR_VARS)
+LOCAL_MODULE := tool
+LOCAL_MODULE_CLASS := EXECUTABLES
+LOCAL_MODULE_TARGET_ARCH := arm
+LOCAL_SRC_FILES := arm/tool
+include $(BUILD_PREBUILT)
+include $(CLEAR_VARS)
+LOCAL_MODULE := tool
+LOCAL_MODULE_CLASS := EXECUTABLES
+LOCAL_MODULE_TARGET_ARCH := arm64
+LOCAL_SRC_FILES := arm64/tool
+include $(BUILD_PREBUILT)
+"
+    let (mods, unsupported) = eval(text)?
+    assert unsupported.len() == 0u64
+    assert mods.len() == 1u64
+    assert mods[0].list_prop("srcs")[0] == "arm64/tool"
+    }
+}
