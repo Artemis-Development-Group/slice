@@ -18,14 +18,14 @@ here). Kati delegation is implemented (bridges staged under
 registry staging, combined wrapper subninjas the Kati manifest).
 
 - Blood **0.0.26** is now the pinned toolchain; `blood check` passes,
-  **311 tests pass** (native), and `blood build slice.main -o slice`
-  succeeds. `SLICE_VERSION_NUM` is 60.
+  **326 tests pass** (native), and `blood build slice.main -o slice`
+  succeeds. `SLICE_VERSION_NUM` is 61.
 - Strict cold generation with Kati peaked at **3.23 GB combined RSS on GSI**
   and **3.28 GB on SDK** in 200 ms samples on Linux with glibc. See
   docs/ROADMAP.md for measurement scope.
-- Android 11 `aosp_n112`
-  remains blocked in native Make evaluation. The probe was stopped at
-  6.12 GB and rising. Use a separate output directory and monitor RSS.
+- Android 11 `aosp_n112` completes native Make evaluation and builds
+  seven liblog shared libraries. Full graph resolution stops at Wi-Fi
+  CA certificate modules. See docs/ROADMAP.md for the probe.
 - Historical full-tree GSI cold gen (`slice-full-1mAEX2`, `--force --lenient
   --product artemis_gsi_a64 -j 32`, 15,703 `Android.bp`, 68 `Android.mk`,
   72,631 modules → 149,834 instances, 1,585,200 edges): **2m01.11s wall**,
@@ -144,7 +144,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 | `mk.blood` | `Android.mk` evaluator (`define`/`eval`/`foreach`, restricted `$(shell)` emulator, `inherit-product`, `$(origin)`, `$(file)`) |
 | `emit.blood` | streaming Ninja writer, rules (incl. `slice_hidl`/`slice_cc_as`/`slice_strip`), DP glob matcher, escaping |
 | `families.blood` | per-family emitters (cc incl. stanzas/STL, java/android aapt2→javac→d8→signapk, apex, aidl/hidl, aconfig, rust, python, sh, prebuilt, genrule) + bridge outputs (`EmitCache` threaded through) |
-| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 60), parse cache |
+| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 61), parse cache |
 | `fsx.blood` | fault-converting fs wrappers |
 | `main.blood` logging | `-v` stage banners, `--log FILE` (buffered `Logger`; live tail is stderr/time.log) |
 | `docs/ARCHITECTURE.md` | design + incremental guarantees |

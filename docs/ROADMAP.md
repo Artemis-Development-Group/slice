@@ -8,14 +8,27 @@ was designed so each item slots in without restructuring.
 
 ## Android 11 readiness
 
-Keep Soong for Android 11 production builds. An isolated strict run for
-`aosp_n112` with the product's `soong.variables` parsed 6,158 Blueprint
-files and discovered 1,676 Android.mk files. We stopped it during native
-Make evaluation at 5,972,820 KiB sampled RSS (6.12 GB and rising), before
-Kati or graph generation. The product's Soong list has 311 Make entry
-points. Check recursion and repeated evaluation before attempting a full
-build. Slice now skips directories marked `.out-dir` or `.find-ignore`,
-so a separate Android output tree such as `out-n112` stays out of discovery.
+The Android 11 `aosp_n112` probe now evaluates 1,676 Android.mk files
+and loads 21,653 modules across Make and 6,159 Blueprint files. Inline
+Make eval handling fixes the repeated expansion that previously took
+more than 6 GB. Targeted strict generation for `liblog` took 6.73 seconds
+and peaked at 312,368 KiB sampled RSS. This measures the targeted run only.
+Ninja completed 2,880 steps and produced seven shared libraries across
+arm64 (normal, recovery, ramdisk), Linux and Windows (x86 and x86_64).
+An immediate Ninja rerun had no work.
+
+From the Slice checkout, set T to the Android 11 root and run when no
+other Android build is active. Use fresh output for each cold probe.
+
+```sh
+D=$(mktemp -d "$PWD/.slice-trial/strict9-eleven-XXXXXX")
+nice -n 10 ./slice --force -v --product aosp_n112 -j 12 --kati on   --config "$T/out-n112/soong/soong.variables" --top "$T" --out "$D/out" liblog &&
+  (cd "$T" && nice -n 10 ninja -f "$D/out/combined-aosp_n112.ninja" liblog)
+```
+
+Without the target, strict resolution stops at a missing Wi-Fi CA
+certificate module. Full Kati generation and image compilation remain
+unverified. Keep Soong for production builds.
 
 ## Module-name coverage on 2026-12-28
 
