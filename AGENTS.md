@@ -20,10 +20,10 @@ registry staging, combined wrapper subninjas the Kati manifest).
 - Blood **0.0.26** is now the pinned toolchain; `blood check` passes,
   **311 tests pass** (native), and `blood build slice.main -o slice`
   succeeds. `SLICE_VERSION_NUM` is 60.
-- Strict cold generation with Kati peaked at **3.28 GB combined RSS on GSI**
-  and **3.32 GB on SDK** in 200 ms samples on Linux with glibc. See
+- Strict cold generation with Kati peaked at **3.23 GB combined RSS on GSI**
+  and **3.28 GB on SDK** in 200 ms samples on Linux with glibc. See
   docs/ROADMAP.md for measurement scope.
-- A subsequent GSI run peaked at 3.23 GB. Android 11 `aosp_n112`
+- Android 11 `aosp_n112`
   remains blocked in native Make evaluation. The probe was stopped at
   6.12 GB and rising. Use a separate output directory and monitor RSS.
 - Historical full-tree GSI cold gen (`slice-full-1mAEX2`, `--force --lenient

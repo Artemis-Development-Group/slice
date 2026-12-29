@@ -21,7 +21,7 @@ Slice is at **v0.1** and is developed against Blood **0.0.26**
 with Kati succeeds on `artemis_gsi_a64` and `sdk_phone64_x86_64`. Both
 runs use the Android tree's prebuilt `ckati` and emit over 1.37 million
 Slice Ninja edges each. Sampled peak RSS for Slice and Kati combined
-was **3.28 GB on GSI** and **3.32 GB on SDK** during cold generation.
+was **3.23 GB on GSI** and **3.28 GB on SDK** during cold generation.
 
 On December 28, 2026, Slice reached **100% module-name precision and recall**
 on both measured products. The GSI index matched all **74,778** names in

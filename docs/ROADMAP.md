@@ -53,7 +53,7 @@ are historical baselines.
 
 ## Combined generation memory on 2026-12-28
 
-Strict cold runs with Blood 0.0.26 and `--force --kati on -j 32` stayed
+Initial strict cold runs with Blood 0.0.26 and `--force --kati on -j 32` stayed
 below 4 GB on Linux with glibc. Both peaks occurred during Kati, when
 Slice retained 146–148 MiB. The Make bridge now reuses Slice's license
 metadata. Audits found no missing outputs for metadata dependencies,
@@ -71,15 +71,19 @@ RSS for Slice, its children and the timing wrapper. This can count shared
 pages twice and miss short spikes. The figures exclude subsequent Ninja
 compilation. The target is measured on these products, with no enforced cap.
 
-A follow-up GSI run with packed alias names peaked at **3,157,192 KiB
-(3.23 GB)**. Slice retained 93 MiB at that peak. The module index and
-all 6,776,629 lines of the Slice manifest matched after output path
-normalization. Make prebuilt paths now preserve image names such as
+Follow-up runs with packed alias names peaked at **3,157,192 KiB
+(3.23 GB) on GSI** and **3,205,916 KiB (3.28 GB) on SDK**. Slice retained
+93 MiB and 112 MiB respectively at those peaks. Both module indexes and
+both Slice manifests matched after output path normalization. Building
+`liblog` together with vendor and common license copies took 3,050 steps
+on GSI and 3,078 on SDK. Slice and Ninja did no work on repeat runs.
+
+Make prebuilt paths now preserve image names such as
 `#vendor`. With `--kati off`, the combined wrapper ignores old Make
 manifests. A focused test of 20,000 long paths against `**/*.java` took
 37–38 ms after shrinking the glob table and skipping literal directories,
-down from 352–356 ms. The full run was paused for another build, so its
-wall time cannot establish an end-to-end speedup.
+down from 352–356 ms. Both full runs paused for other builds, so their
+wall times cannot establish an end-to-end speedup.
 
 ## Reproducing the module-name comparison
 
