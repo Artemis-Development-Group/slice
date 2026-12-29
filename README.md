@@ -6,26 +6,22 @@ It reads `Android.bp` files (Blueprint syntax) and — for backward
 compatibility — the older `Android.mk` files, resolves the module graph,
 and streams a Ninja build file you can feed to `ninja`.
 
-The goal is feature parity with Soong while being faster and fitting in
-16 GiB of RAM, so a full Android build fits on a midrange laptop.
+Slice aims to match Soong’s features and improve generation speed while
+keeping combined Slice and Kati memory below 4 GB during generation.
 
 ## Status
 
-Slice is at **v0.1** and is developed against Blood **0.0.25**
-(`blood check` clean, **296 `blood test` cases passing**). Strict
-(non-lenient) full-tree Slice graph and Ninja emission have been
-reached on two trees (artemisOS and an `artemis_gsi_a64` build tree);
-the current GSI Kati bridge is being checked against partition link
-variants. The GSI tree has 15,703
-`Android.bp` / 68 `Android.mk` files, 72,631 modules → 149,834
-instances incl. synthesized companions, 1,585,200 Ninja edges in a
-**3.3 GiB `build.ninja`** (down from 27 GiB; ~half of Soong's
-6.11–7.2 GiB shards), generated **cold in 2m01s** at **8.52 GiB peak
-RSS** — well inside the 16 GiB goal — plus a full Kati manifest for
-the mk-only modules and the Soong-compat outputs
-(`build-<product>.ninja`, `soong/build.ninja`, `combined<suffix>.ninja`,
-`Android-<product>.mk`, `make_vars`, `module-info.json`) that `m`,
-Kati, and atest expect.
+**Keep Soong for production Android builds.** Slice can generate full
+graphs and compile selected targets. Some modules still produce phony or
+partial rules, and a complete Android image has yet to build with Slice.
+Use a separate output directory when testing against an existing checkout.
+
+Slice is at **v0.1** and is developed against Blood **0.0.26**
+(`blood check` clean, **311 tests passing**). Strict full-tree generation
+with Kati succeeds on `artemis_gsi_a64` and `sdk_phone64_x86_64`. Both
+runs use the Android tree's prebuilt `ckati` and emit over 1.37 million
+Slice Ninja edges each. Sampled peak RSS for Slice and Kati combined
+was **3.28 GB on GSI** and **3.32 GB on SDK** during cold generation.
 
 On December 28, 2026, Slice reached **100% module-name precision and recall**
 on both measured products. The GSI index matched all **74,778** names in
@@ -33,14 +29,13 @@ the December 27 Soong shards. The SDK index matched all **75,112** names
 in freshly generated December 28 shards. Neither comparison had extra or
 missing names. See the [comparison procedure](docs/ROADMAP.md).
 
-The GSI run used strict graph resolution and wrote its index before stopping
-on unsupported Make syntax without Kati. The SDK run used `--lenient`.
-Variant coverage, Ninja edge parity and full-image builds remain open.
+Matching names does not establish equivalent variants, build commands,
+dependencies or installed files.
 
 Earlier artemisOS benchmark figures remain in the
 handoff notes in [`AGENTS.md`](AGENTS.md).
 
-Stage split on the `artemis_gsi_a64` cold gen (`slice-full-1mAEX2`):
+Historical stage split on the lenient `artemis_gsi_a64` run (`slice-full-1mAEX2`):
 discovery 3.4s, load 0.6s, graph ready 58.7s, emit `build.ninja`
 (3.3 GiB) 53.5s, `Android-<product>.mk` + `module-info.json` (82,988
 entries, 266 MiB) + wrappers 4.9s → **2m01.11s total** (down from
@@ -80,7 +75,7 @@ Blood gotchas, full-tree test procedure).
 
 ## Building Slice
 
-Slice needs the Blood compiler (pinned to v0.0.25) plus Clang 16+:
+Slice needs the Blood compiler (pinned to v0.0.26) plus Clang 16+:
 
 ```sh
 blood test          # run the test suite
@@ -89,7 +84,7 @@ blood build slice.main -o slice
 ```
 
 > Blood is pre-alpha and changes quickly. Slice is verified against
-> the Blood 0.0.25 API (296/296 tests pass).
+> the Blood 0.0.26 API.
 
 ## Using Slice
 
@@ -126,10 +121,10 @@ Configuration comes from (highest wins first):
 
 Slice evaluates the common `Android.mk` dialect natively
 (`include $(CLEAR_VARS)`, `BUILD_SHARED_LIBRARY`, `$(call my-dir)`, …)
-and turns it into the same module graph as `Android.bp`. Constructs
-outside the supported subset fail with a precise message; if `kati`
-is on your `PATH`, pass `--kati auto` (the default) and Slice delegates
-to it instead, the same way Soong does. See `docs/ARCHITECTURE.md`.
+and turns it into the same module graph as `Android.bp`. For unsupported
+constructs in strict full-tree runs, Slice looks for `ckati` or `kati` on
+`PATH`, then tries the Android tree's build-tools prebuilt. Use `--kati off`
+to disable delegation. See [Architecture](docs/ARCHITECTURE.md).
 
 ## Layout
 

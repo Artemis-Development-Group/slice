@@ -6,6 +6,17 @@ Items marked ✅ are implemented and tested; everything else is
 planned work, not vapour — the module/property model in `value.blood`
 was designed so each item slots in without restructuring.
 
+## Android 11 readiness
+
+Keep Soong for Android 11 production builds. An isolated strict run for
+`aosp_n112` with the product's `soong.variables` parsed 6,158 Blueprint
+files and discovered 1,676 Android.mk files. We stopped it during native
+Make evaluation at 5,972,820 KiB sampled RSS (6.12 GB and rising), before
+Kati or graph generation. The product's Soong list has 311 Make entry
+points. Check recursion and repeated evaluation before attempting a full
+build. Slice now skips directories marked `.out-dir` or `.find-ignore`,
+so a separate Android output tree such as `out-n112` stays out of discovery.
+
 ## Module-name coverage on 2026-12-28
 
 Both products reached **100% precision and 100% recall** for unique module
@@ -13,22 +24,64 @@ names. Neither index had missing or extra names.
 
 | Product | Soong shards | Matched | Slice mode |
 | --- | --- | ---: | --- |
-| `artemis_gsi_a64` | December 27 | 74,778 / 74,778 | Strict graph |
-| `sdk_phone64_x86_64` | December 28 | 75,112 / 75,112 | Lenient, Kati off |
+| `artemis_gsi_a64` | December 27 | 74,778 / 74,778 | Strict, Kati on |
+| `sdk_phone64_x86_64` | December 28 | 75,112 / 75,112 | Strict, Kati on |
 
 The fresh SDK reference includes 17 names absent from the December 24
 shards. Slice now accounts for host opt-in, device architecture, product
 partition settings, selected defaults and source/prebuilt naming. It keeps
 synthetic dependency aliases out of the index.
 
-This measures the index before Kati delegation. GSI emitted 1,373,495
-Ninja edges and then stopped at `bootable/deprecated-ota/updater/Android.mk`
-line 108 because Kati was unavailable on PATH. SDK still reports unresolved
-`libclang_rt.builtins-exported` dependencies. Variant and edge parity remain
-open. The previous strict Kati run failed with 3,437 partition-link errors.
-Of these, 1,428 named `libc++` and 1,085 named `libc++demangle`. Check
-how Make adds STL dependencies to native vendor stubs. The older
-measurements below are historical baselines.
+The comparison covers the module index. Both strict runs also completed
+Kati delegation. Using Soong's native prebuilt template fixed the 3,437
+GSI partition-link errors caused by Make adding platform STL dependencies.
+Android links now use the regular compiler-rt builtins by default and
+honor the exported suffix when explicitly requested. The combined wrapper
+keeps Slice's module aliases public when Make exports the same names.
+Android x86_64 uses bionic's `asm-x86` headers. The `nocrt` property skips
+startup objects while `no_libcrt` separately controls compiler-rt builtins.
+
+The combined manifests built `liblog` in 2,979 steps on GSI and 3,007 on
+SDK. The next Slice and Ninja runs did no work on either product.
+GSI still reports 3,019 duplicate output skips,
+9,913 stub instances and 11,087 reduced instances. Eight unresolved defaults
+remain, including qualified CHRE and native bridge defaults. Make still warns
+about `general-tests`, the GSI debug policy and missing OTA kernel metadata.
+The bridge retains its existing missing-dependency allowances. Variant and
+edge parity and full-image builds remain open. Older measurements below
+are historical baselines.
+
+## Combined generation memory on 2026-12-28
+
+Strict cold runs with Blood 0.0.26 and `--force --kati on -j 32` stayed
+below 4 GB on Linux with glibc. Both peaks occurred during Kati, when
+Slice retained 146–148 MiB. The Make bridge now reuses Slice's license
+metadata. Audits found no missing outputs for metadata dependencies,
+Make stub references or copy sources. After normalizing output paths,
+both module indexes and the non-license portions of the Slice manifests
+matched the previous runs.
+
+| Product | Peak combined RSS (KiB) | Decimal GB |
+| --- | ---: | ---: |
+| `artemis_gsi_a64` | 3,206,556 | 3.28 |
+| `sdk_phone64_x86_64` | 3,239,760 | 3.32 |
+
+We sampled `VmRSS` from Linux `/proc` every 200 ms and summed concurrent
+RSS for Slice, its children and the timing wrapper. This can count shared
+pages twice and miss short spikes. The figures exclude subsequent Ninja
+compilation. The target is measured on these products, with no enforced cap.
+
+A follow-up GSI run with packed alias names peaked at **3,157,192 KiB
+(3.23 GB)**. Slice retained 93 MiB at that peak. The module index and
+all 6,776,629 lines of the Slice manifest matched after output path
+normalization. Make prebuilt paths now preserve image names such as
+`#vendor`. With `--kati off`, the combined wrapper ignores old Make
+manifests. A focused test of 20,000 long paths against `**/*.java` took
+37–38 ms after shrinking the glob table and skipping literal directories,
+down from 352–356 ms. The full run was paused for another build, so its
+wall time cannot establish an end-to-end speedup.
+
+## Reproducing the module-name comparison
 
 To repeat the name comparison, set `SOONG` to the reference Soong output
 directory, `PRODUCT` to the product name and `OUT` to Slice's output directory.
@@ -120,7 +173,7 @@ comm -13 "$work/soong" "$work/slice"
 - ✅ `soong_config_module_type` with string/bool/value/list variables
   (`soong_config_variables{}`), and `select(soong_config_variable(...))`.
 - ✅ Tier-2 Kati delegation (`--kati auto|on|off`): constructs outside
-  the subset run through `ckati`/`kati` when present on `PATH`.
+  the subset run through `ckati`/`kati` on PATH or in tree prebuilts.
 - ✅ Incremental generation: content-hash fingerprint (`.bp`/`.mk`
   contents + config + glob results), per-file parse cache, no-op
   second run, Ninja depfiles + `restat` for edit-only-dependents.
@@ -385,4 +438,4 @@ host tool link and device closure remain to verify.
   `out/` (variables fallback, staged `release-config` binary).
 - Packaging/dist/image assembly (systemimage, super/vbmeta).
 - Clean idle-machine benchmark (generation + no-op + edit-rebuild
-  edge counts) at the 16 GiB budget.
+  edge counts) with combined generation RSS below 4 GB.

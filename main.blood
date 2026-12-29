@@ -4,8 +4,10 @@
 /// generation skipping instead of Soong's bootstrap/depfile dance.
 namespace slice
 
+priv extern service HostMemory { fn release_pages() = "slice_release_pages"; }
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, HostMemory } {
         provide { std.tasks.PoolTasks } {
         let args: Vec<str> = os_args()
         if args.contains("--help") || args.contains("-h") {
@@ -162,7 +164,7 @@ priv fn host_os_name() -> str {
     }
 }
 
-priv fn run_cli(args: Vec<str>) -> Result<u8, Fault> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_cli(args: Vec<str>) -> Result<u8, Fault> needs { HostMemory, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     try {
         .Ok(run_cli_inner(args)?)
     } catch {
@@ -170,7 +172,7 @@ priv fn run_cli(args: Vec<str>) -> Result<u8, Fault> needs { std.sys.Fs, std.sys
     }
 }
 
-priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+priv fn run_cli_inner(args: Vec<str>) -> u8 needs { HostMemory, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
     let opts: Options = parse_args(args)?
     let mut_host_os: str = if opts.host_os.len() > 0 {
         opts.host_os.clone()
@@ -349,7 +351,14 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std
     }
 }
 
-priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+// Consume the graph and caches before spawning Kati. Only packed
+// aliases and compact diagnostic summaries are needed after module-info is written.
+priv fn finish_bridges(move graph: Graph, c: Config, path: str, move cache: EmitCache) -> (u64, str, str, str) needs { std.sys.Fs } fails { Fault } {
+    let count: u64 = emit_module_info_cached(graph, c, path, mut cache)?
+    (count, bytes_to_str(cache.aliases), gap_name_list(cache.gap_stub, 25u64), gap_name_list(cache.gap_partial, 25u64))
+}
+
+priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { HostMemory, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
     let t0: std.time.Timer = std.time.Timer.start()
     // A missing/unreadable top is an error, not an empty tree:
     // check listability before make_dir_all would create the top
@@ -375,6 +384,13 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     } else {
         join_strs(opts.targets, ",")
     }
+    // The native Make template is outside Android.mk discovery.
+    if exists_f(join_fs(c.top.clone(), "build/make/core/soong_cc_rust_prebuilt.mk")) {
+        fp_extra = "$fp_extra|soong_cc_rust_prebuilt"
+    }
+    if exists_f(join_fs(c.top.clone(), "build/make/core/config.mk")) {
+        fp_extra = "$fp_extra|android_make"
+    }
     let fp: str = fingerprint_text(c, bp_files, mk_files, glob_hash, fp_extra)
     let ninja_path: str = std.path.join(slice_dir, "build.ninja")
     let fp_path: str = std.path.join(slice_dir, "fingerprint.txt")
@@ -389,7 +405,8 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     let combined_path: str = join_fs(c.out_dir, combined_ninja_name(c))
     let compat_path: str = join_fs(c.out_dir, compat_ninja_name(c))
     let soong_ninja_path: str = join_fs(join_fs(c.out_dir, "soong"), "build.ninja")
-    if !opts.force && stored == fp && exists_f(ninja_path) && exists_f(stub_path) && exists_f(makevars_path) && exists_f(minfo_path) && exists_f(combined_path) && exists_f(compat_path) && exists_f(soong_ninja_path) {
+    if !opts.force && stored == fp && exists_f(ninja_path) && exists_f(stub_path) && exists_f(makevars_path) && exists_f(minfo_path) && exists_f(combined_path) && exists_f(compat_path) && exists_f(soong_ninja_path)
+        && (exists_f(join_fs(slice_dir, "kati.ninja")) || !read_text_f(combined_path.clone())?.contains("/slice/kati.ninja")) {
         std.sys.Stdio.eprintln("slice: up to date (no generation work)")
         lg.flush_quiet()
         if opts.run {
@@ -432,7 +449,7 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     // Whether delegation will run is decidable now, so the graph
     // filter for delegated files can happen before emission.
     let strict_unsupported: bool = emit_all && !c.lenient && unsupported.len() > 0u64
-    let kati_will_run: bool = strict_unsupported && c.kati_mode != "off" && kati_found()
+    let kati_will_run: bool = strict_unsupported && c.kati_mode != "off" && kati_program(c).is_some()
     status(mut lg, "slice: resolving module graph (lenient=${c.lenient})")
     let graph: Graph = build_graph(move modules, c, opts.targets, emit_all)?
     status(mut lg, "slice: graph ready (${graph.instances.len()} instances, ${graph.warnings.len()} warnings, +${std.time.Timer.elapsed_ms(t0)}ms)")
@@ -458,7 +475,7 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
     // outputs + glob pattern hits) instead of recomputing them.
     let stubs: u64 = emit_mk_stubs_cached(graph, c, stub_path, mut emit_cache)?
     emit_make_vars(c, makevars_path)?
-    let minfo: u64 = emit_module_info_cached(graph, c, minfo_path, mut emit_cache)?
+    let (minfo, alias_text, gap_stub, gap_partial) = finish_bridges(move graph, c, minfo_path, move emit_cache)?
     // Bridge files are on disk now: delegate to Kati if needed,
     // else fail strict emit-all on the first unsupported construct
     // (before the fingerprint, so a failed run never looks fresh).
@@ -470,17 +487,24 @@ priv fn run_body(opts: Options, c: Config, mut lg: Logger) -> u8 needs { std.sys
         lg.flush_quiet()
         fail Fault { msg: "$first (install kati, or use --kati on, for full Android.mk support)" }
     }
-    write_soong_wrappers(c, kati_suffix(c))?
+    // Keep names packed during Kati so scattered strings cannot pin graph pages.
+    let aliases: Map<str, bool> = Map.new<str, bool>()
+    if c.kati_mode != "off" {
+        for name in split_on(alias_text, "\n") {
+            if name.len() > 0u64 { aliases.insert(name.clone(), true) }
+        }
+    }
+    write_soong_wrappers(c, kati_suffix(c), aliases)?
     write_text_atomic_f(fp_path, fp)?
 
     if stat.dup_skipped > 0u64 {
         warn(mut lg, "slice: ${stat.dup_skipped} module(s) skipped: duplicate output paths")
     }
     if stat.unknown > 0u64 {
-        warn(mut lg, "slice: WARNING: ${stat.unknown} module instance(s) use types Slice does not fully implement yet (emitted as phony stubs; named gaps, see docs/ROADMAP.md): ${gap_name_list(emit_cache.gap_stub.clone(), 25u64)}")
+        warn(mut lg, "slice: WARNING: ${stat.unknown} module instance(s) use types Slice does not fully implement yet (emitted as phony stubs; named gaps, see docs/ROADMAP.md): ${gap_stub}")
     }
     if stat.partial > 0u64 {
-        warn(mut lg, "slice: WARNING: ${stat.partial} module instance(s) emitted in reduced form (partial implementations; named gaps, see docs/ROADMAP.md): ${gap_name_list(emit_cache.gap_partial.clone(), 25u64)}")
+        warn(mut lg, "slice: WARNING: ${stat.partial} module instance(s) emitted in reduced form (partial implementations; named gaps, see docs/ROADMAP.md): ${gap_partial}")
     }
     status(mut lg, "slice: emitted make stubs ($stubs) and module-info ($minfo entries)")
     warn(mut lg, "slice: wrote $ninja_path (${stat.edges} edges, $stubs make-stub modules, $minfo module-info entries) and Soong-compat wrappers $combined_path + $soong_ninja_path")
@@ -691,6 +715,9 @@ priv fn resolve_bare_tools(mut c: Config) -> () needs { std.sys.Fs } {
         let bin: str = join_fs(c.top, "out/host/$tag/bin")
         if c.aconfig == "aconfig" && exists_f("$bin/aconfig") { c.aconfig = "$bin/aconfig" }
         if c.protoc == "protoc" && exists_f("$bin/aprotoc") { c.protoc = "$bin/aprotoc" }
+        if c.license_metadata == "build_license_metadata" && exists_f("$bin/build_license_metadata") {
+            c.license_metadata = "$bin/build_license_metadata"
+        }
     }
     if !c.cc.contains("/") {
         for tag in tags.view_of() {
@@ -958,8 +985,18 @@ priv fn apply_release_flag_defaults(mut c: Config) needs { std.sys.Fs } {
     }
 }
 
-priv fn kati_found() -> bool needs { std.sys.Env, std.sys.Fs } {
-    std.sys.which("ckati", std.sys.WhichMode.AllowScripts) is .Some(_) || std.sys.which("kati", std.sys.WhichMode.AllowScripts) is .Some(_)
+priv fn kati_program(c: Config) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for tool in ["ckati".clone(), "kati".clone()] {
+        match std.sys.which(tool, std.sys.WhichMode.AllowScripts) {
+            .Some(path) => return .Some(path.clone()),
+            .None => (),
+        }
+    }
+    // The child runs in the Android source root, including for relative --top.
+    let os: str = if host_os_name() == "macos" { "darwin" } else { "linux" }
+    let rel: str = "prebuilts/build-tools/${os}-x86/bin/ckati"
+    if exists_f(join_fs(c.top.clone(), rel.clone())) { return .Some(rel) }
+    .None
 }
 
 priv fn stub_name(c: Config) -> str {
@@ -1002,17 +1039,50 @@ priv fn compat_ninja_name(c: Config) -> str {
     }
 }
 
+/// Keep Slice's full variant set under the public module name. Namespace
+/// only overlapping single-output Make phonies, preserving edge bindings.
+priv fn write_kati_view(src: str, aliases: Map<str, bool>, path: str, prefix: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    if aliases.len() == 0u64 { return false }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let copied: u64 = 0
+    while at < src.len() {
+        let start: u64 = if at == 0u64 && src.starts_with("build ") {
+            6u64
+        } else {
+            match find_str_from(src, "\nbuild ", at) {
+                .Some(pos) => pos + 7u64,
+                .None => break,
+            }
+        }
+        at = start
+        if start >= src.len() || src.byte(start) == '/' { continue }
+        while at < src.len() && src.byte(at) != ':' && src.byte(at) != ' ' && src.byte(at) != '\n' {
+            if src.byte(at) == '$' && at + 1u64 < src.len() { at += 1u64 }
+            at += 1u64
+        }
+        let end: u64 = at + 7u64
+        if end <= src.len() && src[at..end] == ": phony" && (end == src.len() || src.byte(end) == ' ' || src.byte(end) == '\n') && aliases.contains(src[start..at].clone()) {
+            b.push_str_range(src, copied, start - copied)
+            b.push_str(prefix)
+            b.push_byte('/')
+            copied = start
+        }
+    }
+    if copied == 0u64 { return false }
+    b.push_str_range(src, copied, src.len() - copied)
+    write_text_atomic_f(path, bytes_to_str(b))?
+    true
+}
+
 /// Soong-compat output layout (drop-in), mirroring Soong's
 /// `combinedBuildNinjaTemplate` (`ui/build/build.go`): the
 /// canonical manifest stays `<out>/slice/build.ninja`, and
 /// `<out>/combined<suffix>.ninja` is written in place —
 /// `builddir` + `local_pool`/`highmem_pool` placeholders (depths
 /// are placeholders: `local_pool` tracks `-j`/config jobs, else 8;
-/// `highmem_pool` is 2), then `subninja` of the ORIGINAL Kati
-/// `<out>/build<suffix>.ninja` (written by `run_kati`; never
-/// copied or stripped — a file at that path without the Slice
-/// banner is Kati's and is left alone), of
-/// `build<suffix>-package.ninja` when present, and finally of the
+/// highmem_pool is 2), followed by the Kati manifest or its alias-scoped view, then
+/// `build<suffix>-package.ninja` when present, and finally the
 /// Slice manifest (Soong's own location,
 /// `<out>/soong/build<product>.ninja`, stays unwritten; Slice's
 /// canonical file is `slice/build.ninja` and
@@ -1022,7 +1092,7 @@ priv fn compat_ninja_name(c: Config) -> str {
 /// Kati's own output. Ninja resolves `subninja` paths against the
 /// invocation cwd/builddir, so paths are spelled top-relative
 /// (or absolute when the out dir is) — invoke from the top.
-priv fn write_soong_wrappers(c: Config, kati_suf: str) -> () needs { std.sys.Fs } fails { Fault } {
+priv fn write_soong_wrappers(c: Config, kati_suf: str, aliases: Map<str, bool>) -> () needs { std.sys.Fs } fails { Fault } {
     // Kati's own suffix (`-unknown` with no product, matching
     // run_kati's --ninja_suffix), not the combined-name suffix.
     // Passed in because kati_suffix reads the environment.
@@ -1030,13 +1100,19 @@ priv fn write_soong_wrappers(c: Config, kati_suf: str) -> () needs { std.sys.Fs 
     let combined_path: str = join_fs(c.out_dir, combined_ninja_name(c))
     let compat_path: str = join_fs(c.out_dir, compat_ninja_name(c))
     let kati_path: str = join_fs(c.out_dir, "build${suffix}.ninja")
-    // A pre-existing Kati manifest at its canonical path is ours
-    // only when it carries the Slice banner (a compat wrapper from
-    // an earlier Slice run) — anything else is Kati output to
-    // subninja verbatim, in place, with no snapshot copy.
+    // Keep ckati's original for standalone use and regeneration.
+    let combined_kati: str = kati_path.clone()
     let have_kati: bool = if exists_f(kati_path.clone()) {
         let prev: str = read_text_f(kati_path.clone())?
-        !prev.contains("Generated by Slice")
+        if prev.starts_with("# Generated by Slice") {
+            false
+        } else {
+            let view: str = join_fs(c.out_dir, "slice/kati.ninja")
+            if c.kati_mode != "off" && write_kati_view(prev, aliases, view, join_fs(c.out_dir, "slice/kati-phony"))? {
+                combined_kati = view.clone()
+            }
+            true
+        }
     } else {
         false
     }
@@ -1047,11 +1123,11 @@ priv fn write_soong_wrappers(c: Config, kati_suf: str) -> () needs { std.sys.Fs 
     b.push_str("builddir = ${c.out_dir}\n")
     b.push_str("pool local_pool\n    depth = $local_depth\n")
     b.push_str("pool highmem_pool\n    depth = 2\n")
-    if have_kati {
-        b.push_str("subninja $kati_path\n")
+    if have_kati && c.kati_mode != "off" {
+        b.push_str("subninja $combined_kati\n")
     }
     let package_path: str = join_fs(c.out_dir, "build${suffix}-package.ninja")
-    if exists_f(package_path.clone()) {
+    if c.kati_mode != "off" && exists_f(package_path.clone()) {
         b.push_str("subninja $package_path\n")
     }
     b.push_str("subninja $slice_ninja\n")
@@ -1262,10 +1338,6 @@ priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.s
     // Normalize once here; walk_dir then joins single components
     // without re-normalizing (and re-allocating) every path.
     let top: str = normalize_path(top_raw)
-    // The one output directory to prune is `<top>/<out_dir>` (or the
-    // absolute out dir itself): normalized once, compared against
-    // each joined candidate path. Basename-only pruning at any depth
-    // would silently skip real `out/` directories inside the tree.
     // Soong always excludes `<top>/out` from Android.bp discovery,
     // even when Slice writes its own output elsewhere (e.g. an
     // external drive): otherwise stale generated Android.bp files
@@ -1298,9 +1370,6 @@ priv fn discover(c: Config) -> (Vec<FileHash>, Vec<FileHash>, u64) needs { std.s
                     continue
                 }
                 if normalize_path(p.clone()) == out_abs {
-                    continue
-                }
-                if exists_f(join_walk(p.clone(), "slice/fingerprint.txt")) && exists_f(join_walk(p.clone(), "slice/build.ninja")) {
                     continue
                 }
                 roots.push(p)
@@ -1480,16 +1549,8 @@ priv fn join_walk(dir: str, name: str) -> str {
     bytes_to_str(b)
 }
 
-/// Depth-first discovery walk. `depth == 0` is the tree top: a
-/// listing failure there is fatal (an empty generation would mask a
-/// wrong `--top`); failures deeper down skip that subtree, as
-/// before. Symlinked entries are classified by following the link
-/// (`followed_kind`); symlinked directories are descended once --
-/// `visited` holds each descended directory's (dev, inode) key, so
-/// link cycles and duplicate spellings terminate. Only the exact
-/// output directory (`out_abs`, `<top>/<out_dir>` normalized) is
-/// pruned by path; a nested slice run's output is pruned only when
-/// the directory carries both its fingerprint and its manifest.
+/// Skip symlinked directories and prune Android and Slice output trees.
+/// Only the top-level default out directory is excluded by name.
 priv fn walk_dir(dir: str, out_abs: str, depth: u64, mut visited: Map<str, bool>, mut bp: Vec<FileHash>, mut mk: Vec<FileHash>, mut files: Vec<str>) needs { std.sys.Fs } fails { Fault } {
     let entries: Vec<std.sys.DirEntry> = try {
         list_f(dir)?
@@ -1500,6 +1561,12 @@ priv fn walk_dir(dir: str, out_abs: str, depth: u64, mut visited: Map<str, bool>
             }
             return
         },
+    }
+    // Check the existing listing before processing any child. This also
+    // avoids a failed stat for slice/fingerprint.txt in every directory.
+    for e in entries.view_of() {
+        if e.name == ".out-dir" || e.name == ".find-ignore" { return }
+        if e.name == "slice" && exists_f(join_walk(dir, "slice/fingerprint.txt")) && exists_f(join_walk(dir, "slice/build.ninja")) { return }
     }
     for e in entries {
         let name: str = e.name.clone()
@@ -1522,9 +1589,6 @@ priv fn walk_dir(dir: str, out_abs: str, depth: u64, mut visited: Map<str, bool>
                     continue
                 }
                 if normalize_path(p) == out_abs {
-                    continue
-                }
-                if exists_f(join_walk(p, "slice/fingerprint.txt")) && exists_f(join_walk(p, "slice/build.ninja")) {
                     continue
                 }
                 let key: str = dir_visited_key(p)
@@ -1559,7 +1623,7 @@ test "soong wrappers written and pre-existing kati file preserved" {
         std.sys.IoError { .. } => false,
     }
     assert setup_ok
-    write_soong_wrappers(c, "-unknown")?
+    write_soong_wrappers(c, "-unknown", Map.new<str, bool>())?
     let combined: str = read_text_f("out/combined.ninja")?
     assert combined.contains("builddir = out")
     assert combined.contains("pool local_pool")
@@ -1576,7 +1640,7 @@ test "soong wrappers written and pre-existing kati file preserved" {
     assert soong_wrap.contains("subninja out/slice/build.ninja")
     // Second call: combined/compat are now ours; the kati original
     // must still be referenced in place and never overwritten.
-    write_soong_wrappers(c, "-unknown")?
+    write_soong_wrappers(c, "-unknown", Map.new<str, bool>())?
     let combined2: str = read_text_f("out/combined.ninja")?
     assert combined2.contains("subninja out/build-unknown.ninja")
     let kati_orig2: str = read_text_f("out/build-unknown.ninja")?
@@ -2204,6 +2268,11 @@ priv fn kati_child_env(c: Config) -> Vec<str> needs { std.sys.Env } {
         }
     }
     out.push("BUILD_USERNAME=$username")
+    // The Android ckati prebuilt uses jemalloc. Reclaim idle pages
+    // between Make evaluation and Ninja generation, respecting overrides.
+    if std.sys.Env.var("MALLOC_CONF") is .None {
+        out.push("MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0")
+    }
     out.push(if had_build_number { "HAS_BUILD_NUMBER=true" } else { "HAS_BUILD_NUMBER=false" })
     out.push("OUT_DIR=${c.out_dir}")
     out.push("BUILD_DATETIME_FILE=${c.out_dir}/build_date.txt")
@@ -2482,20 +2551,16 @@ priv fn ap_collect(c: Config, rel: str, depth: u64, mut out: Vec<str>) -> () nee
 /// is part of `runKati`'s common list in `kati.go` (between
 /// `--top_level_phony` and `--werror_writable`) and is included.
 /// Deliberate deviations, needed because Slice's make stubs are
-/// approximations of Soong's (class-correct but uninstallable,
-/// nominal installed paths): `--werror_real_to_phony` and
+/// approximations of Soong's (class-correct but uninstallable): `--werror_real_to_phony` and
 /// `--werror_writable` are dropped, and
 /// `BUILD_BROKEN_MISSING_REQUIRED_MODULES=true` +
 /// `ALLOW_MISSING_DEPENDENCIES=true` are passed — the name-based
 /// stub registry cannot satisfy make's variant-exact existence
 /// checks, while Slice's own graph validates deps exactly.
-priv fn run_kati(c: Config, unsupported_dirs: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
-    let prog: str = match std.sys.which("ckati", std.sys.WhichMode.AllowScripts) {
+priv fn run_kati(c: Config, unsupported_dirs: Vec<str>) -> u8 needs { HostMemory, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let prog: str = match kati_program(c) {
         .Some(p) => p,
-        .None => match std.sys.which("kati", std.sys.WhichMode.AllowScripts) {
-            .Some(p) => p,
-            .None => fail Fault { msg: "kati not found on PATH" },
-        },
+        .None => fail Fault { msg: "kati not found on PATH or in tree prebuilts" },
     }
     let out_dir: str = c.out_dir.clone()
     let suffix: str = kati_suffix(c)
@@ -2506,6 +2571,8 @@ priv fn run_kati(c: Config, unsupported_dirs: Vec<str>) -> u8 needs { std.sys.En
     let package_mk_dir: str = join_fs(soong_dir.clone(), "kati_packaging$suffix")
     make_dir_all_f(package_mk_dir.clone())?
     kati_stage_bridges(c, product.clone(), unsupported_dirs.clone())?
+    // Release staging buffers as well as the graph and emitter caches.
+    HostMemory.release_pages()
     let cmd: std.sys.Command = std.sys.command(prog.clone())
     let common_args: Vec<str> = [
         "--ninja",
@@ -2524,7 +2591,6 @@ priv fn run_kati(c: Config, unsupported_dirs: Vec<str>) -> u8 needs { std.sys.En
         "--werror_suffix_rules",
         "--top_level_phony",
         "--werror_phony_looks_real",
-        "--kati_stats",
         "--writable",
         "$out_dir/",
         "--werror_implicit_rules",
@@ -2546,10 +2612,8 @@ priv fn run_kati(c: Config, unsupported_dirs: Vec<str>) -> u8 needs { std.sys.En
     std.sys.arg(mut cmd, "KATI_PACKAGE_MK_DIR=$package_mk_dir")
     std.sys.arg(mut cmd, "BUILD_BROKEN_MISSING_REQUIRED_MODULES=true")
     std.sys.arg(mut cmd, "ALLOW_MISSING_DEPENDENCIES=true")
-    // Stub installed paths are nominal (soong/ndk/<name>), so
-    // product artifact-path accounting against the Kati module
-    // registry cannot hold; Slice's own manifest carries the
-    // real install paths. Skip the check entirely.
+    // Slice owns installation. The Make stub registry cannot validate
+    // the product's complete set of artifact paths.
     std.sys.arg(mut cmd, "DISABLE_ARTIFACT_PATH_REQUIREMENTS=true")
     cmd.env = .Some(kati_child_env(c))
     cmd.stdout = std.sys.Stream.Inherit
@@ -2610,5 +2674,56 @@ priv fn run_ninja(c: Config, opts: Options) -> u8 needs { std.sys.Process, std.s
     match output.status {
         .Code { code } => code,
         _ => 1u8,
+    }
+}
+
+test "combined wrapper scopes only duplicate Kati phony aliases" {
+    provide { std.sys.MemFs } {
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        c.out_dir = "out"
+        c.product = "demo"
+        make_dir_all_f("out/slice")?
+        let src: str = "build lib: phony device_lib\n phony_output = true\nbuild unique: phony lib\nbuild real: cc input\nbuild lib2: phony"
+        write_text_atomic_f("out/build-demo.ninja", src)?
+        let aliases: Map<str, bool> = Map.new<str, bool>()
+        for n in ["lib", "real", "lib2"] { aliases.insert(n.clone(), true) }
+        write_soong_wrappers(c, "-demo", aliases)?
+        assert read_text_f("out/build-demo.ninja")? == src
+        assert read_text_f("out/combined-demo.ninja")?.contains("subninja out/slice/kati.ninja")
+        assert read_text_f("out/slice/kati.ninja")? == "build out/slice/kati-phony/lib: phony device_lib\n phony_output = true\nbuild unique: phony lib\nbuild real: cc input\nbuild out/slice/kati-phony/lib2: phony"
+    }
+}
+
+test "kati off ignores existing Make manifests without overwriting them" {
+    provide { std.sys.MemFs } {
+        let c: Config = Config.defaults(".", "linux", "x86_64")
+        c.out_dir = "out"
+        c.product = "demo"
+        c.kati_mode = "off"
+        make_dir_all_f("out/slice")?
+        write_text_atomic_f("out/build-demo.ninja", "build old: phony\n")?
+        write_text_atomic_f("out/build-demo-package.ninja", "build package: phony\n")?
+        write_soong_wrappers(c, "-demo", Map.new<str, bool>())?
+        let combined: str = read_text_f("out/combined-demo.ninja")?
+        assert combined.contains("subninja out/slice/build.ninja")
+        assert !combined.contains("subninja out/build-demo")
+        assert read_text_f("out/build-demo.ninja")? == "build old: phony\n"
+    }
+}
+
+test "discovery skips marked Android output trees and keeps ordinary nested out directories" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        for dir in ["out-n112", "pkg/ignored", "pkg/out", "other/slice"] {
+            make_dir_all_f("/tree/$dir")?
+            write_text_atomic_f("/tree/$dir/Android.bp", "")?
+        }
+        write_text_atomic_f("/tree/out-n112/.out-dir", "")?
+        write_text_atomic_f("/tree/pkg/ignored/.find-ignore", "")?
+        write_text_atomic_f("/tree/other/slice/fingerprint.txt", "")?
+        write_text_atomic_f("/tree/other/slice/build.ninja", "")?
+        let (bp, _mk, _hash) = discover(c)?
+        assert bp.len() == 1u64
+        assert bp[0].path == "/tree/pkg/out/Android.bp"
     }
 }

@@ -961,25 +961,30 @@ pub fn split_on(s: str, sep: str) -> Vec<str> from {} {
 /// negation, leading/trailing `-` literal) matching one non-`/`
 /// character, or a literal `[` when unterminated.
 pub fn glob_match(pat: str, path: str) -> bool {
-    let width: u64 = path.len() + 1u64
-    let memo: Vec<i64> = Vec.filled((pat.len() + 1u64) * width, -1i64)
-    glob_match_dp(pat, 0u64, path, 0u64, mut memo, width)
+    // Strip only complete literal segments. Slicing at the first star
+    // would turn a suffix like foo** into a recursive directory match.
+    let (wild, start) = first_wildcard(pat)
+    if wild == pat.len() { return pat == path }
+    if !path.starts_with(pat[0..start]) { return false }
+    let width: u64 = path.len() - start + 1u64
+    let memo: Vec<u8> = Vec.filled((pat.len() - start + 1u64) * width, 0u8)
+    glob_match_dp(pat[start..pat.len()], 0u64, path[start..path.len()], 0u64, mut memo, width)
 }
 
 /// Memoised `(pattern-index, path-index)` matcher: plain recursion
 /// over `*`/`**` splits is exponential on multi-star patterns.
-priv fn glob_match_dp(pat: str, pi: u64, path: str, si: u64, mut memo: Vec<i64>, width: u64) -> bool {
+priv fn glob_match_dp(pat: str, pi: u64, path: str, si: u64, mut memo: Vec<u8>, width: u64) -> bool {
     let idx: u64 = pi * width + si
-    let cached: i64 = memo[idx]
-    if cached >= 0i64 {
-        return cached == 1i64
+    let cached: u8 = memo[idx]
+    if cached != 0u8 {
+        return cached == 2u8
     }
     let result: bool = glob_match_step(pat, pi, path, si, mut memo, width)
-    memo[idx] = if result { 1i64 } else { 0i64 }
+    memo[idx] = if result { 2u8 } else { 1u8 }
     result
 }
 
-priv fn glob_match_step(pat: str, p: u64, path: str, s: u64, mut memo: Vec<i64>, width: u64) -> bool {
+priv fn glob_match_step(pat: str, p: u64, path: str, s: u64, mut memo: Vec<u8>, width: u64) -> bool {
     if p >= pat.len() {
         return s >= path.len()
     }

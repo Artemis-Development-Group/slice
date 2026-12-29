@@ -2531,3 +2531,40 @@ test "targeted cc closure keeps the source behind a prefer false prebuilt" {
     }
     assert checked
 }
+
+test "qualified dependencies select the requested ancestor across suffixes" {
+    let other: Module = mod1("cc_library", "libfoo", "other")
+    let lib: Module = mod1("cc_library", "libfoo", "pkg/sub")
+    let bin: Module = with_prop(mod1("cc_binary", "tool", "client"), "shared_libs", strs_value(["//pkg:libfoo#impl", "//pkg:libfoo{.tag}", "//pkg:libfoo_nostd"]))
+    let g: Graph = provide { std.tasks.PoolTasks } { graph_of(move [other, lib, bin], test_config(), [], true)? }
+    let hits: u64 = 0u64
+    for i in 0..g.instances.len() {
+        if g.instances[i].base == "tool" {
+            assert g.deps[i].len() == 1u64
+            assert g.instances[g.deps[i][0]].module.dir == "pkg/sub"
+            hits += 1u64
+        }
+    }
+    assert hits > 0u64
+}
+
+test "cached defaults templates store each contributor once in first-visit order" {
+    let mods: Vec<Module> = [
+        gt_def("common", [], "-DCOMMON"),
+        gt_def("left", ["common"], "-DLEFT"),
+        gt_def("right", ["common"], "-DRIGHT"),
+        gt_def("both", ["left", "right"], "-DBOTH"),
+    ]
+    let index: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..mods.len() { index.insert(mods[i].name.clone(), i) }
+    let warnings: Vec<str> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let cache: Map<u64, DefaultTemplate> = Map.new<u64, DefaultTemplate>()
+    let tmpl: DefaultTemplate = default_template_for(mods, index, 3u64, 0u64, mut warnings, mut seen, mut cache)?
+    assert tmpl.height == 2u64
+    assert tmpl.blocks.len() == 4u64
+    assert tmpl.blocks[0].id == 3u64
+    assert tmpl.blocks[1].id == 1u64
+    assert tmpl.blocks[2].id == 0u64
+    assert tmpl.blocks[3].id == 2u64
+}

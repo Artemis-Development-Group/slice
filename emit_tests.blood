@@ -1458,6 +1458,17 @@ test "prebuilt_etc multi-src emits a copy_prebuilt edge per src honoring filenam
     }
 }
 
+test "filegroups sharing a source retain distinct license metadata" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/shared.txt", "")?
+        let bp: str = "filegroup { name: \"first\", srcs: [\"shared.txt\"] }\nfilegroup { name: \"second\", srcs: [\"shared.txt\"] }"
+        let text: str = et_emit_graph_text(bp, "/groups.ninja")?
+        assert text.contains("/first/meta_lic: slice_license_metadata")
+        assert text.contains("/second/meta_lic: slice_license_metadata")
+    }
+}
+
 test "module with license prop emits a license_metadata edge" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/pkg")?
@@ -1751,20 +1762,24 @@ test "cc lite proto respects module-relative paths and exclusions" {
     }
 }
 
-test "staged aconfig and aprotoc resolve without overriding configured tools" {
+test "staged host tools resolve without overriding configured tools" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/tree/out/host/linux-x86/bin")?
         std.sys.write_text("/tree/out/host/linux-x86/bin/aconfig", "")?
         std.sys.write_text("/tree/out/host/linux-x86/bin/aprotoc", "")?
+        std.sys.write_text("/tree/out/host/linux-x86/bin/build_license_metadata", "")?
         let c: Config = Config.defaults("/tree", "linux", "x86_64")
         resolve_bare_tools(mut c)
         assert c.aconfig == "/tree/out/host/linux-x86/bin/aconfig"
         assert c.protoc == "/tree/out/host/linux-x86/bin/aprotoc"
+        assert c.license_metadata == "/tree/out/host/linux-x86/bin/build_license_metadata"
+        c.license_metadata = "/other/metadata"
         c.aconfig = "custom-aconfig"
         c.protoc = "/other/protoc"
         resolve_bare_tools(mut c)
         assert c.aconfig == "custom-aconfig"
         assert c.protoc == "/other/protoc"
+        assert c.license_metadata == "/other/metadata"
     }
 }
 
@@ -1855,4 +1870,127 @@ test "implicit host install requirements can be disabled on device" {
         assert index.contains("\"driver\":")
         assert !index.contains("\"runtime.bc\":")
     }
+}
+
+test "source providers do not register their first input as a Make prebuilt" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/tree/pkg")?
+        std.sys.write_text("/tree/pkg/NOTICE", "")?
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        let bp: str = "filegroup { name: \"files\", srcs: [\"NOTICE\"] }\nlicense { name: \"lic\", license_text: [\"NOTICE\"] }\naconfig_values { name: \"values\", srcs: [\"NOTICE\"] }\naconfig_value_set { name: \"set\", values: [\"values\"] }"
+        let mods: Vec<Module> = parse_bp(std.bytes.of_str(bp), "Android.bp", "/tree/pkg")?
+        let g: Graph = build_graph(move mods, c, [], true)?
+        assert emit_mk_stubs(g, c, "/bridge.mk")? == 0u64
+        assert !read_text_f("/bridge.mk")?.contains("LOCAL_PREBUILT_MODULE_FILE")
+    }
+}
+
+test "Make requirements exclude build-only dependencies" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        let bp: str = "cc_library_static { name: \"buildlib\" }\nphony { name: \"runtime\" }\ncc_binary { name: \"client\", static_libs: [\"buildlib\"], required: [\"runtime\"] }"
+        let mods: Vec<Module> = parse_bp(std.bytes.of_str(bp), "Android.bp", "/tree/pkg")?
+        let g: Graph = build_graph(move mods, c, [], true)?
+        let _count: u64 = emit_mk_stubs(g, c, "/bridge.mk")?
+        let text: str = read_text_f("/bridge.mk")?
+        assert text.contains("LOCAL_REQUIRED_MODULES := runtime\n")
+        assert text.contains("LOCAL_STATIC_LIBRARIES := buildlib\n")
+    }
+}
+
+test "Make handles notices when a metadata path looks like an assignment" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.out_dir = "/tree/out=debug"
+        let mods: Vec<Module> = parse_bp(std.bytes.of_str("cc_binary { name: \"client\" }"), "Android.bp", "/tree/pkg")?
+        let g: Graph = build_graph(move mods, c, [], true)?
+        assert emit_mk_stubs(g, c, "/bridge.mk")? == 1u64
+        let text: str = read_text_f("/bridge.mk")?
+        assert text.contains("LOCAL_MODULE := client\n")
+        assert !text.contains("LOCAL_SOONG_LICENSE_METADATA")
+    }
+}
+
+test "native Make stubs use Soong rules when supplied by the tree" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        let mods: Vec<Module> = parse_bp(std.bytes.of_str("cc_library_shared { name: \"libexample\", vendor_available: true }"), "Android.bp", "/tree/pkg")?
+        let g: Graph = build_graph(move mods, c, [], true)?
+        let _legacy: u64 = emit_mk_stubs(g, c, "/legacy.mk")?
+        assert read_text_f("/legacy.mk")?.contains("include $(BUILD_PREBUILT)")
+        std.sys.Fs.make_dir_all("/tree/build/make/core")?
+        std.sys.write_text("/tree/build/make/core/soong_cc_rust_prebuilt.mk", "")?
+        let _native: u64 = emit_mk_stubs(g, c, "/native.mk")?
+        let text: str = read_text_f("/native.mk")?
+        assert text.contains("LOCAL_MODULE := libexample.vendor")
+        assert text.contains("\\#vendor/libexample/libexample.so")
+        assert text.contains("SLICE_METADATA_HASH := \\#\n")
+        assert text.contains("$$$$(SLICE_METADATA_HASH)vendor/libexample/meta_lic\n")
+        assert text.contains("LOCAL_UNINSTALLABLE_MODULE := true")
+        assert !text.contains("LOCAL_SOONG_INSTALLED_MODULE")
+        assert !text.contains("LOCAL_SOONG_INSTALL_PAIRS")
+        assert text.contains("LOCAL_SOONG_LINK_TYPE := native:vendor")
+        assert text.contains("include $(BUILD_SYSTEM)/soong_cc_rust_prebuilt.mk")
+        assert !text.contains("include $(BUILD_PREBUILT)")
+    }
+}
+
+test "64-bit Android links use the regular builtins runtime" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.target_arch = "x86_64"
+        c.device_arches = ["x86_64"]
+        let mods: Vec<Module> = parse_bp(std.bytes.of_str("cc_binary { name: \"client\", nocrt: true }\nlibclang_rt_prebuilt_library_static { name: \"libclang_rt.builtins\" }\nlibclang_rt_prebuilt_library_static { name: \"libclang_rt.builtins-exported\", enabled: false }"), "Android.bp", "/tree/pkg")?
+        let g: Graph = build_graph(move mods, c, [], true)?
+        let found: bool = false
+        for i in 0..g.instances.len() {
+            if g.instances[i].base == "client" && g.instances[i].variant.os == "android" {
+                for dep in g.deps[i].view_of() {
+                    if g.instances[dep].base == "libclang_rt.builtins" { found = true }
+                }
+            }
+        }
+        assert found
+    }
+}
+
+test "Android compiler-rt preserves the exported suffix and i686 spelling" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.target_arch = "x86"
+        c.device_arches = ["x86"]
+        c.cc = "/clang/bin/clang"
+        std.sys.Fs.make_dir_all("/clang/lib/clang/22/lib/linux")?
+        let archive: str = "/clang/lib/clang/22/lib/linux/libclang_rt.builtins-i686-android-exported.a"
+        std.sys.write_text(archive, "")?
+        let text: str = et_emit_graph_text_cfg("libclang_rt_prebuilt_library_static { name: \"libclang_rt.builtins-exported\", lib_name: \"libclang_rt.builtins\", suffix: \"-exported\" }", "/rt.ninja", c)?
+        assert text.contains(archive)
+    }
+}
+
+test "Android Make owns protoc and receives platform archivers and installed zip" {
+    provide { std.sys.MemFs } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.ar = "/tools/llvm-ar"
+        emit_make_vars(c, "/legacy.mk")?
+        assert read_text_f("/legacy.mk")?.contains("SOONG_AR := /tools/llvm-ar")
+        std.sys.Fs.make_dir_all("/tree/build/make/core")?
+        std.sys.write_text("/tree/build/make/core/config.mk", "")?
+        emit_make_vars(c, "/android.mk")?
+        let vars: str = read_text_f("/android.mk")?
+        assert vars.contains("SOONG_HOST_AR := /tools/llvm-ar")
+        assert vars.contains("SOONG_TARGET_AR := /tools/llvm-ar")
+        assert vars.contains("SOONG_SOONG_ZIP := $(HOST_OUT_EXECUTABLES)/soong_zip")
+        assert !vars.contains("SOONG_PROTOC :=")
+        assert !vars.contains("SOONG_AR :=")
+    }
+}
+
+test "glob prefix trimming preserves segment boundaries" {
+    assert glob_match("d/é/**/*.cpp", "d/é/a/b.cpp")
+    assert !glob_match("d/é/**/*.cpp", "d/e/a/b.cpp")
+    assert !glob_match("d/foo**/x", "d/foo/a/x")
+    assert glob_match("d/foo**/x", "d/foobar/x")
+    assert !glob_match("long/base/*.cc", "x")
+    assert glob_match("file", "file")
 }

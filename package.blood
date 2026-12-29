@@ -8,7 +8,8 @@ Package {
     src: "."
     version: "0.1.0"
     entry: "slice.main"
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
+    ffi: Ffi { symbols: ["slice_release_pages"], common: Link { c_sources: ["memory.c"] } }
     caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Scheduler]
     test_caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Scheduler]
 }

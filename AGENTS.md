@@ -2,10 +2,10 @@
 
 Slice is a from-scratch reimplementation of Android's Soong build
 system, written in [Blood](https://blood-lang.org/) (pinned to
-v0.0.25). It parses `Android.bp` (+ a native
+v0.0.26). It parses `Android.bp` (+ a native
 `Android.mk` subset), resolves modules/variants/deps, and streams a
 Ninja manifest. Goals: 100% Soong parity, faster than Soong,
-<16 GiB RAM.
+under 4 GB combined RSS for Slice and Kati during generation.
 
 ## Status (2026-12-28, module names, Kati and compilation)
 
@@ -17,10 +17,16 @@ here). Kati delegation is implemented (bridges staged under
 `<out>/soong/`, make-only delegation list, `AndroidProducts.mk`
 registry staging, combined wrapper subninjas the Kati manifest).
 
-- Blood **0.0.25** is now the pinned toolchain; `blood check` passes,
-  **296 tests pass** (native), and `blood build slice.main -o slice`
-  succeeds. `SLICE_VERSION_NUM` is 55.
-- Full-tree GSI cold gen (`slice-full-1mAEX2`, `--force --lenient
+- Blood **0.0.26** is now the pinned toolchain; `blood check` passes,
+  **311 tests pass** (native), and `blood build slice.main -o slice`
+  succeeds. `SLICE_VERSION_NUM` is 60.
+- Strict cold generation with Kati peaked at **3.28 GB combined RSS on GSI**
+  and **3.32 GB on SDK** in 200 ms samples on Linux with glibc. See
+  docs/ROADMAP.md for measurement scope.
+- A subsequent GSI run peaked at 3.23 GB. Android 11 `aosp_n112`
+  remains blocked in native Make evaluation. The probe was stopped at
+  6.12 GB and rising. Use a separate output directory and monitor RSS.
+- Historical full-tree GSI cold gen (`slice-full-1mAEX2`, `--force --lenient
   --product artemis_gsi_a64 -j 32`, 15,703 `Android.bp`, 68 `Android.mk`,
   72,631 modules → 149,834 instances, 1,585,200 edges): **2m01.11s wall**,
   **8.52 GiB peak RSS**, **3.3 GiB `build.ninja`** (down from 27 GiB /
@@ -38,13 +44,11 @@ registry staging, combined wrapper subninjas the Kati manifest).
   empty. Compare the keys of each object in Slice's `module-info.json`
   array with the unique `module_name=` tags in all ten product shards.
   Regenerate stale references before diagnosing extras.
-- Strict GSI graph resolution and Ninja emission passed. The run wrote
-  its index before stopping on unsupported Make syntax without Kati.
-  The prior `--kati on` run failed with 3,437 partition-link errors.
-  Inspect native Make stubs and implicit STL dependencies. SDK used
-  `--lenient --kati off` and still warns about missing dependencies.
-  An earlier GSI manifest built `liblog` through Ninja (2,975 steps)
-  and the immediate rerun reported no work.
+- Strict full-tree runs with `--kati on` pass on GSI and SDK. Slice finds
+  the Android tree's prebuilt ckati after checking PATH. Native stubs use
+  Soong's prebuilt template where available. The combined manifest uses
+  `slice/kati.ninja` when Make and Slice export the same module aliases.
+  The original Kati output remains intact.
 - Compile-at-scale in progress (blockers 82–186): manifest parses
   under ninja; host `liblog.so` builds; device `libc.so` links
   through the bionic bootstrap (whole_static_libs object merging,
@@ -83,17 +87,17 @@ registry staging, combined wrapper subninjas the Kati manifest).
 
 ## Building & testing Slice
 
-Needs Blood 0.0.25 (Linux/macOS binaries; on Windows use WSL2 Ubuntu)
+Needs Blood 0.0.26 (Linux/macOS binaries; on Windows use WSL2 Ubuntu)
 and Clang 16+ for linking tests/binaries:
 
 ```sh
-PATH="$HOME/.blood/toolchains/v0.0.25:/usr/lib64/rocm/llvm/bin:$PATH" blood check
-PATH="$HOME/.blood/toolchains/v0.0.25:/usr/lib64/rocm/llvm/bin:$PATH" blood test
-PATH="$HOME/.blood/toolchains/v0.0.25:/usr/lib64/rocm/llvm/bin:$PATH" blood build slice.main -o slice
+PATH="$HOME/.blood/toolchains/v0.0.26:/usr/lib64/rocm/llvm/bin:$PATH" blood check
+PATH="$HOME/.blood/toolchains/v0.0.26:/usr/lib64/rocm/llvm/bin:$PATH" blood test
+PATH="$HOME/.blood/toolchains/v0.0.26:/usr/lib64/rocm/llvm/bin:$PATH" blood build slice.main -o slice
 ./slice --help
 ```
 
-On this machine: Blood 0.0.25 lives at `~/.blood/toolchains/v0.0.25/blood`;
+On this machine: Blood 0.0.26 lives at `~/.blood/toolchains/v0.0.26/blood`;
 Clang is the
 ROCm LLVM in `/usr/lib64/rocm/llvm/bin` (not on PATH by default —
 tests refuse to link without it). Trial outputs go in NEW unique
@@ -140,7 +144,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 | `mk.blood` | `Android.mk` evaluator (`define`/`eval`/`foreach`, restricted `$(shell)` emulator, `inherit-product`, `$(origin)`, `$(file)`) |
 | `emit.blood` | streaming Ninja writer, rules (incl. `slice_hidl`/`slice_cc_as`/`slice_strip`), DP glob matcher, escaping |
 | `families.blood` | per-family emitters (cc incl. stanzas/STL, java/android aapt2→javac→d8→signapk, apex, aidl/hidl, aconfig, rust, python, sh, prebuilt, genrule) + bridge outputs (`EmitCache` threaded through) |
-| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 55), parse cache |
+| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 60), parse cache |
 | `fsx.blood` | fault-converting fs wrappers |
 | `main.blood` logging | `-v` stage banners, `--log FILE` (buffered `Logger`; live tail is stderr/time.log) |
 | `docs/ARCHITECTURE.md` | design + incremental guarantees |
@@ -186,7 +190,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 Encounter-driven from here — run strict generation + real compiles,
 fix the top blocker, repeat:
 1. **Strict full-tree generation** passed previously on both trees.
-   Restore the GSI Kati stage after the partition-link regression above.
+   Verify combined Ninja targets after changes to the Kati bridge.
 2. Compile at scale with the real sysroot/tools — in progress
    (bionic bootstrap links, Rust and C++ proto generation landed).
    The `apexd` closure is the current frontier.

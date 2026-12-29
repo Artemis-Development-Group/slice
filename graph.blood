@@ -2068,7 +2068,12 @@ priv fn default_template_for(modules: Vec<Module>, index: Map<str, u64>, didx: u
     }
     let dmod: Module = modules[didx].clone()
     let raw_defaults: Value = dmod.take_prop("defaults")
-    let blocks: Vec<DefaultBlock> = [DefaultBlock { id: didx, props: dmod.props.clone() }]
+    // The consumer only applies the first occurrence of each block.
+    // Deduplicate here too, before caching and copying a template into
+    // its parents. Layered diamonds otherwise double storage per level.
+    let included: Map<u64, bool> = Map.new<u64, bool>()
+    included.insert(didx, true)
+    let blocks: Vec<DefaultBlock> = [DefaultBlock { id: didx, props: move dmod.props }]
     let height: u64 = 0u64
     if raw_defaults is .List(items) {
         for it in move items {
@@ -2087,7 +2092,10 @@ priv fn default_template_for(modules: Vec<Module>, index: Map<str, u64>, didx: u
                                 height = 1u64 + ctmpl.height
                             }
                             for blk in move ctmpl.blocks {
-                                blocks.push(blk)
+                                if !included.contains(blk.id) {
+                                    included.insert(blk.id, true)
+                                    blocks.push(blk)
+                                }
                             }
                         }
                     },
@@ -3432,27 +3440,38 @@ priv fn rel_dir_to_top(dir: str, top: str) -> str {
     dir.clone()
 }
 
-/// True when any string leaf of `v` is a `//...` reference.
-priv fn value_has_fullname_ref(v: Value) -> bool {
+// Only referenced base names need an entry for every ancestor and
+// variant. Include the same fallback names as resolve_dep.
+priv const IMAGE_DEP_SUFFIXES: Vec<str> = [".recovery", ".vendor_ramdisk", ".ramdisk", ".vendor", ".product"]
+
+priv fn collect_fullname_bases(v: Value, mut names: Map<str, bool>) {
     match v {
-        .Str(s) => s.starts_with("//"),
-        .List(items) => {
-            for it in items {
-                if value_has_fullname_ref(it.clone()) {
-                    return true
+        .Str(s) => {
+            if s.starts_with("//") {
+                let at: u64 = colon_index(s)
+                if at < s.len() {
+                    let refs: Vec<str> = []
+                    push_dep(mut refs, s)
+                    let base: str = refs[0][(at + 1u64)..].clone()
+                    names.insert(base.clone(), true)
+                    if base.ends_with("_nostd") {
+                        names.insert(base[0..base.len() - 6u64].clone(), true)
+                    }
+                    for suffix in IMAGE_DEP_SUFFIXES {
+                        if base.ends_with(suffix) {
+                            names.insert(base[0..base.len() - suffix.len()].clone(), true)
+                        }
+                    }
                 }
             }
-            false
+        },
+        .List(items) => {
+            for it in items.view_of() { collect_fullname_bases(it, mut names) }
         },
         .Struct(fields) => {
-            for f in fields {
-                if value_has_fullname_ref(f.value.clone()) {
-                    return true
-                }
-            }
-            false
+            for field in fields.view_of() { collect_fullname_bases(field.value, mut names) }
         },
-        _ => false,
+        _ => (),
     }
 }
 
@@ -5880,20 +5899,20 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
 
     // Fully-qualified //dir:name refs (P0-8): build a second key map
     // only when some instance actually references one.
-    let has_fullname_refs: bool = false
-    let si: u64 = 0
-    while si < instances.len() {
-        for p in instances[si].module.props {
-            if value_has_fullname_ref(p.value.clone()) {
-                has_fullname_refs = true
-            }
+    let fullname_bases: Map<str, bool> = Map.new<str, bool>()
+    for inst in instances.view_of() {
+        for prop in inst.module.props.view_of() {
+            collect_fullname_bases(prop.value, mut fullname_bases)
         }
-        si += 1
     }
     let by_fullname: Map<str, u64> = Map.new<str, u64>()
-    if has_fullname_refs {
+    if fullname_bases.len() > 0u64 {
         let j2: u64 = 0
         while j2 < instances.len() {
+            if !fullname_bases.contains(instances[j2].base) {
+                j2 += 1
+                continue
+            }
             // Register the top-relative dir (so `--top /abs/path`
             // still resolves `//pkg:name`) and, when different, the
             // raw dir as written in the tree.
@@ -6257,8 +6276,8 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
         if instances[k].variant.os == "android" {
             let bk: str = instances[k].module.kind.clone()
             let bl: bool = bk == "cc_library" || bk == "cc_library_shared" || bk == "cc_library_host_shared" || bk == "cc_binary" || bk == "cc_binary_host" || bk == "cc_test" || bk == "cc_test_host" || bk == "cc_benchmark" || bk == "cc_benchmark_host" || bk == "cc_aconfig_library"
-            if bl && !bk.contains("static") && !instances[k].module.bool_prop("nocrt", false) && !instances[k].module.bool_prop("no_libcrt", false) && !dep_name_list.contains("libclang_rt.builtins-exported".clone()) && known.lookup("libclang_rt.builtins-exported".clone()) is .Some(_) {
-                dep_name_list.push("libclang_rt.builtins-exported".clone())
+            if bl && !bk.contains("static") && !instances[k].module.bool_prop("no_libcrt", false) && !dep_name_list.contains("libclang_rt.builtins".clone()) && known.lookup("libclang_rt.builtins".clone()) is .Some(_) {
+                dep_name_list.push("libclang_rt.builtins".clone())
             }
         }
         // Windows-only implicit deps: static libc++ (Soong
@@ -6369,7 +6388,7 @@ priv fn resolve_dep(by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_key_dir:
     // Image-variant refs (`libadbd_auth.recovery`): exact `.recovery`
     // modules were tried above; fall back to the base module's
     // recovery-image variant (Soong image mutator naming).
-    for img_suffix in [".recovery".clone(), ".vendor_ramdisk".clone(), ".ramdisk".clone(), ".vendor".clone(), ".product".clone()] {
+    for img_suffix in IMAGE_DEP_SUFFIXES {
         if name.ends_with(img_suffix.clone()) && name.len() > img_suffix.len() {
             let stripped2: str = name[0..name.len() - img_suffix.len()].clone()
             let from2: Variant = Variant { os: from.os.clone(), arch: from.arch.clone(), image: img_suffix[1..img_suffix.len()].clone(), sdk: from.sdk, sanitize: from.sanitize.clone(), lto: from.lto }

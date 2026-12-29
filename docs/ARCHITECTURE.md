@@ -2,7 +2,7 @@
 
 Slice mirrors Soong's pipeline — discover, parse, resolve, generate,
 execute (via Ninja) — with the expensive parts redesigned for speed
-and a hard 16 GiB budget.
+and a combined Slice and Kati generation target below 4 GB.
 
 ## Pipeline
 
@@ -48,7 +48,7 @@ but makes generation itself content-addressed:
    `.ninja_log`, header deps in `.ninja_deps`). A `.bp` edit
    regenerates `build.ninja` and Ninja prunes the rest.
 
-## Memory: why Slice fits in 16 GiB
+## Generation memory
 
 Soong's Go process holds a reflected struct tree per module, builds a
 6–10 GiB `build.ninja` as one string per product, and parses every
@@ -62,13 +62,34 @@ Soong's Go process holds a reflected struct tree per module, builds a
   `artemis_gsi_a64` `build.ninja` at **3.3 GiB** (down from 27 GiB;
   ~half of Soong's 6.11–7.2 GiB shards);
 - indexes `emit_module_info_inner` by base name (`by_base: Map<str, Vec<u64>>`)
-  so bridge + `module-info.json` (82,988 entries, 266 MiB) + wrappers
+  so the earlier GSI benchmark’s bridge + `module-info.json` (82,988 entries, 266 MiB) + wrappers
   finish in **4.9s** (total cold gen **2m01.11s**, **8.52 GiB peak RSS**);
 - only *emits* the dependency closure of the requested targets
   (parsing is still whole-tree — names must resolve — but emission,
   the expensive half, is scoped);
 - caches parsed modules on disk, so warm runs mostly hash files;
 - has no per-property Go interface overhead: `Value` is one enum.
+
+Discovery skips directories marked with `.out-dir` or `.find-ignore`,
+including Android output directories with custom names. Glob matching
+removes complete literal directory segments before allocating its one-byte
+memo cells. Only wildcard patterns enter the expansion cache.
+
+Defaults templates keep the first occurrence of each contributor in
+preorder. A shared ancestor therefore occupies one block per template
+even in a layered diamond. The height check still uses every child path.
+The resolver builds ancestor lookup keys only for names used in qualified
+references. It includes image and Rust fallback names. During rendering,
+Slice caches shared dependency exports and static closures. Each C/C++
+flavour consumes its own flattened include and link lists immediately.
+After writing the module index, Slice releases the graph and emission
+caches before launching Kati. It packs the alias names into one buffer and
+keeps only the formatted warning summaries. The alias lookup table is
+built after Kati exits.
+After staging the Make files, a small C helper calls `malloc_trim(0)` on
+glibc hosts to release unused heap pages. It does nothing on other C
+libraries. Unless the caller sets `MALLOC_CONF`, the Kati child requests
+immediate reclamation of unused jemalloc pages between phases.
 
 ## Variants
 
@@ -100,12 +121,40 @@ keeps that contract and adds a fast path:
    *rejected* with a clear error (see tier 2), line continuations,
    comments. Evaluated modules enter the same graph as `.bp` modules,
    so both dialects link against each other.
-2. **Kati delegation** (`--kati auto|on|off`, default `auto`): if a
-   file uses constructs outside the subset (arbitrary `$(shell)`,
-   `$(eval`, `$(foreach)`, pattern rules, …) and `kati` is on `PATH`,
-   Slice runs Kati to produce `out/build-<product>.ninja` and includes
-   it in the combined graph, exactly like Soong. Without Kati the
-   error names the file and line.
+2. **Kati delegation** (`--kati auto|on|off`, default `auto`) handles
+   constructs outside the native subset in strict full-tree runs. Slice
+   searches `PATH` for `ckati` or `kati`, then checks the host prebuilt under
+   `prebuilts/build-tools`. Without Kati the error names the file and line.
+   Kati retains its original `out/build-<product>.ninja`. When Make and
+   Slice both export a single-output phony for a module, the combined
+   wrapper includes `out/slice/kati.ninja` instead. In that copy, only the
+   colliding Make outputs move under `out/slice/kati-phony/`. The public
+   name selects all Slice variants. Make-only targets and edge bindings
+   stay intact, and Ninja still diagnoses duplicate real outputs.
+
+   Android Make defines `PROTOC`. Slice exports `HOST_AR`, `TARGET_AR`
+   and the installed `soong_zip` path to match the Android Make interface.
+
+   When available, `soong_cc_rust_prebuilt.mk` registers architecture-specific
+   native stubs with Make using the link type and shared dependencies from
+   Slice. Generic prebuilt rules can inject platform STL dependencies into
+   vendor and product variants. Trees without the Soong template retain
+   the generic fallback. Template presence participates in the fingerprint.
+   Stubs are uninstallable and expose built files only. Supplying a nominal
+   installed path overrides that setting in Android Make and creates
+   spurious packaging records.
+
+   Filegroups, license declarations and aconfig value providers contribute
+   source files to Slice consumers. They have no prebuilt to register in
+   Make. The bridge keeps explicit requirements separate from build inputs
+   and link libraries. It passes `LOCAL_SOONG_LICENSE_METADATA` so Android
+   Make copies Slice's metadata instead of expanding a duplicate rule for
+   each module. Modules sharing an output retain distinct metadata edges.
+   The bridge defers expansion of `#` in image paths until Make evaluates
+   the copy rule. Paths containing `=`, such as sanitizer variants, use
+   Make's notice rule because Kati reads them as variable assignments.
+   Slice resolves the staged `build_license_metadata` host
+   tool when available and respects configured tool paths.
 
 Tier 1 covers real trees quickly; tier 2 is the correctness escape
 hatch and the long-term parity path (Kati itself is eventually

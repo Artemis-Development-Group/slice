@@ -24,15 +24,14 @@ pub struct EmitStat {
 /// 9 `exists` probes `include_flags` would otherwise repeat for
 /// every cc module.
 pub struct EmitCache {
+    pub aliases: std.bytes.Bytes,
     pub pattern_hits: Map<str, Vec<str>>,
     pub outs: Map<u64, Vec<str>>,
     pub outs_active: Map<u64, bool>,
     pub global_includes: Vec<str>,
     pub global_ready: bool,
-    pub inc_flags: Map<u64, Vec<str>>,
     pub exp_dirs: Map<u64, Vec<str>>,
     pub exp_cflags: Map<u64, Vec<str>>,
-    pub link_ins: Map<u64, LinkIns>,
     pub static_closure: Map<u64, Vec<(u64, str)>>,
     pub rust_shim_emitted: bool,
     pub proto_emitted: Map<str, bool>,
@@ -44,28 +43,16 @@ pub struct EmitCache {
     pub gap_partial: Vec<str>,
 }
 
-/// Memoised result of `cc_link_inputs` for one instance.
-pub struct LinkIns {
-    pub shared: Vec<str>,
-    pub static_ins: Vec<str>,
-    pub wholes: Vec<str>,
-    pub syslibs: Vec<str>,
-    /// Unknown (non-system, non-colon) dep names dropped instead
-    /// of fabricated as `-l<name>`; reported via EmitStat.partial.
-    pub partial: u64,
-}
-
 priv fn new_emit_cache() -> EmitCache {
     EmitCache {
+        aliases: std.bytes.Bytes.new(),
         pattern_hits: Map.new<str, Vec<str>>(),
         outs: Map.new<u64, Vec<str>>(),
         outs_active: Map.new<u64, bool>(),
         global_includes: [],
         global_ready: false,
-        inc_flags: Map.new<u64, Vec<str>>(),
         exp_dirs: Map.new<u64, Vec<str>>(),
         exp_cflags: Map.new<u64, Vec<str>>(),
-        link_ins: Map.new<u64, LinkIns>(),
         static_closure: Map.new<u64, Vec<(u64, str)>>(),
         rust_shim_emitted: false,
         proto_emitted: Map.new<str, bool>(),
@@ -189,6 +176,7 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
     // on their account nor mark them emitted, or the real companion
     // rule would be suppressed.
     let render_idxs: Vec<u64> = []
+    let shared_outputs: Vec<u64> = []
     let bases: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
     let emit_done: u64 = 0
     for idx in kept.view_of() {
@@ -229,6 +217,7 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
         }
         if dup && outs.len() > 0 && !is_ndk && !is_sdk_import {
             stat.dup_skipped += 1u64
+            shared_outputs.push(idx)
             continue
         }
         if !is_ndk {
@@ -347,6 +336,23 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
             rci += 1
         }
     }
+    // Sharing a built file does not imply sharing license metadata.
+    // Small parallel renders have private writer seen-sets, so account
+    // for their metadata paths here before filling any gaps.
+    if shared_outputs.len() > 0u64 && render_idxs.len() < 4096u64 {
+        for idx in render_idxs.view_of() {
+            let inst: Instance = g.instances[idx]
+            if !license_metadata_exempt(inst.module.kind.clone()) {
+                w.seen.insert(license_metadata_path(c, inst), true)
+            }
+        }
+    }
+    for idx in shared_outputs.view_of() {
+        if !w.seen.contains(license_metadata_path(c, g.instances[idx])) {
+            let lic: EmitStat = emit_license_metadata_c(mut w, g, idx, c, mut cache)?
+            stat.edges += lic.edges
+        }
+    }
     // Phony aliases were built during the decision pass above.
     let base_names: Vec<str> = []
     for name in bases.keys_view() {
@@ -356,6 +362,10 @@ priv fn emit_graph_inner(mut w: NinjaWriter, g: Graph, c: Config, targets: Vec<s
     for name in base_names {
         let outs: Vec<str> = bases.get_cloned(name.clone()) ?? []
         if outs.len() > 0 {
+            if !w.seen.contains(name.clone()) {
+                cache.aliases.push_str(ninja_escape(name.clone()))
+                cache.aliases.push_byte('\n')
+            }
             write_edge(mut w, [name.clone()], "phony", outs, [])?
         }
     }
@@ -756,6 +766,10 @@ priv fn src_files_c(m: Module, c: Config, mut cache: EmitCache) -> Vec<str> need
 /// of a module share `srcs`, and the same glob is otherwise
 /// re-walked for every dependent, phony alias and stub pass.
 priv fn expand_pattern_c(dir: str, pattern: str, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    // Literal sources need only a join, with no directory walk to cache.
+    if !pattern.contains("*") && !pattern.contains("?") && !pattern.contains("[") {
+        return [join_fs(dir, pattern)]
+    }
     let key: str = "$dir\u{1}$pattern"
     match cache.pattern_hits.lookup_str(key) {
         .Some(hit) => return hit,
@@ -3968,21 +3982,6 @@ priv fn global_includes_c(c: Config, mut cache: EmitCache) -> Vec<str> needs { s
     out
 }
 
-priv fn include_flags_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
-    match cache.inc_flags.lookup(idx) {
-        .Some(hit) => return hit,
-        .None => (),
-    }
-    let result: Vec<str> = include_flags_compute_c(g, idx, c, mut cache)?
-    cache.inc_flags.insert(idx, result.clone())
-    result
-}
-
-priv fn include_flags_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx]
-    include_flags_compute_m_c(g, idx, inst, inst.module, c, mut cache)?
-}
-
 priv fn include_flags_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module, c: Config, mut cache: EmitCache) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
     let dirs: Vec<str> = []
     let dir_seen: Map<str, bool> = Map.new<str, bool>()
@@ -4733,11 +4732,9 @@ priv fn emit_cc_stubs_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut c
 priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut cache: EmitCache, m: Module, is_static_flavour: bool, stanza_paths: bool) -> EmitStat needs { std.sys.Fs } fails { Fault } {
     let inst: Instance = g.instances[idx]
     let stat: EmitStat = EmitStat { edges: 0u64, unknown: 0u64, dup_skipped: 0u64, partial: 0u64 }
-    let incs: Vec<str> = if stanza_paths {
-        include_flags_compute_m_c(g, idx, inst, m, c, mut cache)?
-    } else {
-        include_flags_c(g, idx, c, mut cache)?
-    }
+    // Each flavour renders once. Cache shared exports and closures only,
+    // not the flattened include and link lists of every consumer.
+    let incs: Vec<str> = include_flags_compute_m_c(g, idx, inst, m, c, mut cache)?
     let exp: Vec<str> = if stanza_paths {
         exported_cflags_m_c(g, idx, inst, m, c, mut cache)
     } else {
@@ -4870,11 +4867,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
                 cflags_cpp.push("-isystem $bpath")
             }
         }
-        let karch: str = if inst.variant.arch.clone() == "riscv64" {
-            "riscv".clone()
-        } else {
-            inst.variant.arch.clone()
-        }
+        let karch: str = kernel_header_arch(inst.variant.arch.clone())
         for adir in ["asm-$karch".clone()] {
             let apath: str = join_fs(join_fs(join_fs(c.top.clone(), "bionic/libc/kernel"), "uapi"), adir.clone())
             if exists_f(apath.clone()) {
@@ -5083,11 +5076,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
                 as_list.push("-isystem $bpath")
             }
         }
-        let karch: str = if inst.variant.arch.clone() == "riscv64" {
-            "riscv".clone()
-        } else {
-            inst.variant.arch.clone()
-        }
+        let karch: str = kernel_header_arch(inst.variant.arch.clone())
         for adir in ["asm-$karch".clone()] {
             let apath: str = join_fs(join_fs(join_fs(c.top.clone(), "bionic/libc/kernel"), "uapi"), adir.clone())
             if exists_f(apath.clone()) {
@@ -5416,11 +5405,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
         }
     }
     // Dependency link inputs by list kind.
-    let (shared_ins, static_ins, wholes, syslibs, link_partial): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, u64) = if stanza_paths {
-        cc_link_inputs_m_c(g, idx, inst, m, c, mut cache)?
-    } else {
-        cc_link_inputs_c(g, idx, c, mut cache)?
-    }
+    let (shared_ins, static_ins, wholes, syslibs, link_partial): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, u64) = cc_link_inputs_compute_m_c(g, idx, inst, m, c, mut cache)?
     stat.partial += link_partial
     // Soong cc/sanitize.go: integer/undefined sanitizer links the
     // UBSan runtime (libclang_rt.ubsan_minimal.a) from clang prebuilts.
@@ -5450,7 +5435,7 @@ priv fn emit_cc_flavour_c(mut w: NinjaWriter, g: Graph, idx: u64, c: Config, mut
             if vers_u.len() > 0u64 {
                 let ver_u: str = join_fs(clang_lib_u.clone(), vers_u[vers_u.len() - 1u64].clone())
                 let up: str = if inst.variant.os == "android" {
-                    join_fs(join_fs(join_fs(ver_u.clone(), "lib"), "linux"), "libclang_rt.ubsan_minimal-${llvm_arch_dir(inst.variant.arch.clone())}-android.a")
+                    join_fs(join_fs(join_fs(ver_u.clone(), "lib"), "linux"), "libclang_rt.ubsan_minimal-${compiler_rt_arch(inst.variant.arch.clone())}-android.a")
                 } else {
                     join_fs(join_fs(join_fs(ver_u.clone(), "lib"), llvm_host_triple(inst.variant.os.clone(), inst.variant.arch.clone())), "libclang_rt.ubsan_minimal.a")
                 }
@@ -5879,27 +5864,7 @@ priv fn collect_whole_absorbed(g: Graph, idx: u64, c: Config, mut paths: Vec<str
 }
 
 /// (shared inputs, static inputs, whole-archive inputs, -l flags,
-/// unknown-dep count). Cached per instance; stanza flavours use
-/// `cc_link_inputs_m_c` directly (uncached).
-priv fn cc_link_inputs_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>, u64) needs { std.sys.Fs } fails { Fault } {
-    match cache.link_ins.lookup(idx) {
-        .Some(e) => return (e.shared, e.static_ins, e.wholes, e.syslibs, e.partial),
-        .None => (),
-    }
-    let r: (Vec<str>, Vec<str>, Vec<str>, Vec<str>, u64) = cc_link_inputs_compute_c(g, idx, c, mut cache)?
-    cache.link_ins.insert(idx, LinkIns { shared: r.0.clone(), static_ins: r.1.clone(), wholes: r.2.clone(), syslibs: r.3.clone(), partial: r.4 })
-    r
-}
-
-priv fn cc_link_inputs_m_c(g: Graph, idx: u64, inst: Instance, m: Module, c: Config, mut cache: EmitCache) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>, u64) needs { std.sys.Fs } fails { Fault } {
-    cc_link_inputs_compute_m_c(g, idx, inst, m, c, mut cache)?
-}
-
-priv fn cc_link_inputs_compute_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>, u64) needs { std.sys.Fs } fails { Fault } {
-    let inst: Instance = g.instances[idx]
-    cc_link_inputs_compute_m_c(g, idx, inst, inst.module, c, mut cache)?
-}
-
+/// unknown-dep count).
 priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module, c: Config, mut cache: EmitCache) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>, u64) needs { std.sys.Fs } fails { Fault } {
     let shared_ins: Vec<str> = []
     let static_ins: Vec<str> = []
@@ -6143,11 +6108,11 @@ priv fn cc_link_inputs_compute_m_c(g: Graph, idx: u64, inst: Instance, m: Module
         }
     }
     // Soong cc/linker.go: bionic links append compiler-rt builtins
-    // (libclang_rt.builtins-exported) last on the link line unless
-    // the module opts out via nocrt/no_libcrt.
+    // (libclang_rt.builtins) last on the link line unless
+    // the module opts out via no_libcrt. nocrt only suppresses startup objects.
     let bionic_linking: bool = m.kind.clone() == "cc_library" || m.kind.clone() == "cc_library_shared" || m.kind.clone() == "cc_library_host_shared" || m.kind.clone() == "cc_binary" || m.kind.clone() == "cc_binary_host" || m.kind.clone() == "cc_test" || m.kind.clone() == "cc_test_host" || m.kind.clone() == "cc_benchmark" || m.kind.clone() == "cc_benchmark_host" || m.kind.clone() == "cc_aconfig_library"
-    if inst.variant.os == "android" && bionic_linking && !m.bool_prop("nocrt", false) && !m.bool_prop("no_libcrt", false) && !m.kind.clone().contains("static") {
-        match find_inst(g, inst.variant, "libclang_rt.builtins-exported".clone(), c) {
+    if inst.variant.os == "android" && bionic_linking && !m.bool_prop("no_libcrt", false) && !m.kind.clone().contains("static") {
+        match find_inst_dep(g, idx, "libclang_rt.builtins".clone(), c) {
             .Some(bidx) => {
                 let bp: str = cc_static_path(c, g.instances[bidx])
                 if !final_static.contains(bp.clone()) && !wholes.contains(bp.clone()) {
@@ -8893,6 +8858,12 @@ priv fn clang_prebuilt_root(c: Config) -> str needs { std.sys.Fs } {
     best.clone()
 }
 
+// Compiler-rt uses i686 in Android filenames, while libc++ uses i386
+// for the platform directory.
+priv fn compiler_rt_arch(arch: str) -> str {
+    if arch == "x86" { "i686" } else { llvm_arch_dir(arch.clone()) }
+}
+
 priv fn llvm_arch_dir(arch: str) -> str {
     if arch == "arm64" {
         "aarch64".clone()
@@ -8956,7 +8927,7 @@ priv fn llvm_prebuilt_src_file(c: Config, inst: Instance, shared: bool) -> str n
             let ext: str = if shared { "so".clone() } else { "a".clone() }
             let stem: str = "${inst.base}.$ext"
             cands.push(join_fs(join_fs(ld.clone(), llvm_arch_dir(inst.variant.arch.clone())), stem.clone()))
-            cands.push(join_fs(ld.clone(), "${stem}-${llvm_arch_dir(inst.variant.arch.clone())}-android"))
+            cands.push(join_fs(ld.clone(), "${inst.base}-${compiler_rt_arch(inst.variant.arch.clone())}-android.$ext"))
         }
         let dir: str = join_fs(join_fs(join_fs(join_fs(root.clone(), "android_libc++"), "platform"), llvm_arch_dir(inst.variant.arch.clone())), "lib")
         if shared {
@@ -9033,7 +9004,8 @@ priv fn prebuilt_src_dests_c(g: Graph, idx: u64, c: Config, mut cache: EmitCache
                 let host_dir: str = join_fs(ver_dir.clone(), "lib/${llvm_host_triple(inst.variant.os.clone(), inst.variant.arch.clone())}")
                 let cands: Vec<str> = []
                 if inst.variant.os == "android" {
-                    cands.push(join_fs(linux_dir.clone(), "$lib_name-${llvm_arch_dir(inst.variant.arch.clone())}-android.$ext"))
+                    let suffix: str = m.str_prop("suffix", "")
+                    cands.push(join_fs(linux_dir.clone(), "$lib_name-${compiler_rt_arch(inst.variant.arch.clone())}-android$suffix.$ext"))
                     cands.push(join_fs(linux_dir.clone(), "$lib_name-$ext"))
                     cands.push(join_fs(join_fs(linux_dir.clone(), llvm_arch_dir(inst.variant.arch.clone())), "$lib_name-$ext"))
                 } else {
@@ -11517,18 +11489,23 @@ priv fn stub_clean_path(p: str, c: Config) -> str {
         .None => (),
     }
     // `#sanitize=...` gen-dir segments start a make comment and
-    // would truncate the line (losing install pairs, which then
-    // trips Kati's host-module check downstream).
+    // would truncate the prebuilt path.
     match find_str(v.clone(), "#") {
         .Some(at) => {
             let rest: str = v[at..v.len()].clone()
-            match find_str(rest.clone(), "/") {
-                .Some(rel) => {
-                    let head: str = v[0..at].clone()
-                    let tail: str = rest[rel..rest.len()].clone()
-                    v = "$head$tail"
-                },
-                .None => v = v[0..at].clone(),
+            if !rest.contains("=") {
+                // Direct prebuilt prerequisites need one level of escaping.
+                // Dropping the image would select a different output.
+                v = replace_all(v, "#", "\\#")
+            } else {
+                match find_str(rest.clone(), "/") {
+                    .Some(rel) => {
+                        let head: str = v[0..at].clone()
+                        let tail: str = rest[rel..rest.len()].clone()
+                        v = "$head$tail"
+                    },
+                    .None => v = v[0..at].clone(),
+                }
             }
         },
         .None => (),
@@ -11584,6 +11561,8 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
     // requires LOCAL_MODULE_MAKEFILE to name this file.
     w.line("LOCAL_MODULE_MAKEFILE := $(lastword $(MAKEFILE_LIST))")?
     w.line("# Generated by Slice. Do not edit.")?
+    w.line("SLICE_METADATA_HASH := \\#")?
+    let native_bridge: bool = exists_f(join_fs(c.top.clone(), "build/make/core/soong_cc_rust_prebuilt.mk"))
     let seen: Map<str, bool> = Map.new<str, bool>()
     let count: u64 = 0u64
     for idx in 0..g.instances.len() {
@@ -11592,6 +11571,13 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         }
         let inst: Instance = g.instances[idx]
         if !stub_name_valid(inst.base.clone()) {
+            continue
+        }
+        // These providers expose source paths to consumers, not a built
+        // prebuilt file. Registering the first source as an ETC module
+        // creates spurious copy, notice and packaging rules in Make.
+        let kind: str = inst.module.kind
+        if kind == "filegroup" || kind == "license" || kind == "aconfig_values" || kind == "aconfig_value_set" {
             continue
         }
         // Android.mk represents install-image variants as distinct
@@ -11646,19 +11632,20 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         }
         w.line("LOCAL_SOONG_MODULE_TYPE := ${mmod.kind}")?
         w.line("LOCAL_PREBUILT_MODULE_FILE := $primary")?
-        // Installed path is nominal: stubs are uninstallable (see
-        // below), and `<out>/soong/ndk/<name>` matches
-        // artifact_path_requirements.mk's static allow-list
-        // unconditionally — real Slice install paths (source
-        // files, gen dirs, slice/install/...) do not match any
-        // product's artifact patterns and fail Kati generation.
-        // The real destinations live in Slice's own manifest.
-        let installed: str = "${c.out_dir}/soong/ndk/${inst.base}"
-        if local_module != inst.base {
-            installed = "${installed}__${inst.variant.image}"
+        // notice_files.mk can reuse Slice's metadata instead of expanding
+        // a second license rule and dependency list for every Make stub.
+        // Kati interprets '=' in a prerequisite as a target-specific
+        // assignment. Leave those rare paths to Make's own notice rule.
+        let license_path: str = license_metadata_path(c, inst)
+        if !license_metadata_exempt(mmod.kind.clone()) && !license_path.contains("=") {
+            // The copy rule goes through $(eval), so defer '#' until
+            // the second expansion or Make truncates image variants.
+            let metadata: str = replace_all(license_path, "#", "$$$$(SLICE_METADATA_HASH)")
+            w.line("LOCAL_SOONG_LICENSE_METADATA := $metadata")?
         }
-        w.line("LOCAL_SOONG_INSTALLED_MODULE := $installed")?
-        w.line("LOCAL_SOONG_INSTALL_PAIRS := $primary:$installed")?
+        // These bridge modules expose built files only. An installed path
+        // overrides LOCAL_UNINSTALLABLE_MODULE in base_rules.mk and creates
+        // spurious packaging records and dependency edges for each stub.
         w.line("LOCAL_UNINSTALLABLE_MODULE := true")?
         if inst.variant.os == "android" {
             let link_image: str = if inst.variant.image.len() > 0u64 { inst.variant.image.clone() } else { "platform" }
@@ -11695,7 +11682,7 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
             let tags_text: str = join_strs(dedup_strs(vtags.clone()), " ")
             w.line("LOCAL_MODULE_TAGS := $tags_text")?
         }
-        let host_inst: bool = inst.variant.os.len() > 0 && inst.variant.os == c.host_os && inst.variant.arch == c.host_arch
+        let host_inst: bool = inst.variant.os.len() > 0 && inst.variant.os == c.host_os
         if host_inst {
             let make_os: str = if inst.variant.os == "linux" {
                 "linux".clone()
@@ -11708,12 +11695,17 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         } else if inst.variant.os.len() > 0 && inst.variant.arch.len() > 0 {
             w.line("LOCAL_MODULE_TARGET_ARCH := ${inst.variant.arch}")?
         }
-        // All deps go in plain LOCAL_REQUIRED_MODULES: the
-        // host/target split variants are validated against
-        // Kati's module registry, where our deduplicated-by-name
-        // stubs classify variants differently than the graph
-        // does ("not a device module" failures). Plain required
-        // accepts cross-side deps either way.
+        // Build inputs and link dependencies are not installation
+        // requirements. Keep explicit requirements in the unsplit Make
+        // list since stubs collapse host/device variants by name.
+        let required: Map<str, bool> = Map.new<str, bool>()
+        for prop in ["required", "host_required", "target_required", "required_modules", "vintf_fragment_modules"] {
+            for entry in mmod.list_prop(prop) {
+                let name: str = if entry.starts_with("//") { bare_license_name(entry) } else { apex_bare_name(entry) }
+                required.insert(name, true)
+            }
+        }
+        let reqs: Vec<str> = []
         let shared_names: Vec<str> = mmod.list_prop("shared_libs")
         let static_names: Vec<str> = mmod.list_prop("static_libs")
         let whole_names: Vec<str> = mmod.list_prop("whole_static_libs")
@@ -11736,6 +11728,9 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         for d in g.deps[idx].view_of() {
             let dep_inst: Instance = g.instances[d]
             let dbase: str = dep_inst.base.clone()
+            if required.contains(dbase) || required.contains(stub_variant_name(dep_inst)) {
+                push_unique_str(mut reqs, stub_variant_name(dep_inst))
+            }
             if shared_names.contains(dbase.clone()) || system_names.contains(dbase.clone()) {
                 let alias: str = stub_variant_name(dep_inst)
                 if !shared_links.contains(alias.clone()) {
@@ -11764,19 +11759,18 @@ priv fn emit_mk_stubs_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cache: 
         if whole_links.len() > 0u64 {
             w.line("LOCAL_WHOLE_STATIC_LIBRARIES := ${join_strs(whole_links, " ")}")?
         }
-        let reqs: Vec<str> = []
-        for d in g.deps[idx].view_of() {
-            let dep_inst: Instance = g.instances[d]
-            let dbase: str = stub_variant_name(dep_inst)
-            if !reqs.contains(dbase.clone()) {
-                reqs.push(dbase.clone())
-            }
-        }
         if reqs.len() > 0 {
             let req_text: str = join_strs(reqs, " ")
             w.line("LOCAL_REQUIRED_MODULES := $req_text")?
         }
-        w.line("include $(BUILD_PREBUILT)")?
+        // Generic Make prebuilts reapply C++ STL defaults, adding platform
+        // libraries even when the graph already selected vendor variants.
+        let native_class: bool = mclass == "SHARED_LIBRARIES" || mclass == "STATIC_LIBRARIES" || mclass == "EXECUTABLES"
+        if native_bridge && native_class && (host_inst || inst.variant.os == "android") && inst.variant.arch != "" {
+            w.line("include $(BUILD_SYSTEM)/soong_cc_rust_prebuilt.mk")?
+        } else {
+            w.line("include $(BUILD_PREBUILT)")?
+        }
         w.line("")?
         count += 1u64
     }
@@ -11856,22 +11850,20 @@ pub fn emit_make_vars(c: Config, path: str) -> () needs { std.sys.Fs } fails { F
     b.push_str("  $(error Soong variable check failed)\n")
     b.push_str("endif\n")
     b.push_str("my_check_failed :=\n\n")
-    // Tool vars (check-level) from the Config tool fields.
+    // Android Make owns PROTOC and generic AR. Soong publishes separate
+    // archivers and the installed host path for soong_zip.
     let tools: Vec<(str, str)> = [
         ("CLANG", c.cc.clone()),
         ("CLANG_CXX", c.cxx.clone()),
-        ("AR", c.ar.clone()),
         ("AIDL", c.aidl.clone()),
         ("D8", c.d8.clone()),
         ("AAPT2", c.aapt2.clone()),
         ("JAVAC", c.javac.clone()),
         ("JAR", c.jar.clone()),
-        ("SOONG_ZIP", c.soong_zip.clone()),
         ("MERGE_ZIPS", c.merge_zips.clone()),
         ("APKSIGNER", c.apksigner.clone()),
         ("SIGNAPK", c.signapk.clone()),
         ("APEXER", c.apexer.clone()),
-        ("PROTOC", c.protoc.clone()),
         ("METALAVA", c.metalava.clone()),
         ("RUSTC", c.rustc.clone()),
         ("PYTHON3", c.python3.clone()),
@@ -11883,6 +11875,15 @@ pub fn emit_make_vars(c: Config, path: str) -> () needs { std.sys.Fs } fails { F
         ("MANIFEST_FIXER", c.manifest_fixer.clone()),
         ("MANIFEST_MERGER", c.manifest_merger.clone()),
     ]
+    if exists_f(join_fs(c.top.clone(), "build/make/core/config.mk")) {
+        tools.push(("HOST_AR", c.ar.clone()))
+        tools.push(("TARGET_AR", c.ar.clone()))
+        tools.push(("SOONG_ZIP", "$(HOST_OUT_EXECUTABLES)/soong_zip"))
+    } else {
+        tools.push(("AR", c.ar.clone()))
+        tools.push(("SOONG_ZIP", c.soong_zip.clone()))
+        tools.push(("PROTOC", c.protoc.clone()))
+    }
     for t in tools.view_of() {
         b.push_str(makevar_line(t.0.clone(), t.1.clone()))
         b.push_str("$(eval $(call soong-compare-var,${t.0},))\n\n")
@@ -12674,3 +12675,17 @@ priv fn emit_module_info_inner(mut w: NinjaWriter, g: Graph, c: Config, mut cach
     count
 }
 
+
+// Both x86 ABIs share bionic's asm-x86 UAPI directory.
+priv fn kernel_header_arch(arch: str) -> str {
+    if arch == "x86_64" { return "x86" }
+    if arch == "riscv64" { return "riscv" }
+    arch.clone()
+}
+
+test "bionic UAPI directories follow kernel architecture names" {
+    assert kernel_header_arch("x86_64") == "x86"
+    assert kernel_header_arch("x86") == "x86"
+    assert kernel_header_arch("riscv64") == "riscv"
+    assert kernel_header_arch("arm64") == "arm64"
+}
