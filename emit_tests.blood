@@ -1783,6 +1783,22 @@ test "staged host tools resolve without overriding configured tools" {
     }
 }
 
+test "soong output roots resolve staged host tools" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tree/out-n112/soong/host/linux-x86/bin")?
+        std.sys.write_text("/tree/out-n112/soong/host/linux-x86/bin/aidl", "")?
+        std.sys.write_text("/tree/out-n112/soong/host/linux-x86/bin/sysprop_cpp", "")?
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        resolve_bare_tools_with(mut c, ["/tree/out-n112".clone()])
+        assert c.aidl == "/tree/out-n112/soong/host/linux-x86/bin/aidl"
+        assert c.host_bin_dir == "/tree/out-n112/soong/host/linux-x86/bin"
+        assert host_tool_path(c.clone(), "sysprop_cpp".clone()) == "/tree/out-n112/soong/host/linux-x86/bin/sysprop_cpp"
+        c.aidl = "/other/aidl"
+        resolve_bare_tools_with(mut c, ["/tree/out-n112".clone()])
+        assert c.aidl == "/other/aidl"
+    }
+}
+
 priv fn et_module_index(bp: str, c: Config) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     let mods: Vec<Module> = parse_bp(std.bytes.of_str(bp), "Android.bp", "pkg")?
     let g: Graph = build_graph(move mods, c, [], true)?
@@ -2093,11 +2109,22 @@ test "Android 11 device C++ uses platform libc++ before bionic unless STL is dis
     }
 }
 
+test "Android 11 recovery and vendor variants define image macros" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        let bp: str = "cc_library { name: \"libimg\", recovery_available: true, vendor_available: true, srcs: [\"img.cpp\"] }"
+        let text: str = et_emit_graph_text_cfg(bp, "/img.ninja", c)?
+        assert text.contains("-D__ANDROID_RECOVERY__")
+        assert text.contains("-D__ANDROID_VNDK__")
+    }
+}
+
 test "Android 11 Windows consumers link implicit import archives" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let c: Config = Config.defaults("/tree", "windows", "x86_64")
         c.platform_sdk_version = "30"
-        let bp: str = "cc_library_host_shared { name: \"libdep\", srcs: [\"dep.cpp\"] } cc_binary_host { name: \"consumer\", srcs: [\"main.cpp\"], shared_libs: [\"libdep\"] }"
+        let bp: str = "cc_library_host_shared { name: \"libdep\", srcs: [\"dep.cpp\"], target: { windows: { enabled: true } } } cc_binary_host { name: \"consumer\", srcs: [\"main.cpp\"], shared_libs: [\"libdep\"], target: { windows: { enabled: true } } }"
         let text: str = et_emit_graph_text_cfg(bp, "/windows.ninja", c)?
         assert text.contains("libdep.so | ")
         assert text.contains("libdep.so.dll.a: slice_cc_link_shared_cpp")
@@ -2107,6 +2134,20 @@ test "Android 11 Windows consumers link implicit import archives" {
             if line.contains("libs = ") && line.contains("libdep.so.dll.a") { linked = true }
         }
         assert linked
+    }
+}
+
+test "host_ldlibs apply to host-cross Windows variants" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults("/tree", "windows", "x86_64")
+        c.platform_sdk_version = "30"
+        let bp: str = "cc_library_host_shared {\n    name: \"libsock\",\n    srcs: [\"s.cpp\"],\n    target: { windows: { enabled: true, host_ldlibs: [\"-lws2_32\"] } },\n}"
+        let text: str = et_emit_graph_text_cfg(bp, "/winldlibs.ninja", c)?
+        let found: bool = false
+        for line in split_on(text, "\n") {
+            if line.contains("libs = ") && line.contains("-lws2_32") { found = true }
+        }
+        assert found
     }
 }
 
@@ -2120,6 +2161,112 @@ test "Android 11 Linux links the minimal runtime for sanitized whole archives" {
         std.sys.write_text("$dir/libclang_rt.ubsan_minimal-x86_64.a", "")?
         let bp: str = "cc_library_host_static { name: \"fmtlib\", srcs: [\"format.cc\"], sanitize: { misc_undefined: [\"integer\"] } } cc_library_host_shared { name: \"libbase\", srcs: [\"base.cpp\"], whole_static_libs: [\"fmtlib\"] }"
         let text: str = et_emit_graph_text_cfg(bp, "/linux.ninja", c)?
-        assert text.contains("--no-whole-archive $dir/libclang_rt.ubsan_minimal-x86_64.a")
+        assert text.contains("$dir/libclang_rt.ubsan_minimal-x86_64.a")
+        assert text.contains("--exclude-libs,libclang_rt.ubsan_minimal-x86_64.a")
+        // Whole archives ride their own link variable before the
+        // ordinary inputs (Soong TransformObjToDynamicBinary order).
+        let whole_line: str = et_line_containing(text.clone(), "wholelibs = -Wl,--whole-archive ")
+        assert whole_line.contains("fmtlib/libfmtlib.a")
+        assert text.contains("\u{24}wholelibs \u{24}in \u{24}ldflags")
+    }
+}
+
+test "Android device libc++ links libc++demangle statically" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/demangle.cpp", "")?
+        std.sys.write_text("/pkg/consumer.cpp", "")?
+        let bp: str = "cc_library_static { name: \"libc++demangle\", srcs: [\"demangle.cpp\"], host_supported: false } cc_library { name: \"libconsumer\", srcs: [\"consumer.cpp\"] }"
+        let text: str = et_emit_graph_text_cfg(bp, "/demangle.ninja", c)?
+        let link_line: str = et_line_with2(text.clone(), "libconsumer/libconsumer.so:", "libc++demangle")
+        assert link_line.len() > 0u64
+    }
+}
+
+test "Android 11 platform cc compiles add the nativehelper include dir" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        std.sys.Fs.make_dir_all("/tree/libnativehelper/include_jni")?
+        std.sys.write_text("/tree/libnativehelper/include_jni/jni.h", "")?
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/use_jni.cpp", "")?
+        let bp: str = "cc_library_static { name: \"libjniuse\", srcs: [\"use_jni.cpp\"] }"
+        let text: str = et_emit_graph_text_cfg(bp, "/jni.ninja", c)?
+        assert text.contains("-I/tree/libnativehelper/include_jni")
+        assert text.contains("-D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS")
+        assert text.contains("-fvisibility-inlines-hidden")
+    }
+}
+
+test "ART load hooks add target flags and codegen properties" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        c.product_variables.push(Prop { name: "art_use_read_barrier".clone(), value: .Bool(true) })
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/base.cc", "")?
+        std.sys.write_text("/pkg/arm.cc", "")?
+        std.sys.write_text("/pkg/arm64.cc", "")?
+        let bp: str = "art_global_defaults {\n    name: \"art_defaults\",\n    cflags: [\"-DBASE\"],\n    codegen: {\n        arm: { cflags: [\"-DART_ENABLE_CODEGEN_arm\"], srcs: [\"arm.cc\"] },\n        arm64: { cflags: [\"-DART_ENABLE_CODEGEN_arm64\"], srcs: [\"arm64.cc\"] },\n    },\n}\nart_debug_defaults {\n    name: \"art_debug_defaults\",\n    cflags: [\"-DDEBUG\"],\n}\nart_cc_library {\n    name: \"libartdemo\",\n    defaults: [\"art_defaults\"],\n    srcs: [\"base.cc\"],\n}\nart_cc_library {\n    name: \"libartdemod\",\n    defaults: [\"art_defaults\", \"art_debug_defaults\"],\n    srcs: [\"base.cc\"],\n}\n"
+        let text: str = et_emit_graph_text_cfg(bp, "/art.ninja", c)?
+        assert text.contains("-DART_TARGET_ANDROID")
+        assert text.contains("-DART_STACK_OVERFLOW_GAP_arm=8192")
+        assert text.contains("-DART_STACK_OVERFLOW_GAP_arm64=8192")
+        assert text.contains("-DART_USE_READ_BARRIER=1")
+        assert text.contains("-DART_READ_BARRIER_TYPE_IS_BAKER=1")
+        assert text.contains("-O3")
+        assert text.contains("-DART_BASE_ADDRESS=0x70000000")
+        assert text.contains("-DART_FRAME_SIZE_LIMIT=1736")
+        assert text.contains("-DART_ENABLE_CODEGEN_arm")
+        assert text.contains("-DART_ENABLE_CODEGEN_arm64")
+        assert text.contains("arm.cc")
+        assert text.contains("arm64.cc")
+        assert text.contains("-DDEBUG")
+        assert text.contains(" -O2")
+    }
+}
+
+test "Android 11 propagates minimal UBSan runtime from static dependencies" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let c: Config = Config.defaults("/tree", "linux", "x86_64")
+        c.platform_sdk_version = "30"
+        c.cc = "/tree/clang/bin/clang"
+        let dir: str = "/tree/clang/lib64/clang/11.0.2/lib/linux"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/libclang_rt.ubsan_minimal-aarch64-android.a", "")?
+        let bp: str = "cc_library_static { name: \"libsan\", srcs: [\"s.cpp\"], sanitize: { misc_undefined: [\"integer\"] } } cc_binary { name: \"app\", srcs: [\"main.cpp\"], static_libs: [\"libsan\"] }"
+        let text: str = et_emit_graph_text_cfg(bp, "/ubsan.ninja", c)?
+        assert text.contains("--exclude-libs,libclang_rt.ubsan_minimal-aarch64-android.a")
+        let link_line: str = et_line_with2(text.clone(), "app/app:", "libclang_rt.ubsan_minimal-aarch64-android.a")
+        assert link_line.len() > 0u64
+    }
+}
+
+test "cc_object partial-links combined objects and applies linker scripts" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/a.c", "")?
+        std.sys.write_text("/pkg/b.c", "")?
+        std.sys.write_text("/pkg/one.c", "")?
+        std.sys.write_text("/pkg/consumer.c", "")?
+        std.sys.write_text("/pkg/fips.lds", "SECTIONS {}\n")?
+        let bp: str = "cc_object {\n    name: \"bcm_object\",\n    srcs: [\"a.c\", \"b.c\"],\n    linker_script: \"fips.lds\",\n}\ncc_object {\n    name: \"single_lds\",\n    srcs: [\"one.c\"],\n    linker_script: \"fips.lds\",\n}\ncc_object {\n    name: \"prefixed\",\n    srcs: [\"one.c\"],\n    prefix_symbols: \"foo_\",\n}\ncc_library {\n    name: \"libconsumer\",\n    srcs: [\"consumer.c\", \":bcm_object\"],\n    host_supported: false,\n}\n"
+        let text: str = et_emit_graph_text(bp, "/build-cc-object.ninja")?
+        let ctx: str = et_edge_context(text.clone(), "bcm_object/bcm_object.o:")
+        assert ctx.contains(": slice_cc_partial_link")
+        assert ctx.contains("a.c.o")
+        assert ctx.contains("b.c.o")
+        assert ctx.contains("fips.lds")
+        assert ctx.contains("ldflags = -Wl,-T,")
+        assert text.contains("slice_cc_c_object")
+        let one_ctx: str = et_edge_context(text.clone(), "single_lds/single_lds.o:")
+        assert one_ctx.contains(": slice_cc_partial_link")
+        assert text.contains("--prefix-symbols=foo_")
+        let link_line: str = et_line_with2(text.clone(), "libconsumer/libconsumer.so:", ": slice_cc_link_shared")
+        assert link_line.contains("bcm_object/bcm_object.o")
+        assert !link_line.contains("bcm_object/obj/")
     }
 }

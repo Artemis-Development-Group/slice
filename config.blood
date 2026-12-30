@@ -101,6 +101,9 @@ pub struct Config {
     pub android_sysroot: str,
     pub android_cc: str,
     pub android_cxx: str,
+    /// Staged host tool directory (`<out>/soong/host/<tag>/bin` or
+    /// `<out>/host/<tag>/bin`), resolved from the config/out roots.
+    pub host_bin_dir: str,
     pub run: bool,
     pub emit_all: bool,
     pub verbose: bool,
@@ -189,6 +192,7 @@ pub fn Config.defaults(top: str, host_os: str, host_arch: str) -> Config {
         android_sysroot: "",
         android_cc: "",
         android_cxx: "",
+        host_bin_dir: "",
         run: false,
         emit_all: false,
         verbose: false,
@@ -1435,6 +1439,7 @@ pub fn Config.canonical(c: Config) -> str {
     canon_field(mut b, c.android_sysroot)
     canon_field(mut b, c.android_cc)
     canon_field(mut b, c.android_cxx)
+    canon_field(mut b, c.host_bin_dir)
     if c.build_flags.len() > 0u64 {
         canon_field(mut b, "flags")
         for k in sorted_map_keys(c.build_flags) {

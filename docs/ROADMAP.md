@@ -45,9 +45,30 @@ matched the sources byte for byte. Both Ninja and Slice (without `--force`)
 reported no work on rerun.
 
 Android 11 device C++ builds use the tree's libc++ headers when present.
-Linux links the minimal UBSan runtime after instrumented direct static
-dependencies. Windows links import archives after the static C++ runtime.
-Ninja tracks those archives as implicit outputs of the shared library link.
+Platform C++ compiles carry Soong's `CommonClangGlobalCppflags`
+(`-D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS`, `-Wimplicit-fallthrough`,
+`-Wsign-promo`) and device `-fvisibility-inlines-hidden`, plus the
+`-Ilibnativehelper/include_jni` platform include. Device platform
+libc++ links add `libc++demangle` as a real graph dependency. Android
+and Linux links propagate the minimal UBSan runtime through transitive
+static dependencies (using the `lib64/clang` prebuilt layout on Android)
+and pass `--exclude-libs`. Windows links import archives after the static
+C++ runtime. Ninja tracks those archives as implicit outputs of the
+shared library link.
+
+On 2026-12-29 targeted Android 11 builds completed for `libcutils`,
+`libutils`, `libbinder`, `servicemanager`, `libcrypto`, `apexd` and
+`init_second_stage` (normal and recovery `init` binaries). The probe
+manifest for `init_second_stage` had 4,677 Slice edges; `apexd` had
+2,318. `apexd` exercised `cc_object` partial linking with
+`linker_script: "fips_shared.lds"` (producing `bcm_object.o` with
+`-Wl,-T`), whole-archive link ordering before ordinary static archives,
+and transitive minimal-UBSan runtime propagation from `libdm`.
+`init_second_stage` additionally exercised ART load hooks (`ART_TARGET_ANDROID`,
+ART stack-gap/base-address/codegen flags for `art_global_defaults` and
+debug flags for `art_debug_defaults`), generated AIDL/sysprop headers,
+the platform nativehelper include and `libc++demangle`. Immediate reruns
+of both Slice and Ninja report no work.
 
 Android 11 uses the first Android.mk in each subtree,
 including distinct symlink paths to shared board selectors. Slice's
@@ -271,9 +292,15 @@ comm -13 "$work/soong" "$work/slice"
   merging, `target.bionic`, rust rlib closure + named allocator-shim
   partial gap, platform `libc++abi.a`); `libm.so`, the full targeted
   `liblog` and `libbase` closures build with `ninja` rc=0 across all
-  variants. `apexd` is the current frontier (AIDL/cc-aidl, sysprop,
-  discovery/symlink parity, static closure, target.linux/* squashing,
-  `rust_protobuf` codegen). `rust_protobuf` now emits real edges
+  variants. Android 11 `aosp_n112` targeted builds now also complete for
+  `libcutils`, `libutils`, `libbinder`, `servicemanager`, `libcrypto`,
+  `apexd` and `init_second_stage`; the next frontier is the Java/framework
+  subset and full-image compilation (AIDL/cc-aidl, sysprop, discovery/
+  symlink parity, static closure, target.linux/* squashing, `rust_protobuf`
+  codegen, `cc_object` partial linking, whole-archive link ordering,
+  transitive UBSan runtime propagation, ART load hooks, nativehelper
+  include, global C++ flags and `libc++demangle` are in). `rust_protobuf`
+  now emits real edges
   (protoc + protoc-gen-rs -> `mod_<source_stem>.rs` -> rlib; tools
   staged from `<top>/out/host`) and rust library output filenames
   follow Soong's exact stem rule. C++ protobuf generation supports full and
@@ -402,11 +429,16 @@ matching Android variants; in-graph `libdl.so` on device links; rust
 `compilerDeps` + injected `no_stdlibs` corelibs and shipped
 `libstd.rlib` in the rlib closure; `-Wl,--allow-multiple-definition`
 for `rust_begin_unwind`; named `rust_alloc_shim` partial gap +
-platform `libc++abi.a` link. Remaining known compile gaps are
-encounter-driven (current: `libm.so` armv7 nested
-`arch.arm.soft_ceil_floor` config; next targets: `libbase`
-closure, then apexd/java subset); each new failure gets a
-numbered blocker commit and an entry here if it generalizes.
+platform `libc++abi.a` link. Android 11 follow-up fixes (2026-12-29)
+added `cc_object` partial linking/linker scripts, whole-archive link
+ordering, transitive minimal UBSan runtime propagation, ART load hooks,
+platform nativehelper includes, global C++ flags, device
+`libc++demangle`, and staged host-tool resolution; this made `apexd`
+and `init_second_stage` build. Remaining known compile gaps are
+encounter-driven (Java/framework subset, full-image device compilation,
+and any armv7/long-tail modules surfaced by larger closures); each new
+failure gets a numbered blocker commit and an entry here if it
+generalizes.
 
 Cold-start dependencies (named, to be removed): product
 variables fall back to a prior Soong build's
@@ -458,24 +490,29 @@ device `libc.so` links through the bionic bootstrap (whole-archive
 object merging, `target.bionic` conditionals, in-graph `libdl.so`,
 rust rlib closure + named `rust_alloc_shim` partial gap +
 `libc++abi.a`); targeted `libm.so`, `liblog` and `libbase` closures
-build with `ninja` rc=0. `apexd` closure is next: sysprop C++ backend,
+build with `ninja` rc=0. On Android 11 (`aosp_n112`), `apexd` and
+`init_second_stage` now build through Ninja: sysprop C++ backend,
 cc_library aidl sources, symlink-pruned discovery, AIDL cpp companion
-variants, static-closure root fix, `target.linux_*` for Android and
-`native_bridge` squashing are in; `rust_protobuf` codegen (protoc +
+variants, static-closure root fix, `target.linux_*` for Android,
+`native_bridge` squashing, `cc_object` partial linking/linker scripts,
+whole-archive link ordering, transitive UBSan minimal-runtime
+propagation, ART load hooks, nativehelper include, global C++ flags and
+`libc++demangle` are in. `rust_protobuf` codegen (protoc +
 protoc-gen-rs -> mod stem -> rlib, Soong-exact output naming) landed;
 the GSI `apexd` probe on 2026-12-28 generated 329 C++ schema pairs
 for `libstats_proto_host`. Ninja compiled `atom_field_options.pb.cc` and
 `stats-log-api-gen`'s `Collation.cpp` in 464 steps. A second run had no
 work. Resolving `prefer: false` native prebuilts to source variants before
 walking the target closure restored `liblog.so` for `libbase`. Ninja then
-planned all 6,758 steps. Slice now discovers staged `aconfig` and `aprotoc`
-under the tree's host tools before computing its fingerprint. The full
-host tool link and device closure remain to verify.
+planned all 6,758 steps. Slice discovers staged `aconfig`, `aprotoc`,
+`sysprop_cpp`, `aidl` and `aapt2` host tools from the tree's configured
+output root before computing its fingerprint. The full host tool link,
+Java/framework subset and full-image device compilation remain to verify.
 
-- Finish compile-at-scale with the `apexd` closure,
-  then the Java/framework subset, fixing emitter
+- Finish compile-at-scale with the Java/framework subset and larger
+  native/image closures, fixing emitter
   gaps as they surface (genrule tools, rust links, python/sh,
-  header propagation).
+  header propagation, packaging).
 - Close the parity buckets above (api-txt synthesis, vndk
   naming, hidl companion naming) toward 100% module parity;
   then output-path-level diffing.

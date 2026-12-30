@@ -17,7 +17,7 @@ partial rules, and a complete Android image has yet to build with Slice.
 Use a separate output directory when testing against an existing checkout.
 
 Slice is at **v0.1** and is developed against Blood **0.0.26**
-(`blood check` clean, **336 tests passing**). Strict full-tree generation
+(`blood check` clean, **347 tests passing**). Strict full-tree generation
 with Kati succeeds on `artemis_gsi_a64` and `sdk_phone64_x86_64`. Both
 runs use the Android tree's prebuilt `ckati` and emit over 1.37 million
 Slice Ninja edges each. Sampled peak RSS for Slice and Kati combined
@@ -34,8 +34,11 @@ dependencies or installed files.
 
 On Android 11, `aosp_n112` passes strict full-tree generation with Kati.
 The combined Ninja manifest builds seven `liblog` and eight `libbase` shared
-libraries plus both host and device Wi-Fi certificate bundles.
-See [Android 11 readiness](docs/ROADMAP.md#android-11-readiness).
+libraries plus both host and device Wi-Fi certificate bundles. Targeted
+Ninja builds also complete for `libcutils`, `libutils`, `libbinder`,
+`servicemanager`, `libcrypto`, `apexd` and `init_second_stage` (including
+both normal and recovery `init` binaries). See
+[Android 11 readiness](docs/ROADMAP.md#android-11-readiness).
 
 Earlier artemisOS benchmark figures remain in the
 handoff notes in [`AGENTS.md`](AGENTS.md).
@@ -66,13 +69,13 @@ Android arm64 `libz.so` against the NDK sysroot, and the bionic
 `libc.so` bootstrap link.
 
 Not yet complete — tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md):
-compile-at-scale is in progress (host `liblog.so` builds; device
-`libc.so` links through the bionic bootstrap; full targeted `liblog`
-and `libbase` closures build with Ninja; `apexd` is the next frontier
-— see the numbered blocker log); dexpreopt, R8, and aapt2 splits/overlays
-exist only in minimal form (round 8); full compilation of a
-complete Android image and packaging/image assembly are not yet
-done; plus assorted long-tail family details (api-txt synthesis,
+compile-at-scale now builds the Android 11 `liblog`, `libbase`,
+`libcutils`, `libutils`, `libbinder`, `servicemanager`, `libcrypto`,
+`apexd` and `init_second_stage` closures with Ninja, but full-image
+compilation and the Java/framework subset remain the next frontier
+(see the numbered blocker log); dexpreopt, R8, and aapt2 splits/overlays
+exist only in minimal form (round 8); packaging/image assembly is not
+yet done; plus assorted long-tail family details (api-txt synthesis,
 vndk naming, hidl companion naming).
 The design is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 AI agents: start with [`AGENTS.md`](AGENTS.md) (build/test commands,

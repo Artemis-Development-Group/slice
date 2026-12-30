@@ -129,6 +129,252 @@ pub fn is_system_lib(name: str) -> bool {
     }
 }
 
+/// Soong ART load hooks (art/build/art.go, art/build/codegen.go):
+/// `art_global_defaults`/`art_debug_defaults` append computed cflags
+/// and target-specific flags, and art_cc_* / *art*_defaults apply the
+/// `codegen` property for the configured device and host arches.
+priv fn art_list_value(items: Vec<str>) -> Value {
+    let out: Vec<Value> = []
+    for s in items {
+        out.push(.Str(s.clone()))
+    }
+    .List(out)
+}
+
+priv fn art_append_list(mut dst: Vec<str>, items: Vec<str>) {
+    for s in items {
+        if !dst.contains(s.clone()) {
+            dst.push(s.clone())
+        }
+    }
+}
+
+priv fn pvar_list_nonempty(c: Config, name: str) -> bool {
+    for p in c.product_variables {
+        if p.name == name {
+            match p.value {
+                .List(items) => return items.len() > 0u64,
+                .Str(s) => return s.len() > 0u64 && s != "false",
+                .Bool(b) => return b,
+                .Int(n) => return n != 0i64,
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
+priv fn art_device_codegen_arches(c: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in c.device_arches {
+        if !out.contains(a.clone()) {
+            out.push(a.clone())
+        }
+        if a == "arm64" && !out.contains("arm".clone()) {
+            out.push("arm".clone())
+        } else if a == "x86_64" && !out.contains("x86".clone()) {
+            out.push("x86".clone())
+        }
+    }
+    if out.len() == 0u64 && c.target_arch.len() > 0u64 {
+        out.push(c.target_arch.clone())
+        if c.target_arch == "arm64" {
+            out.push("arm".clone())
+        } else if c.target_arch == "x86_64" {
+            out.push("x86".clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn art_codegen_branch_props(m: Module, arches: Vec<str>, is_lib: bool, is_static: bool, is_shared: bool) -> Vec<Prop> {
+    let srcs: Vec<str> = []
+    let cflags: Vec<str> = []
+    let cppflags: Vec<str> = []
+    let whole: Vec<str> = []
+    let shared_libs: Vec<str> = []
+    let export_shared: Vec<str> = []
+    let cgv: Value = prop_value(m, "codegen")
+    match cgv {
+        .Struct(cgf) => {
+            for arch in arches {
+                for af in cgf {
+                    if af.name != arch {
+                        continue
+                    }
+                    match af.value.clone() {
+                        .Struct(afields) => {
+                            for f in afields {
+                                if f.name == "srcs" {
+                                    art_append_list(mut srcs, f.value.strings())
+                                } else if f.name == "cflags" {
+                                    art_append_list(mut cflags, f.value.strings())
+                                } else if f.name == "cppflags" {
+                                    art_append_list(mut cppflags, f.value.strings())
+                                } else if f.name == "static" {
+                                    if is_lib && is_static {
+                                        match f.value.clone() {
+                                            .Struct(sf) => {
+                                                for sp in sf {
+                                                    if sp.name == "whole_static_libs" {
+                                                        art_append_list(mut whole, sp.value.strings())
+                                                    }
+                                                }
+                                            },
+                                            _ => (),
+                                        }
+                                    }
+                                } else if f.name == "shared" {
+                                    if is_lib && is_shared {
+                                        match f.value.clone() {
+                                            .Struct(sf) => {
+                                                for sp in sf {
+                                                    if sp.name == "shared_libs" {
+                                                        art_append_list(mut shared_libs, sp.value.strings())
+                                                    } else if sp.name == "export_shared_lib_headers" {
+                                                        art_append_list(mut export_shared, sp.value.strings())
+                                                    }
+                                                }
+                                            },
+                                            _ => (),
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    let out: Vec<Prop> = []
+    if srcs.len() > 0u64 {
+        out.push(Prop { name: "srcs".clone(), value: art_list_value(srcs) })
+    }
+    if cflags.len() > 0u64 {
+        out.push(Prop { name: "cflags".clone(), value: art_list_value(cflags) })
+    }
+    if cppflags.len() > 0u64 {
+        out.push(Prop { name: "cppflags".clone(), value: art_list_value(cppflags) })
+    }
+    if whole.len() > 0u64 {
+        out.push(Prop {
+            name: "static".clone(),
+            value: .Struct([Prop { name: "whole_static_libs".clone(), value: art_list_value(whole) }]),
+        })
+    }
+    if shared_libs.len() > 0u64 || export_shared.len() > 0u64 {
+        let sfields: Vec<Prop> = []
+        if shared_libs.len() > 0u64 {
+            sfields.push(Prop { name: "shared_libs".clone(), value: art_list_value(shared_libs) })
+        }
+        if export_shared.len() > 0u64 {
+            sfields.push(Prop { name: "export_shared_lib_headers".clone(), value: art_list_value(export_shared) })
+        }
+        out.push(Prop { name: "shared".clone(), value: .Struct(sfields) })
+    }
+    out
+}
+
+priv fn art_apply_codegen(mut m: Module, c: Config, is_lib: bool, is_static: bool, is_shared: bool) {
+    let dev_arches: Vec<str> = art_device_codegen_arches(c)
+    let host_arches: Vec<str> = ["arm".clone(), "arm64".clone(), "x86".clone(), "x86_64".clone()]
+    let dev_props: Vec<Prop> = art_codegen_branch_props(m, dev_arches, is_lib, is_static, is_shared)
+    let host_props: Vec<Prop> = art_codegen_branch_props(m, host_arches, is_lib, is_static, is_shared)
+    if dev_props.len() == 0u64 && host_props.len() == 0u64 {
+        return
+    }
+    let tf: Vec<Prop> = []
+    if dev_props.len() > 0u64 {
+        tf.push(Prop { name: "android".clone(), value: .Struct(dev_props) })
+    }
+    if host_props.len() > 0u64 {
+        tf.push(Prop { name: "host".clone(), value: .Struct(host_props) })
+    }
+    merge_props(mut m, [Prop { name: "target".clone(), value: .Struct(tf) }], true)
+}
+
+priv fn art_append_target_cflags(mut m: Module, branch: str, flags: Vec<str>) {
+    if flags.len() == 0u64 {
+        return
+    }
+    let bval: Value = .Struct([Prop { name: "cflags".clone(), value: art_list_value(flags) }])
+    let target_val: Value = if branch == "android" {
+        .Struct([Prop { name: "android".clone(), value: bval }])
+    } else {
+        .Struct([Prop { name: "host".clone(), value: bval }])
+    }
+    merge_props(mut m, [Prop { name: "target".clone(), value: target_val }], true)
+}
+
+priv fn apply_art_global_defaults_hook(mut m: Module, c: Config) {
+    let gflags: Vec<str> = ["-O3".clone(), "-DART_DEFAULT_GC_TYPE_IS_CMS".clone(), "-DIMT_SIZE=43".clone()]
+    let gas: Vec<str> = []
+    if c.pvar_on("art_use_read_barrier") {
+        gflags.push("-DART_USE_READ_BARRIER=1".clone())
+        gflags.push("-DART_READ_BARRIER_TYPE_IS_BAKER=1".clone())
+        gas.push("-DART_USE_READ_BARRIER=1".clone())
+        gas.push("-DART_READ_BARRIER_TYPE_IS_BAKER=1".clone())
+    }
+    gflags.push("-DART_USE_GENERATIONAL_CC=1".clone())
+    gflags.push("-DART_DEFAULT_COMPACT_DEX_LEVEL=fast".clone())
+    let sanitized: bool = pvar_list_nonempty(c, "sanitize_device") || pvar_list_nonempty(c, "sanitize_host")
+    if sanitized {
+        gflags.push("-DART_STACK_OVERFLOW_GAP_arm=8192".clone())
+        gflags.push("-DART_STACK_OVERFLOW_GAP_arm64=16384".clone())
+        gflags.push("-DART_STACK_OVERFLOW_GAP_x86=16384".clone())
+        gflags.push("-DART_STACK_OVERFLOW_GAP_x86_64=20480".clone())
+    } else {
+        gflags.push("-DART_STACK_OVERFLOW_GAP_arm=8192".clone())
+        gflags.push("-DART_STACK_OVERFLOW_GAP_arm64=8192".clone())
+        gflags.push("-DART_STACK_OVERFLOW_GAP_x86=8192".clone())
+        gflags.push("-DART_STACK_OVERFLOW_GAP_x86_64=8192".clone())
+    }
+    gflags.push("-DUSE_D8_DESUGAR=1".clone())
+    merge_props(mut m, [Prop { name: "cflags".clone(), value: art_list_value(gflags) }], true)
+    if gas.len() > 0u64 {
+        merge_props(mut m, [Prop { name: "asflags".clone(), value: art_list_value(gas) }], true)
+    }
+    let device_flags: Vec<str> = [
+        "-Wframe-larger-than=1736".clone(),
+        "-DART_FRAME_SIZE_LIMIT=1736".clone(),
+        "-DART_BASE_ADDRESS=0x70000000".clone(),
+        "-DART_TARGET_ANDROID".clone(),
+        "-DART_BASE_ADDRESS_MIN_DELTA=-0x1000000".clone(),
+        "-DART_BASE_ADDRESS_MAX_DELTA=0x1000000".clone(),
+    ]
+    art_append_target_cflags(mut m, "android".clone(), device_flags)
+    let host_flags: Vec<str> = [
+        "-Wframe-larger-than=1736".clone(),
+        "-DART_FRAME_SIZE_LIMIT=1736".clone(),
+        "-DART_BASE_ADDRESS=0x60000000".clone(),
+        "-DART_BASE_ADDRESS_MIN_DELTA=-0x1000000".clone(),
+        "-DART_BASE_ADDRESS_MAX_DELTA=0x1000000".clone(),
+    ]
+    art_append_target_cflags(mut m, "host".clone(), host_flags)
+}
+
+priv fn apply_art_hooks(mut raw: Vec<Module>, c: Config) {
+    for i in 0..raw.len() {
+        let kind: str = raw[i].kind.clone()
+        if kind == "art_cc_library" || kind == "art_cc_test_library" || kind == "art_cc_defaults" || kind == "libart_cc_defaults" || kind == "art_global_defaults" || kind == "art_debug_defaults" {
+            art_apply_codegen(mut raw[i], c, true, true, true)
+        } else if kind == "art_cc_library_static" || kind == "libart_static_cc_defaults" {
+            art_apply_codegen(mut raw[i], c, true, true, false)
+        } else if kind == "art_cc_binary" || kind == "art_cc_test" {
+            art_apply_codegen(mut raw[i], c, false, false, false)
+        }
+        if kind == "art_global_defaults" {
+            apply_art_global_defaults_hook(mut raw[i], c)
+        } else if kind == "art_debug_defaults" {
+            merge_props(mut raw[i], [Prop { name: "cflags".clone(), value: art_list_value(["-O2".clone()]) }], true)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // Defaults + conditional merging
 
@@ -482,7 +728,12 @@ priv fn merge_cond_fields(mut m: Module, move fields: Vec<Prop>, v: Variant, c: 
 /// and `not_windows`; device variants match the OS name, `android`
 /// (for Android), `<os>_<arch>`, `android64`/`android32`.
 priv fn target_key_matches(name: str, v: Variant, c: Config, host_branch: bool) -> bool {
-    if name == v.os || name == "common" || name == "not_windows" && v.os != "windows" {
+    if name == v.os || name == "common" {
+        return true
+    }
+    // Soong's `target.not_windows` only applies to non-Windows host
+    // (host or host-cross) variants, not to device Android.
+    if host_branch && name == "not_windows" && v.os != "windows" {
         return true
     }
     if name.len() == v.os.len() + 1u64 + v.arch.len() && name.starts_with(v.os) && name.byte(v.os.len()) == '_' && name.ends_with(v.arch) {
@@ -2220,6 +2471,16 @@ priv fn apply_defaults_frozen(move m_in: Module, index: Map<str, u64>, templates
     m
 }
 
+/// Soong ModuleBase.Enabled: an explicit `enabled` wins; otherwise
+/// Windows variants are default-disabled (android.OsType Windows has
+/// DefaultDisabled=true) and require `target.windows.enabled: true`.
+priv fn variant_module_enabled(m: Module, v: Variant) -> bool {
+    if m.has_prop("enabled") {
+        return m.bool_prop("enabled", true)
+    }
+    v.os != "windows"
+}
+
 /// Expands one defaults-merged module into its variant instances:
 /// conditionals/selects per variant, sdk_version cleared on the
 /// platform copy of sdk-split modules, `enabled: false` dropped.
@@ -2256,7 +2517,7 @@ priv fn expand_module_instances(move base: Module, c: Config, all_variants: Vec<
         if has_sdk_split && !v0.sdk {
             let _gone: Value = inst_m.take_prop("sdk_version")
         }
-        if !inst_m.bool_prop("enabled", true) {
+        if !variant_module_enabled(inst_m, v0) {
             return out
         }
         out.push(Instance {
@@ -2289,7 +2550,7 @@ priv fn expand_module_instances(move base: Module, c: Config, all_variants: Vec<
             // prop (Soong `SetSdkVersion(nil)` in the sdk mutator).
             let _gone2: Value = inst_m.take_prop("sdk_version")
         }
-        if inst_m.bool_prop("enabled", true) {
+        if variant_module_enabled(inst_m, v) {
             out.push(Instance {
                 module: move inst_m,
                 variant: move v,
@@ -2732,7 +2993,9 @@ priv fn variants_for(m: Module, c: Config, all_variants: Vec<Variant>, hostv: Va
             want_host = b
         },
         .None => {
-            want_host = factory.0 == "host_and_device" || factory.0 == "host"
+            // Soong HostAndDeviceSupported defaults host_supported to
+            // false (only HostAndDeviceDefault builds both by default).
+            want_host = factory.0 == "host"
         },
     }
     let want_device: bool = false
@@ -3532,7 +3795,7 @@ pub fn normalize_target(t: str) -> str {
 /// `soong_config_module_type`-generated kind's registered
 /// `module_type` when present, else the kind itself.
 priv fn effective_module_kind(kind: str, dir: str, registry: Map<str, ConfigType>) -> str {
-    match registry_lookup(registry, kind, dir) {
+    let resolved: str = match registry_lookup(registry, kind, dir) {
         .Some(ct) => {
             if ct.module_type.len() > 0u64 {
                 ct.module_type.clone()
@@ -3541,6 +3804,16 @@ priv fn effective_module_kind(kind: str, dir: str, registry: Map<str, ConfigType
             }
         },
         .None => kind.clone(),
+    }
+    match resolved {
+        "art_cc_library" => "cc_library".clone(),
+        "art_cc_library_static" => "cc_library_static".clone(),
+        "art_cc_binary" => "cc_binary".clone(),
+        "art_cc_test" => "cc_test".clone(),
+        "art_cc_test_library" => "cc_test_library".clone(),
+        "art_apex" => "apex".clone(),
+        "art_apex_test" => "apex_test".clone(),
+        _ => resolved,
     }
 }
 
@@ -5057,6 +5330,13 @@ priv fn synthesize_companions(instances: Vec<Instance>, mut known: Map<str, bool
                 }
                 if gkind == "cc_library" {
                     comp_module9.set_prop("sysprop_srcs".clone(), prop_value(instances[idx].module.clone(), "srcs"))
+                    comp_module9.set_prop("_sysprop_owner_platform".clone(), .Bool(instances[idx].module.str_prop("property_owner", "") == "Platform"))
+                    // Soong sysprop.ccLibraryProperties: device builds
+                    // include libbase headers and link liblog. Companions
+                    // are synthesized after conditional expansion, so set
+                    // the direct props (these cc instances are android-only).
+                    comp_module9.set_prop("header_libs".clone(), .List([.Str("libbase_headers".clone())]))
+                    comp_module9.set_prop("shared_libs".clone(), .List([.Str("liblog".clone())]))
                     if all_vs.len() > 0u64 {
                         for cv in all_vs.view_of() {
                             if cv.os == "android" {
@@ -5356,6 +5636,7 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
         }
         raw = kept
     }
+    apply_art_hooks(mut raw, c)
     let ns_defs: Map<str, Vec<str>> = build_namespace_defs(raw)
     let pkg_defs: Map<str, Vec<str>> = build_package_defs(raw)
     let index: Map<str, u64> = Map.with_capacity(raw.len())
@@ -6029,7 +6310,16 @@ pub fn build_graph(move raw: Vec<Module>, c: Config, targets: Vec<str>, emit_all
     } else {
         capped_width
     }
-    let chunks: Vec<DepChunk> = std.tasks.for_n_bounded(num_chunks, max_conc, { ci => resolve_dep_chunk(instances, by_key, by_key_ns, by_key_dir, by_fullname, ns_defs, known, c, hostv, ci * chunk_size, if (ci + 1u64) * chunk_size < instances.len() { (ci + 1u64) * chunk_size } else { instances.len() }) })
+    // Soong cc/sysprop.go SyspropMutator: cc static/shared/whole-static
+    // deps naming a sysprop_library's base resolve to its generated
+    // C++ backend module `lib<base>`.
+    let sysprop_cc: Map<str, str> = Map.new<str, str>()
+    for spi in 0..instances.len() {
+        if instances[spi].module.has_prop("sysprop_srcs") && instances[spi].module.kind.starts_with("cc_") && instances[spi].base.starts_with("lib") && instances[spi].base.len() > 3u64 {
+            sysprop_cc.insert(instances[spi].base[3..instances[spi].base.len()].clone(), instances[spi].base.clone())
+        }
+    }
+    let chunks: Vec<DepChunk> = std.tasks.for_n_bounded(num_chunks, max_conc, { ci => resolve_dep_chunk(instances, by_key, by_key_ns, by_key_dir, by_fullname, ns_defs, known, sysprop_cc, c, hostv, ci * chunk_size, if (ci + 1u64) * chunk_size < instances.len() { (ci + 1u64) * chunk_size } else { instances.len() }) })
     let deps: Vec<Vec<u64>> = Vec.with_capacity(instances.len())
     let extern_libs: Vec<str> = []
     let extern_seen: Map<str, bool> = Map.new<str, bool>()
@@ -6296,7 +6586,7 @@ pub fn implicit_host_variant(inst: Instance, c: Config) -> bool {
     !inst.module.bool_prop("host_supported", false) && !inst.module.bool_prop("host", false) && inst.module.bool_prop("device_supported", true)
 }
 
-priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_key_dir: Map<str, u64>, by_fullname: Map<str, u64>, ns_defs: Map<str, Vec<str>>, known: Map<str, bool>, c: Config, hostv: Variant, start: u64, end: u64) -> DepChunk {
+priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_key_ns: Map<str, u64>, by_key_dir: Map<str, u64>, by_fullname: Map<str, u64>, ns_defs: Map<str, Vec<str>>, known: Map<str, bool>, sysprop_cc: Map<str, str>, c: Config, hostv: Variant, start: u64, end: u64) -> DepChunk {
     let out_deps: Vec<Vec<u64>> = Vec.with_capacity(end - start)
     let out_externs: Vec<str> = []
     let out_warnings: Vec<str> = []
@@ -6330,6 +6620,20 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
                 }
             }
         }
+        // Device platform libc++ adds libc++demangle (Soong
+        // cc/stl.go deps: Device && !useSdk && libc++ STL). Make it a
+        // real graph edge so target closure emits its archive.
+        if instances[k].variant.os == "android" && !instances[k].variant.sdk {
+            let dk: str = instances[k].module.kind.clone()
+            let dn: str = instances[k].base.clone()
+            if is_cc_kind(dk.clone()) && !dk.contains("prebuilt") && !dk.contains("headers") && dk != "cc_genrule" && dk != "cc_object" && !instances[k].module.from_mk && dn != "libc++demangle" {
+                let dsraw: str = instances[k].module.str_prop("stl", "")
+                let dwants: bool = dsraw.len() == 0u64 || dsraw == "libc++" || dsraw == "libc++_static" || dsraw == "c++_shared" || dsraw == "c++_static" || dsraw == "system"
+                if dwants && !dep_name_list.contains("libc++demangle".clone()) && known.lookup("libc++demangle".clone()) is .Some(_) {
+                    dep_name_list.push("libc++demangle".clone())
+                }
+            }
+        }
         // Windows-only implicit deps: static libc++ (Soong
         // cc/stl.go) and libwinpthread (cc/linker.go LateStaticLibs)
         // must be real graph edges so target closure emits them.
@@ -6351,8 +6655,16 @@ priv fn resolve_dep_chunk(instances: Vec<Instance>, by_key: Map<str, u64>, by_ke
             if dname == instances[k].base {
                 continue
             }
+            let target_name: str = if is_cc_kind(instances[k].module.kind.clone()) && !dname.contains(":") && !dname.contains("/") {
+                match sysprop_cc.lookup(dname.clone()) {
+                    .Some(impl) => impl.clone(),
+                    .None => dname.clone(),
+                }
+            } else {
+                dname.clone()
+            }
             let search_ns: Vec<str> = ns_search_order(instances[k].ns.clone(), ns_defs)
-            let hit: Option<u64> = resolve_dep(by_key, by_key_ns, by_key_dir, by_fullname, instances[k].variant, instances[k].module.dir.clone(), search_ns, dname, hostv, devv, ns_defs, c.top.clone(), host_vs.clone())
+            let hit: Option<u64> = resolve_dep(by_key, by_key_ns, by_key_dir, by_fullname, instances[k].variant, instances[k].module.dir.clone(), search_ns, target_name, hostv, devv, ns_defs, c.top.clone(), host_vs.clone())
             match hit {
                 .Some(t) => {
                     if !edges.contains(t) {

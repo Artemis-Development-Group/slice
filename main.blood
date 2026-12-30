@@ -336,7 +336,14 @@ priv fn run_cli_inner(args: Vec<str>) -> u8 needs { HostMemory, std.sys.Fs, std.
     apply_env(mut c)?
     apply_board_config(mut c, opts.board_config.clone())?
     apply_release_flag_defaults(mut c)
-    resolve_bare_tools(mut c)
+    let tool_roots: Vec<str> = []
+    if opts.config_path.len() > 0u64 {
+        let cfg_dir: str = dir_part(opts.config_path)
+        if notdir_of(cfg_dir.clone()) == "soong" {
+            tool_roots.push(dir_part(cfg_dir))
+        }
+    }
+    resolve_bare_tools_with(mut c, tool_roots)
     absolutize_out(mut c)
     let lg: Logger = Logger.open(c.log_path, c.verbose)?
     let res: Result<u8, Fault> = try {
@@ -721,15 +728,147 @@ priv fn apply_make_vars_tools(mut c: Config, text: str) -> () {
 /// manifests build without PATH setup. Explicit paths and JSON
 /// config values are left untouched.
 priv fn resolve_bare_tools(mut c: Config) -> () needs { std.sys.Fs } {
+    resolve_bare_tools_with(mut c, [])
+}
+
+/// First existing `<dir>/<name>` across `dirs`, trying each name in
+/// order, or "" when none exists.
+priv fn find_tool(dirs: Vec<str>, names: Vec<str>) -> str needs { std.sys.Fs } {
+    for d in dirs.view_of() {
+        for n in names.view_of() {
+            let p: str = join_fs(d.clone(), n.clone())
+            if exists_f(p.clone()) {
+                return p
+            }
+        }
+    }
+    ""
+}
+
+/// Resolve one bare tool field from `dirs`, keeping an explicit path
+/// (one containing "/") or a configured bare name with no match.
+/// Alias spellings in `names` are only tried when `cur` is itself
+/// one of those default spellings, so custom configured names are
+/// not silently replaced by a different tool.
+priv fn pick_tool(cur: str, dirs: Vec<str>, names: Vec<str>) -> str needs { std.sys.Fs } {
+    if cur.contains("/") {
+        return cur.clone()
+    }
+    let exact: str = find_tool(dirs.clone(), [cur.clone()])
+    if exact.len() > 0u64 {
+        return exact
+    }
+    if names.contains(cur.clone()) {
+        for n in names {
+            if n != cur {
+                let hit: str = find_tool(dirs.clone(), [n.clone()])
+                if hit.len() > 0u64 {
+                    return hit
+                }
+            }
+        }
+    }
+    cur.clone()
+}
+
+/// Like `resolve_bare_tools`, also consulting Soong output roots from
+/// `extra_roots` (`<root>/soong/host/<tag>/bin` and
+/// `<root>/host/<tag>/bin`) such as the directory named by a
+/// `--config <out>/soong/soong.variables` path.
+priv fn resolve_bare_tools_with(mut c: Config, extra_roots: Vec<str>) -> () needs { std.sys.Fs } {
     let tags: Vec<str> = ["${c.host_os}-${c.host_arch}".clone(), "${c.host_os}-x86".clone()]
+    let bin_dirs: Vec<str> = []
+    let staged_dirs: Vec<str> = []
     // Resolve staged Soong tools before fingerprinting so their appearance
     // invalidates a previous manifest that relied on PATH.
     for tag in tags.view_of() {
-        let bin: str = join_fs(c.top, "out/host/$tag/bin")
-        if c.aconfig == "aconfig" && exists_f("$bin/aconfig") { c.aconfig = "$bin/aconfig" }
-        if c.protoc == "protoc" && exists_f("$bin/aprotoc") { c.protoc = "$bin/aprotoc" }
-        if c.license_metadata == "build_license_metadata" && exists_f("$bin/build_license_metadata") {
-            c.license_metadata = "$bin/build_license_metadata"
+        for root in extra_roots.view_of() {
+            let d1: str = join_fs(join_fs(join_fs(root.clone(), "soong"), "host/$tag"), "bin")
+            let d2: str = join_fs(join_fs(join_fs(root.clone(), "host"), "$tag"), "bin")
+            staged_dirs.push(d1.clone())
+            staged_dirs.push(d2.clone())
+            bin_dirs.push(d1)
+            bin_dirs.push(d2)
+        }
+        let d3: str = join_fs(c.top, "out/soong/host/$tag/bin")
+        let d4: str = join_fs(c.top, "out/host/$tag/bin")
+        staged_dirs.push(d3.clone())
+        staged_dirs.push(d4.clone())
+        bin_dirs.push(d3)
+        bin_dirs.push(d4)
+    }
+    if c.host_bin_dir.len() == 0u64 {
+        for d in staged_dirs.view_of() {
+            if c.host_bin_dir.len() == 0u64 && exists_f(join_fs(d.clone(), "sysprop_cpp")) {
+                c.host_bin_dir = d.clone()
+            }
+        }
+        if c.host_bin_dir.len() == 0u64 {
+            for d in staged_dirs.view_of() {
+                if c.host_bin_dir.len() == 0u64 && exists_f(d.clone()) {
+                    c.host_bin_dir = d.clone()
+                }
+            }
+        }
+    }
+    // Prebuilt fallbacks for trees without a staged Soong host bin.
+    let pre_tag: str = if c.host_os == "darwin" { "darwin" } else if c.host_os == "windows" { "windows" } else { "linux" }
+    for d in [
+        join_fs(c.top.clone(), "prebuilts/build-tools/$pre_tag-x86/bin"),
+        join_fs(c.top.clone(), "prebuilts/sdk/tools/$pre_tag/bin"),
+        join_fs(c.top.clone(), "prebuilts/jdk/jdk11/$pre_tag-x86/bin"),
+        join_fs(c.top.clone(), "prebuilts/jdk/jdk9/$pre_tag-x86/bin"),
+        join_fs(c.top.clone(), "prebuilts/jdk/jdk8/$pre_tag-x86/bin"),
+        join_fs(c.top.clone(), "prebuilts/r8"),
+        join_fs(c.top.clone(), "external/avb"),
+    ] {
+        bin_dirs.push(d.clone())
+    }
+    c.aidl = pick_tool(c.aidl.clone(), bin_dirs.clone(), ["aidl".clone()])
+    c.aapt2 = pick_tool(c.aapt2.clone(), bin_dirs.clone(), ["aapt2".clone()])
+    c.javac = pick_tool(c.javac.clone(), bin_dirs.clone(), ["javac".clone()])
+    c.jar = pick_tool(c.jar.clone(), bin_dirs.clone(), ["jar".clone()])
+    c.d8 = pick_tool(c.d8.clone(), bin_dirs.clone(), ["d8".clone()])
+    c.r8 = pick_tool(c.r8.clone(), bin_dirs.clone(), ["r8".clone()])
+    c.apksigner = pick_tool(c.apksigner.clone(), bin_dirs.clone(), ["apksigner".clone()])
+    c.signapk = pick_tool(c.signapk.clone(), bin_dirs.clone(), ["signapk".clone()])
+    c.soong_zip = pick_tool(c.soong_zip.clone(), bin_dirs.clone(), ["soong_zip".clone()])
+    c.merge_zips = pick_tool(c.merge_zips.clone(), bin_dirs.clone(), ["merge_zips".clone()])
+    c.apexer = pick_tool(c.apexer.clone(), bin_dirs.clone(), ["apexer".clone()])
+    c.avbtool = pick_tool(c.avbtool.clone(), bin_dirs.clone(), ["avbtool".clone()])
+    c.mkfs_erofs = pick_tool(c.mkfs_erofs.clone(), bin_dirs.clone(), ["mkfs.erofs".clone(), "mkfs_erofs".clone()])
+    c.e2fsdroid = pick_tool(c.e2fsdroid.clone(), bin_dirs.clone(), ["e2fsdroid".clone()])
+    c.metalava = pick_tool(c.metalava.clone(), bin_dirs.clone(), ["metalava".clone()])
+    c.droidstubs = pick_tool(c.droidstubs.clone(), bin_dirs.clone(), ["droidstubs".clone()])
+    c.hidlc = pick_tool(c.hidlc.clone(), bin_dirs.clone(), ["hidlc".clone(), "hidl-gen".clone()])
+    c.kotlinc = pick_tool(c.kotlinc.clone(), bin_dirs.clone(), ["kotlinc".clone()])
+    c.logtags = pick_tool(c.logtags.clone(), bin_dirs.clone(), ["logtags".clone()])
+    c.aconfig = pick_tool(c.aconfig.clone(), bin_dirs.clone(), ["aconfig".clone()])
+    c.manifest_fixer = pick_tool(c.manifest_fixer.clone(), bin_dirs.clone(), ["manifest_fixer".clone()])
+    c.manifest_merger = pick_tool(c.manifest_merger.clone(), bin_dirs.clone(), ["manifest-merger".clone(), "manifest_merger".clone()])
+    c.unzip = pick_tool(c.unzip.clone(), bin_dirs.clone(), ["unzip".clone()])
+    c.zipalign = pick_tool(c.zipalign.clone(), bin_dirs.clone(), ["zipalign".clone()])
+    c.jsonmodify = pick_tool(c.jsonmodify.clone(), bin_dirs.clone(), ["jsonmodify".clone()])
+    c.conv_apex_manifest = pick_tool(c.conv_apex_manifest.clone(), bin_dirs.clone(), ["conv_apex_manifest".clone()])
+    c.unpack_apex = pick_tool(c.unpack_apex.clone(), bin_dirs.clone(), ["unpack-prebuilt-apex.sh".clone()])
+    c.protoc = pick_tool(c.protoc.clone(), bin_dirs.clone(), ["protoc".clone(), "aprotoc".clone()])
+    c.license_metadata = pick_tool(c.license_metadata.clone(), bin_dirs.clone(), ["build_license_metadata".clone()])
+    if !c.strip.contains("/") {
+        for tag in tags.view_of() {
+            let p: str = scan_tool_bin(c, "prebuilts/clang/host/$tag".clone(), "llvm-strip".clone())
+            if p.len() > 0u64 {
+                c.strip = p.clone()
+                break
+            }
+        }
+    }
+    if !c.objcopy.contains("/") {
+        for tag in tags.view_of() {
+            let p: str = scan_tool_bin(c, "prebuilts/clang/host/$tag".clone(), "llvm-objcopy".clone())
+            if p.len() > 0u64 {
+                c.objcopy = p.clone()
+                break
+            }
         }
     }
     if !c.cc.contains("/") {
@@ -2413,6 +2552,9 @@ priv fn kati_stage_bridges(c: Config, product: str, unsupported: Vec<str>) -> ()
     let rc_dst: str = join_fs(out_dir.clone(), "release-config")
     if !exists_f(rc_dst.clone()) {
         let rc_src: str = ""
+        if c.host_bin_dir.len() > 0u64 && exists_f(join_fs(c.host_bin_dir.clone(), "release-config")) {
+            rc_src = join_fs(c.host_bin_dir.clone(), "release-config")
+        }
         for cand in [
             "${c.top}/out/release-config",
             "${c.top}/out/host/linux-x86/bin/release-config",

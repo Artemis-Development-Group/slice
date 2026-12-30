@@ -7,7 +7,7 @@ v0.0.26). It parses `Android.bp` (+ a native
 Ninja manifest. Goals: 100% Soong parity, faster than Soong,
 under 4 GB combined RSS for Slice and Kati during generation.
 
-## Status (2026-12-28, module names, Kati and compilation)
+## Status (2026-12-29, module names, Kati and compilation)
 
 Strict full-tree generation previously passed on two trees (artemisOS
 no-product, and the `artemis_gsi_a64` build tree at
@@ -18,8 +18,8 @@ here). Kati delegation is implemented (bridges staged under
 registry staging, combined wrapper subninjas the Kati manifest).
 
 - Blood **0.0.26** is now the pinned toolchain; `blood check` passes,
-  **336 tests pass** (native), and `blood build slice.main -o slice`
-  succeeds. `SLICE_VERSION_NUM` is 65.
+  **347 tests pass** (native), and `blood build slice.main -o slice`
+  succeeds. `SLICE_VERSION_NUM` is 86.
 - Strict cold generation with Kati peaked at **3.23 GB combined RSS on GSI**
   and **3.28 GB on SDK** in 200 ms samples on Linux with glibc. See
   docs/ROADMAP.md for measurement scope.
@@ -27,7 +27,10 @@ registry staging, combined wrapper subninjas the Kati manifest).
   seven liblog and eight libbase shared libraries. Strict generation with Kati took
   26.42 seconds at 1,490,972 KiB sampled combined RSS. All 312 Make entry
   paths match Soong. Both Wi-Fi certificate bundles build from the combined
-  manifest. See docs/ROADMAP.md for the probe.
+  manifest. Targeted Ninja builds now also complete for libcutils, libutils,
+  libbinder, servicemanager, libcrypto, apexd and init_second_stage (normal
+  and recovery `init` binaries); immediate Slice and Ninja reruns report no
+  work. See docs/ROADMAP.md for the probe.
 - Historical full-tree GSI cold gen (`slice-full-1mAEX2`, `--force --lenient
   --product artemis_gsi_a64 -j 32`, 15,703 `Android.bp`, 68 `Android.mk`,
   72,631 modules → 149,834 instances, 1,585,200 edges): **2m01.11s wall**,
@@ -51,18 +54,31 @@ registry staging, combined wrapper subninjas the Kati manifest).
   Soong's prebuilt template where available. The combined manifest uses
   `slice/kati.ninja` when Make and Slice export the same module aliases.
   The original Kati output remains intact.
-- Compile-at-scale in progress (blockers 82–186): manifest parses
-  under ninja; host `liblog.so` builds; device `libc.so` links
-  through the bionic bootstrap (whole_static_libs object merging,
-  `-nodefaultlibs -nostdlib`, `system_shared_libs: []` suppression,
-  in-graph `libdl.so`, `target.bionic` conditionals, rust rlib
-  closure + named `rust_alloc_shim` partial gap + platform
-  `libc++abi.a`). Full targeted `liblog` and `libbase` closures now
-  build with `ninja` rc=0 across all variants; `apexd` is the next
-  frontier (sysprop_library C++ backend, cc_library aidl sources,
-  symlink-discovery parity, AIDL companion variants, static closure,
-  `target.linux_*` for Android, `native_bridge` squashing,
-  `rust_protobuf` codegen).
+- Compile-at-scale in progress (blockers 82–186 plus Android 11
+  follow-ups): manifest parses under ninja; host `liblog.so` builds;
+  device `libc.so` links through the bionic bootstrap
+  (whole_static_libs object merging, `-nodefaultlibs -nostdlib`,
+  `system_shared_libs: []` suppression, in-graph `libdl.so`,
+  `target.bionic` conditionals, rust rlib closure + named
+  `rust_alloc_shim` partial gap + platform `libc++abi.a`). Full
+  targeted `liblog`, `libbase`, `libcutils`, `libutils`, `libbinder`,
+  `servicemanager`, `libcrypto`, `apexd` and `init_second_stage`
+  closures now build with `ninja` rc=0. Recent fixes: `cc_object`
+  partial linking/linker scripts + `-fno-addrsig`; whole-archive
+  inputs ordered before ordinary static archives; transitive minimal
+  UBSan runtime propagation (including Android `lib64/clang` layout and
+  `--exclude-libs`); ART load-hook flags/codegen properties; platform
+  `-Ilibnativehelper/include_jni`; global C++ flags
+  (`-D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS`, `-Wimplicit-fallthrough`,
+  `-Wsign-promo`, device `-fvisibility-inlines-hidden`); device
+  `libc++demangle` graph dependency; staged host tools from the
+  configured output root; sysprop C++ backend/AIDL generated-header
+  propagation; Windows variants default-disabled unless explicitly
+  enabled; HostAndDeviceSupported cc/rust modules device-only unless
+  `host_supported: true`. Also landed: sysprop_library C++ backend,
+  cc_library aidl sources, symlink-discovery parity, AIDL companion
+  variants, static closure, `target.linux_*` for Android,
+  `native_bridge` squashing and `rust_protobuf` codegen.
   `rust_protobuf` now emits real edges (protoc + protoc-gen-rs ->
   `mod_<source_stem>.rs` -> rlib; grpc + header_libs/proto_flags
   supported; tools staged from `<top>/out/host`, same contract as
@@ -79,9 +95,12 @@ registry staging, combined wrapper subninjas the Kati manifest).
   --product artemis_gsi_a64 --top <GSI tree> liblog` (targeted,
   ~1–2 min) then `ninja -f out/combined-artemis_gsi_a64.ninja
   liblog` from the tree root (tools resolve from tree prebuilts;
-  no PATH setup needed). Continue with the `apexd` closure, then the Java
-  subset. Swarm/subagents are allowed; if used, user requires
-  Hy4.1 flash Free on High model only.
+  no PATH setup needed). Continue with the Java/framework subset and
+  larger native/full-image closures; targeted smoke targets now include
+  `apexd` and `init_second_stage` (the phony `init` target currently
+  emits only its phony/required stubs via Android 11 Make bridging, so
+  target the real binary module). Swarm/subagents are allowed; if used,
+  user requires Hy4.1 flash Free on High model only.
 - Git: `origin` = Artemis-Development-Group/slice, commits authored
   as GuestyMC (git config already set). **Never commit
   `.slice-trial/`** (toolchains, reference clone, multi-GB trial
@@ -146,7 +165,7 @@ NDK clang (see `docs/ARCHITECTURE.md`).
 | `mk.blood` | `Android.mk` evaluator (`define`/`eval`/`foreach`, restricted `$(shell)` emulator, `inherit-product`, `$(origin)`, `$(file)`) |
 | `emit.blood` | streaming Ninja writer, rules (incl. `slice_hidl`/`slice_cc_as`/`slice_strip`), DP glob matcher, escaping |
 | `families.blood` | per-family emitters (cc incl. stanzas/STL, java/android aapt2→javac→d8→signapk, apex, aidl/hidl, aconfig, rust, python, sh, prebuilt, genrule) + bridge outputs (`EmitCache` threaded through) |
-| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 65), parse cache |
+| `fingerprint.blood` | FNV-1a hashing, generation fingerprint (`SLICE_VERSION_NUM` currently 86), parse cache |
 | `fsx.blood` | fault-converting fs wrappers |
 | `main.blood` logging | `-v` stage banners, `--log FILE` (buffered `Logger`; live tail is stderr/time.log) |
 | `docs/ARCHITECTURE.md` | design + incremental guarantees |
@@ -194,10 +213,11 @@ fix the top blocker, repeat:
 1. **Strict full-tree generation** passed previously on both trees.
    Verify combined Ninja targets after changes to the Kati bridge.
 2. Compile at scale with the real sysroot/tools — in progress
-   (bionic bootstrap links, Rust and C++ proto generation landed).
-   The `apexd` closure is the current frontier.
+   (bionic bootstrap links, Rust and C++ proto generation landed,
+   Android 11 `apexd` and `init_second_stage` build). The Java/framework
+   subset and full-image compilation are the current frontier.
    Keep fix-one-blocker-at-a-time: targeted
-   gen + `ninja <target>` on the GSI tree, then larger closures.
+   gen + `ninja <target>` on a real tree, then larger closures.
 3. Edge-parity gaps vs Soong: api-txt synthesis, vndk naming,
    hidl companion naming, java (largest), copy_prebuilt, aidl,
    aconfig, license_metadata, cc_compile variants, kotlin, dex.
@@ -288,6 +308,23 @@ Conventions learned the hard way:
   parse errors to warnings — strict mode must fail loudly.
 - `certificate:` on `android_app_certificate` is a keystore name,
   not a module dep (excluding it fixed a spurious apex cycle).
+- Android 11 variant semantics (all landed): Windows host-cross
+  variants are default-disabled unless `target.windows.enabled: true`
+  (or top-level `enabled: true`); `cc_*`/`rust_*`
+  `HostAndDeviceSupported` modules get no host variant unless
+  `host_supported: true`; `target.not_windows` excludes Windows hosts;
+  `host_ldlibs` applies to non-bionic hosts including Windows
+  cross-variants; sysprop C++ backend names resolve to `lib<Base>`.
+- Generated headers and tools: `cc_library` `aidl:` sources,
+  `aidl_interface` C++/source wrappers and sysprop C++ backend headers
+  are exported as include dirs and implicit generated edges.
+  `cc_object` partial-links multiple objects / `linker_script` /
+  `prefix_symbols` into `<module>.o` and compiles with `-fno-addrsig`.
+  Device platform libc++ adds `libc++demangle` as a graph dep; ART
+  `art_global_defaults`/`art_debug_defaults`/`art_cc_*` codegen load
+  hooks are emulated before defaults freeze; staged host tools resolve
+  from the configured output root (`<out>/soong/host/<tag>/bin`,
+  `<out>/host/<tag>/bin`) before prebuilt fallbacks.
 - Output layout: canonical manifest `<out>/slice/build.ninja`;
   Soong-compat wrappers subninja it top-relative.
 - Swarm agents: single-owner file assignments, `blood check` +
