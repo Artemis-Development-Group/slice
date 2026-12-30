@@ -1742,6 +1742,9 @@ test "cc proto filegroup compiles and orders whole-static consumers" {
         let bp: str = "filegroup { name: \"schemas\", srcs: [\"sub/a.proto\"] }\ncc_library_static { name: \"libschema\", srcs: [\":schemas\"], proto: { type: \"full\", export_proto_headers: true, include_dirs: [\"external/protobuf/src\"] } }\ncc_binary { name: \"reader\", srcs: [\"main.cpp\"], whole_static_libs: [\"libschema\"] }"
         let text: str = et_emit_graph_text(bp, "/cc-proto.ninja")?
         assert text.contains("/gen/proto/pkg/sub/a.pb.h: slice_protoc_cpp pkg/sub/a.proto")
+        // Variant dirs contain '#', which Makefile-depfile parsers treat
+        // as a comment unless escaped; the rule rewrites aprotoc's output.
+        assert text.contains("sed -i 's/#/")
         assert text.contains("-Iexternal/protobuf/src")
         assert et_line_with2(text, ": slice_cc_cpp ", "a.pb.cc.o").len() > 0
         assert et_line_with2(text, "main.cpp.o: slice_cc_cpp", "/gen/proto/pkg/sub/a.pb.h").len() > 0
